@@ -151,6 +151,27 @@ db.execute(c"CREATE TABLE IF NOT EXISTS item(id INTEGER PRIMARY KEY, title TEXT)
 foutinjectie. De app moet een betrouwbare UTC-klok en entropiebron leveren.
 De deterministische testomgeving is geen productie-entropyprovider.
 
+### Geen WAL nodig
+
+Replica gebruikt bewust geen WAL. Het databasebestand blijft de enige waarheid
+voor capture, dirty tracking en restore: geen checkpoint om te beheersen, geen
+`-shm` en geen tweede kopie van iedere pagina. Een capture houdt SQL niet
+tegen. Van elke pagina die het beeld nog moet lezen, bewaart de VFS vóór een
+write de oude inhoud in `.replica-shadow`; alleen `begin_capture` en `finish`
+vragen een kort, lokaal rustmoment (`core/tests/owner_shadow.rs`,
+`core/tests/sqlite_soak.rs`).
+
+Een duurzame commit kost met het rollback-journal nu 3 OP_SYNC, plus één
+wanneer er nieuwe pagina's in de dirty log komen. Met batch-atomic
+(`SQLITE_ENABLE_BATCH_ATOMIC_WRITE`, `SQLITE_IOCAP_BATCH_ATOMIC` in de bridge
+en de atomaire reeks in HopFS, zie `docs/bench.md`) blijft het journal in het
+geheugen. Een commit die in de paginacache past, kost dan één OP_SYNC, evenveel
+als WAL met `synchronous=FULL`, en elke pagina wordt één keer geschreven in
+plaats van twee keer (WAL en checkpoint). Een grotere transactie valt terug op
+het journalbestand. Dat geeft dezelfde commitkosten als WAL, met een eenvoudiger
+model. De dirty log moet dan in dezelfde HopFS-vastlegging mee en mag niet
+later duurzaam worden dan de pagina's.
+
 ### Veel databases, één engine (v3.0.1)
 
 Een app met een database per tenant initialiseert één engine en opent per
@@ -188,8 +209,8 @@ Snapshotpaginanummers worden per segment opgesomd; ze vragen geen vector voor
 de hele database. De lokale spool moet wel de gekopieerde data kunnen bevatten.
 Een restore heeft daarnaast ruimte voor een complete scratchdatabase nodig.
 
-De huidige capture houdt de bron tijdens de volledige lokale kopie exclusief.
-Restore en compactie halen segmenten in rondes tegelijk op, binnen
+Een capture leest naast doorlopende SQL; de schaduw groeit met de pagina's die
+tijdens de kopie voor het eerst overschreven worden. Restore en compactie halen segmenten in rondes tegelijk op, binnen
 `Store::parallel` (aantal en bytes). `S3::new` krijgt een functie die één
 verbinding opent (bijvoorbeeld `leans3http::Http` over Lean's `WebDial`) en
 opent er zelf tot 16, pas als een ronde ze nodig heeft; tegen Bunny's
