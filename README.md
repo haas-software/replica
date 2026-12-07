@@ -12,7 +12,7 @@ The vendored SQLite sources are public domain.
 
 ## Status
 
-Version **3.2.7**. The library covers the whole life cycle of a replicated
+Version **3.2.8**. The library covers the whole life cycle of a replicated
 database: change tracking, prepare/restore, snapshots and increments, recovery
 from uncertain publications, compaction, retention, generation cleanup, a
 restore-point catalogue, offline fetch, and a single-writer lease in S3 with
@@ -71,18 +71,18 @@ those pages at a checkpoint.
 ## Versions and pins
 
 Replica follows the HopOS version numbers; a Replica-only patch may run ahead
-of its HopOS pin (3.2.5 and 3.2.6 pinned HopOS v3.2.4; 3.2.7 pins HopOS
-v3.2.5). Consumers pin a tag, not a branch revision.
+of its HopOS pin (3.2.5 and 3.2.6 pinned HopOS v3.2.4; 3.2.7 pinned HopOS
+v3.2.5; 3.2.8 pins HopOS v3.2.6). Consumers pin a tag, not a branch revision.
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
-| HopOS (`hop-os/HopOS`) | `applib`, `sync` | `v3.2.5` |
-| Lean (`haas-software/lean`) | `leans3`, `leans3http`, `leanhttp`, `leanhttps`, `leantls`, `leancrypto` (and `leannet` via applib) | `v3.2.3` |
+| HopOS (`hop-os/HopOS`) | `applib`, `sync` | `v3.2.6` |
+| Lean (`haas-software/lean`) | `leans3`, `leans3http`, `leanhttp`, `leanhttps`, `leantls`, `leancrypto` (and `leannet` via applib) | `v3.3.0` |
 | Hop (`hop-os/hop`) | `types`, `discovery` | `v3.2.1` |
 | SQLite | vendored in `vendor/sqlite` | 3.53.4 |
 | Rust | `rust-toolchain.toml` | 1.93.0 |
 
-Lean uses the tag HopOS itself pins (HopOS v3.2.5 pins Lean v3.2.3): applib
+Lean uses the tag HopOS itself pins (HopOS v3.2.6 pins Lean v3.3.0): applib
 brings `leannet`, and `TcpConn` must know the same `Dial` as leanhttp.
 `tools/gate.sh` checks this table against the `Cargo.toml` files.
 
