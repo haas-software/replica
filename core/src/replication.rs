@@ -492,30 +492,69 @@ pub fn raw_key(prefix: &str, sequence: u64, at: Time) -> Result<String> {
 }
 /// Lost de onzekere sequence op vóór een nieuwe capture. Een transportfout laat
 /// de marker onzeker; alleen een volledige listing mag 'niet geland' bewijzen.
+///
+/// [`look`] (alleen de store) en [`settle`] (alleen de lokale marker) in één
+/// keer; een host die de store niet op de eigenaar wil aanroepen, doet ze apart
+/// (zie `Replica::resolve_begin`).
 pub fn resolve<B: Storage, S: Store>(
     b: &mut B,
     store: &mut S,
     namespace: &str,
     local: &mut LocalMarker,
 ) -> Result<bool> {
-    let seq = local.value.uncertain;
-    if seq == 0 {
+    if local.value.uncertain == 0 {
         return Ok(false);
     }
-    let prefix = generation_prefix(namespace, &local.value.generation)?;
-    let key = if !local.value.complete {
+    let found = look(store, namespace, &local.value)?;
+    settle(b, local, &found)
+}
+/// Wat de store over een onzekere sequence zegt ([`look`]); de marker past
+/// het toe met [`settle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    /// De onzekere sequence en zijn token waarvoor dit geldt.
+    seq: u64,
+    lease: u64,
+    generation: String,
+    /// `Some` als het manifest landde.
+    landed: Option<Landed>,
+}
+/// Een geland onzeker manifest: wat de marker ervan overneemt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Landed {
+    at: Time,
+    size: u64,
+    page_size: u32,
+    /// De bytes van zijn delen.
+    bytes: u64,
+    lease: u64,
+}
+impl Resolution {
+    /// Landde het onzekere manifest?
+    pub fn landed(&self) -> bool {
+        self.landed.is_some()
+    }
+}
+/// Het deel van [`resolve`] dat de store vraagt, zonder lokale opslag: mag op
+/// elke stack lopen, met een kopie van de marker van dat moment.
+pub fn look<S: Store>(store: &mut S, namespace: &str, marker: &Marker) -> Result<Resolution> {
+    let seq = marker.uncertain;
+    if seq == 0 {
+        return Err(Error::State);
+    }
+    let prefix = generation_prefix(namespace, &marker.generation)?;
+    let key = if !marker.complete {
         let current = object::key(namespace, "/current")?;
         match store.get(&current, 255) {
-            Ok(bytes) if bytes == local.value.generation.as_bytes() => {
+            Ok(bytes) if bytes == marker.generation.as_bytes() => {
                 Some(object::key(&prefix, "snapshot")?)
             }
             Ok(bytes) => {
                 let current = core::str::from_utf8(&bytes)
                     .map_err(|_| Error::Corrupt)?
                     .trim();
-                if (!local.value.repair_from.is_empty() && local.value.repair_from == current)
-                    || local
-                        .value
+                if (!marker.repair_from.is_empty() && marker.repair_from == current)
+                    || marker
                         .previous
                         .first()
                         .is_some_and(|p| p.generation == current)
@@ -543,41 +582,74 @@ pub fn resolve<B: Storage, S: Store>(
             None => None,
         }
     };
-    let landed = key.is_some();
-    if let Some(key) = key {
-        let manifest = object::read_manifest(store, &key, &prefix)?;
-        if manifest.level != 0 || manifest.first != seq || manifest.sequence != seq {
-            return Err(Error::Corrupt);
+    let landed = match key {
+        Some(key) => {
+            let manifest = object::read_manifest(store, &key, &prefix)?;
+            if manifest.level != 0 || manifest.first != seq || manifest.sequence != seq {
+                return Err(Error::Corrupt);
+            }
+            // Een manifest op onze sequence met een ander token is niet het onze:
+            // een andere schrijver publiceerde die sequence (`prepare` vangt dat
+            // vóór een herstart al af; dit is de vangrail binnen één leven).
+            if marker.uncertain_lease != 0 && manifest.lease != marker.uncertain_lease {
+                return Err(Error::ForeignAhead);
+            }
+            let last = manifest.parts.last().ok_or(Error::Corrupt)?;
+            let bytes = object::committed(store, &last.key, last.size as usize)?;
+            let segment = last.read(&bytes)?;
+            let bytes = manifest.parts.iter().try_fold(0_u64, |n, p| {
+                n.checked_add(p.size)
+                    .filter(|n| *n <= i64::MAX as u64)
+                    .ok_or(Error::Limit)
+            })?;
+            Some(Landed {
+                at: manifest.at,
+                size: segment.database_size(),
+                page_size: segment.page_size(),
+                bytes,
+                lease: manifest.lease,
+            })
         }
-        // Een manifest op onze sequence met een ander token is niet het onze:
-        // een andere schrijver publiceerde die sequence (`prepare` vangt dat
-        // vóór een herstart al af; dit is de vangrail binnen één leven).
-        if local.value.uncertain_lease != 0 && manifest.lease != local.value.uncertain_lease {
-            return Err(Error::ForeignAhead);
-        }
-        let last = manifest.parts.last().ok_or(Error::Corrupt)?;
-        let bytes = object::committed(store, &last.key, last.size as usize)?;
-        let segment = last.read(&bytes)?;
-        let bytes = manifest.parts.iter().try_fold(local.value.bytes, |n, p| {
-            n.checked_add(p.size)
-                .filter(|n| *n <= i64::MAX as u64)
-                .ok_or(Error::Limit)
-        })?;
-        local.value.sequence = seq;
-        local.value.at = local.value.at.max(manifest.at);
-        local.value.size = segment.database_size();
-        local.value.page_size = segment.page_size();
+        None => None,
+    };
+    Ok(Resolution {
+        seq,
+        lease: marker.uncertain_lease,
+        generation: string(&marker.generation)?,
+        landed,
+    })
+}
+/// Het lokale deel van [`resolve`]: past `found` toe op de marker, alleen als
+/// die nog op dezelfde onzekere sequence staat. `true`: het manifest landde.
+pub fn settle<B: Storage>(b: &mut B, local: &mut LocalMarker, found: &Resolution) -> Result<bool> {
+    if local.value.uncertain != found.seq
+        || local.value.uncertain_lease != found.lease
+        || local.value.generation != found.generation
+    {
+        return Err(Error::State);
+    }
+    if let Some(l) = &found.landed {
+        let bytes = local
+            .value
+            .bytes
+            .checked_add(l.bytes)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or(Error::Limit)?;
+        local.value.sequence = found.seq;
+        local.value.at = local.value.at.max(l.at);
+        local.value.size = l.size;
+        local.value.page_size = l.page_size;
         local.value.complete = true;
         local.value.previous.clear();
         local.value.repair_from.clear();
         local.value.bytes = bytes;
-        local.value.lease = manifest.lease;
+        local.value.lease = l.lease;
     }
     local.value.uncertain = 0;
     local.value.uncertain_lease = 0;
     local.value.clean = false;
     local.save(b)?;
-    Ok(landed)
+    Ok(found.landed.is_some())
 }
 fn hex_id(id: &[u8; 16]) -> Result<String> {
     let mut out = String::new();

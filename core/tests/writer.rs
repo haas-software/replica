@@ -38,6 +38,7 @@ fn leader(role: Role) -> Option<String> {
 struct Faulty {
     inner: MemBackend,
     writes: usize,
+    reads: usize,
     down: bool,
     lose_reply: bool,
 }
@@ -46,6 +47,7 @@ impl Backend for Faulty {
         if self.down {
             return Err(LeaseError::Unreachable);
         }
+        self.reads += 1;
         self.inner.read()
     }
     fn write(&mut self, prev: &str, state: &LeaseState) -> discovery::Result<String> {
@@ -217,6 +219,54 @@ fn shared_renewal_reclaims_after_a_lost_reply_and_after_the_deadline() {
         renew_or_reclaim(&w, &mut lease, at(38_000)),
         Err(Error::LeaseLost)
     );
+}
+/// Voorbij de schrijfdeadline, met de lease nog op onze handle: één
+/// voorwaardelijke schrijf, geen lees (10-12-2026: een trage store kostte
+/// anders twee calls in de laatste derde van de lease). Ook na het verlopen.
+#[test]
+fn a_renewal_past_the_deadline_is_one_conditional_write() {
+    let mut fs = Fs::default();
+    let mut lease = Faulty::default();
+    let w = std::cell::RefCell::new(writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap()));
+    let (reads, writes) = (lease.reads, lease.writes);
+    assert_eq!(w.borrow().check(at(21_000)), Err(Error::LeaseLost));
+    renew_or_reclaim(&w, &mut lease, at(21_000)).unwrap();
+    assert_eq!((lease.reads, lease.writes), (reads, writes + 1));
+    w.borrow().check(at(21_001)).unwrap();
+    assert_eq!(w.borrow().generation(), 1);
+    // Voorbij het eind van de termijn, niemand nam hem: ook één schrijf.
+    renew_or_reclaim(&w, &mut lease, at(60_000)).unwrap();
+    assert_eq!((lease.reads, lease.writes), (reads, writes + 2));
+    assert_eq!(w.borrow().generation(), 1);
+    // Een ander nam hem ertussen: de schrijf verliest, dan lezen: verloren.
+    let (state, handle) = lease.read().unwrap();
+    let foreign = LeaseState {
+        owner: "b#x".into(),
+        generation: state.generation + 1,
+        ..state
+    };
+    lease.inner.write(&handle, &foreign).unwrap();
+    assert_eq!(
+        renew_or_reclaim(&w, &mut lease, at(81_000)),
+        Err(Error::LeaseLost)
+    );
+    assert!(w.borrow().is_lost());
+}
+/// Een claim weet welke lease hij opvolgde: eigenaar en generatie zoals hij
+/// ze las (de host neemt een nieuwe lease na de eigen verlopen lease zo in
+/// gebruik zonder de bestanden opnieuw voor te bereiden).
+#[test]
+fn a_claim_knows_the_lease_it_succeeds() {
+    let mut fs = Fs::default();
+    let mut lease = MemBackend::new();
+    let a = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
+    assert_eq!(a.succeeds(), None);
+    let b = writer(claim(&mut fs, &mut lease, "a", TTL, at(31_000)).unwrap());
+    assert_eq!(b.succeeds(), Some((a.owner(), a.generation())));
+    assert_eq!(b.generation(), a.generation() + 1);
+    let c = writer(claim(&mut fs, &mut lease, "x", TTL, at(62_000)).unwrap());
+    assert_eq!(c.succeeds(), Some((b.owner(), b.generation())));
+    assert_ne!(c.succeeds(), Some((a.owner(), a.generation())));
 }
 #[test]
 fn release_lets_a_reader_take_over_at_once() {

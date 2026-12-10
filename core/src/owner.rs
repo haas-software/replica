@@ -25,6 +25,7 @@
 //! - **De eigenaar** leent de staat in [`Replica::sync`], [`Replica::tick`],
 //!   [`Replica::begin`], [`Replica::begin_capture`], [`Replica::abandon`],
 //!   [`Replica::finish`], [`Replica::finish_begin`], [`Replica::finish_end`],
+//!   [`Replica::resolve_begin`], [`Replica::resolve_finish`],
 //!   [`Replica::maintenance_begin`] en
 //!   [`Replica::maintenance_finish`], van begin tot eind, ook over hun I/O.
 //!   Kan hij niet lenen, dan geven ze [`Error::Busy`] zonder iets te wijzigen.
@@ -36,7 +37,7 @@
 //! - **Zonder rust** mogen: [`Pending::upload`] (alleen spool en store),
 //!   [`Publishing::put`] (alleen de store en de lease),
 //!   [`Capturing::run`] (database, spool en schaduw), [`Maintenance::run`]
-//!   (alleen de store), [`Replica::renew`] (alleen de lease) en
+//!   en [`Resolving::run`] (alleen de store), [`Replica::renew`] (alleen de lease) en
 //!   [`Replica::status`]. Zo blokkeert een upload van megabytes geen enkel
 //!   verzoek.
 //! - **Geen lening over een `.await`**: alle leningen hier zijn synchroon en
@@ -54,7 +55,7 @@ use crate::{
     marker::{LocalMarker, Marker},
     object::{Store, StoreError},
     prepare::{self, Reason},
-    replication::{self, Batch, Manifesting, Staged, Uploaded},
+    replication::{self, Batch, Manifesting, Resolution, Staged, Uploaded},
     string,
     time::Time,
     tracking::{Tracked, Tracking, sqlite_error},
@@ -195,6 +196,11 @@ pub struct Replica {
     begun: u64,
     /// Het hoogste nummer dat gepubliceerd is.
     confirmed: u64,
+    /// De revisie van de tracking toen de database leeg bleek (0 bytes, nog
+    /// nooit geschreven, nog geen snapshot): niets te publiceren tot er een
+    /// write komt. Een jaarbestand dat SQLite alleen aanmaakte, hield de
+    /// lease anders vast bij het sluiten (een host-app, 10-12-2026).
+    empty: Option<u64>,
 }
 /// Een onderhoudsbeurt als losse taak: alleen de store (en willekeur voor
 /// poging-id's), nooit SQLite, marker of tracking. De frontier is bij
@@ -302,6 +308,23 @@ impl Publishing {
     pub fn put<B: Storage, S: Store>(&self, b: &mut B, store: &mut S) -> Result {
         fence(&self.writer, b)?;
         self.manifesting.put(store)
+    }
+}
+/// Een onzeker manifest dat buiten de eigenaar wordt opgezocht, tussen
+/// [`Replica::resolve_begin`] en [`Replica::resolve_finish`]: alleen de
+/// store, met een kopie van de marker van dat moment. Zo wacht de eigenaar in
+/// rust nooit op de store (een host-app, 10-12-2026: rustmomenten van 27 s
+/// terwijl de store niet antwoordde).
+pub struct Resolving {
+    namespace: String,
+    marker: Marker,
+}
+impl Resolving {
+    /// Vraagt de store of het onzekere manifest landde
+    /// ([`replication::look`]). Raakt geen SQLite, marker of tracking; de
+    /// uitkomst gaat naar [`Replica::resolve_finish`].
+    pub fn run<S: Store>(&self, store: &mut S) -> Result<Resolution> {
+        replication::look(store, &self.namespace, &self.marker)
     }
 }
 /// Wat [`Replica::begin_capture`] teruggeeft: een beeld om te lezen, of een
@@ -608,6 +631,7 @@ impl Replica {
             maintaining: false,
             begun: u64::from(resumable.is_some()),
             confirmed: 0,
+            empty: None,
             resumable,
         })
     }
@@ -739,10 +763,15 @@ impl Replica {
     /// VFS die de staat op dit moment leent, telt als "ja". Een host die voor
     /// de capture eerst rust moet vragen, slaat die vraag zo over als er niets
     /// te doen is.
+    ///
+    /// Een lege database (0 bytes, nog nooit geschreven) zonder snapshot heeft
+    /// niets: de vorige capture vond hem leeg, en sindsdien kwam er geen write.
     pub fn has_changes(&self) -> bool {
         self.resumable.is_some()
             || self.state.try_borrow().map_or(true, |s| {
-                !s.marker.value.clean || s.marker.value.uncertain != 0 || !s.marker.value.complete
+                let m = &s.marker.value;
+                m.uncertain != 0
+                    || ((!m.clean || !m.complete) && self.empty != Some(s.tracking.revision()))
             })
     }
     fn clock(&self, now: Time) -> Result {
@@ -991,6 +1020,50 @@ impl Replica {
         };
         self.settle(result, now)
     }
+    /// Een onzeker manifest (na een PUT die faalde of niet bevestigd werd)
+    /// buiten de eigenaar oplossen: de [`Resolving`] vraagt de store op een
+    /// andere stack, [`Replica::resolve_finish`] zet de marker. `None` als er
+    /// niets onzeker is. Tot de uitkomst terug is, is een `begin` een fout en
+    /// loopt er geen onderhoud; SQL schrijft door. In rust, zonder I/O.
+    pub fn resolve_begin(&mut self, now: Time) -> Result<Option<Resolving>> {
+        self.clock(now)?;
+        if self.pending || self.maintaining {
+            return Err(Error::State);
+        }
+        let state = Rc::clone(&self.state);
+        let st = rest(&state)?;
+        if st.marker.value.uncertain == 0 {
+            return Ok(None);
+        }
+        let marker = st.marker.value.duplicate()?;
+        self.pending = true;
+        Ok(Some(Resolving {
+            namespace: string(&self.config.namespace)?,
+            marker,
+        }))
+    }
+    /// De uitkomst van [`Resolving::run`]: de marker op wat de store zei,
+    /// lokaal en in rust. Een fout is de fout van deze beurt (de marker blijft
+    /// onzeker, het interval begint); bewezen archiefschade plant een nieuwe
+    /// snapshot, zoals een `begin` die zelf oploste.
+    pub fn resolve_finish<B: Storage>(
+        &mut self,
+        b: &mut B,
+        found: Result<Resolution>,
+        now: Time,
+    ) -> Result<Synced> {
+        let state = Rc::clone(&self.state);
+        let mut st = rest(&state)?;
+        self.pending = false;
+        let result = match found.and_then(|r| replication::settle(b, &mut st.marker, &r)) {
+            Ok(_) => Ok(Synced::default()),
+            Err(e) => {
+                self.status.attempted = Some(now);
+                Err(self.archive_error(&mut st, b, e))
+            }
+        };
+        self.settle(result, now)
+    }
     /// Het onderhoud als losse taak (met [`Config::background_maintenance`]):
     /// hoogstens eens per minuut, nooit naast een andere taak. Legt de
     /// frontier op `now` duurzaam vast, zodat elk venster dat de taak
@@ -1143,7 +1216,11 @@ impl Replica {
             },
         ) {
             Ok(Some(plan)) => plan,
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                // Een snapshot van niets: de database is nog leeg.
+                self.empty = (!local.complete).then(|| st.tracking.revision());
+                return Ok(None);
+            }
             Err(e @ (Error::ForeignWrite | Error::Gap | Error::State)) => {
                 self.invalidate(st, b, false)?;
                 return Err(e);

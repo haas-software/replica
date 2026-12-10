@@ -106,8 +106,15 @@ struct Faults {
     timeout_ms: Cell<i64>,
     /// Elke GET kost zoveel ms van de klok (ook binnen een ronde).
     get_ms: Cell<i64>,
+    /// Elke call van de lease kost zoveel ms van de klok en lukt dan: een trage store.
+    lease_slow_ms: Cell<i64>,
+    /// Alleen de datacalls falen (meteen); de lease antwoordt.
+    data_down: Cell<bool>,
     /// Zoveel DELETE's van de lease falen nog met transport (vóór de store).
     lease_deletes: Cell<usize>,
+    /// Zoveel PUT's landen nog, maar hun antwoord gaat verloren (transport),
+    /// en daarna is de store `down`.
+    lost_puts: Cell<usize>,
 }
 
 /// De bucket van de toets: een map, met storingen op commando en een teller
@@ -132,6 +139,9 @@ impl Faulty {
     }
     fn call(&self) -> Result<(), StoreError> {
         self.calls.set(self.calls.get() + 1);
+        if self.faults.data_down.get() {
+            return Err(StoreError::Transport);
+        }
         if self.faults.down.get() {
             advance(self.faults.timeout_ms.get());
             return Err(StoreError::Transport);
@@ -145,11 +155,29 @@ impl Faulty {
 impl Store for Faulty {
     fn put(&mut self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.call()?;
-        self.dir.put(key, bytes)
+        self.dir.put(key, bytes)?;
+        let lost = self.faults.lost_puts.get();
+        if lost > 0 {
+            // Het antwoord gaat verloren en de store antwoordt daarna niet
+            // meer: ook de controle-GET van de publicatie niet.
+            self.faults.lost_puts.set(lost - 1);
+            self.faults.down.set(true);
+            return Err(StoreError::Transport);
+        }
+        Ok(())
     }
     fn put_new(&mut self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.call()?;
-        self.dir.put_new(key, bytes)
+        self.dir.put_new(key, bytes)?;
+        let lost = self.faults.lost_puts.get();
+        if lost > 0 {
+            // Het antwoord gaat verloren en de store antwoordt daarna niet
+            // meer: ook de controle-GET van de publicatie niet.
+            self.faults.lost_puts.set(lost - 1);
+            self.faults.down.set(true);
+            return Err(StoreError::Transport);
+        }
+        Ok(())
     }
     fn get(&mut self, key: &str, limit: usize) -> Result<Vec<u8>, StoreError> {
         self.call()?;
@@ -182,6 +210,7 @@ struct FaultyLease {
 impl FaultyLease {
     fn call(&self) -> discovery::Result<()> {
         self.calls.set(self.calls.get() + 1);
+        advance(self.faults.lease_slow_ms.get());
         if self.faults.down.get() {
             advance(self.faults.timeout_ms.get());
             return Err(discovery::Error::Unreachable);
@@ -960,4 +989,442 @@ fn a_reader_follows_with_increments_and_a_writer_continues_its_copy() {
     );
     assert!(!taken.prepare("main.db", bed.local("r"), &verify).unwrap());
     assert!(!taken.has_changes(), "voortgezet, geen nieuwe snapshot");
+}
+
+/// De banen van een toets op de bucket van `bed`, met de lokale mappen van `node`.
+fn lanes_of(bed: &Bed, node: &str) -> Lanes {
+    Lanes {
+        lease: RefCell::new(VecDeque::new()),
+        data: RefCell::new(VecDeque::new()),
+        side: RefCell::new(Side {
+            local: bed.root.join(node),
+            bucket: bed.bucket(),
+        }),
+    }
+}
+
+/// Een rustmoment dat de toets meet: geen tijd en geen call van de store van
+/// de eigenaar (elke call kost op een hangende store de klok zijn time-out).
+fn rest_free<B: Bucket, D: Storage>(
+    group: &Group<'_, D, B>,
+    calls: &Cell<usize>,
+) -> replica_core::Result {
+    let (at, n) = (millis(), calls.get());
+    let out = group.rest();
+    assert_eq!(millis(), at, "de eigenaar wachtte op de store");
+    assert_eq!(calls.get(), n, "de eigenaar riep de store aan");
+    out
+}
+
+/// De rijen van `t` zoals een opvolger op `node` ze uit de bucket herstelt
+/// (de lease is vrijgegeven).
+fn rows_restored<E: Storage>(bed: &Bed, engine: &Engine<'_, E>, node: &str) -> i64 {
+    let verify = checker(engine);
+    let mut bucket = bed.bucket();
+    let w = bed.claim(node, &mut bucket).expect("de lease is vrij");
+    let group = Group::new(
+        bed.config(),
+        Rc::new(RefCell::new(bucket)),
+        Rc::new(RefCell::new(w)),
+        millis,
+        Box::new(Lines::default()),
+    );
+    assert!(
+        group.prepare("main.db", bed.local(node), &verify).unwrap(),
+        "hersteld"
+    );
+    let mut handle = bed.local(node);
+    let mut vfs = group.vfs("main.db", &mut handle).unwrap();
+    let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
+    count(&mut db, "SELECT count(*) FROM t")
+}
+
+/// Geeft de lease van een gesloten groep terug.
+fn release_group<D: Storage>(bed: &Bed, group: Group<'_, D, Faulty>) {
+    let held = group.close().unwrap();
+    let (out, _) = group::release(&mut bed.bucket(), &bed.config().lease_key(), TTL, held);
+    out.unwrap();
+}
+
+/// Een onzeker manifest (de PUT landde, het antwoord ging verloren) zoekt een
+/// baan op, nooit de eigenaar: terwijl de store hangt (elke call 10 s) kost
+/// geen rustmoment tijd of een call van de eigenaar, lezen en schrijven gaan
+/// door. Antwoordt de store weer, dan landt de uitkomst, gaat de publicatie
+/// verder en herstelt een opvolger elke rij (10-12-2026: rusten van 27 s).
+#[test]
+fn an_uncertain_manifest_is_looked_up_on_a_lane_never_by_the_owner() {
+    let _sqlite = SQLITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bed = Bed::new("resolve-lane");
+    let (mut heap, mut a) = (vec![0_u64; 4 << 20], vec![0_u8; 1 << 16]);
+    let mut memory = Memory::new([Slot::new(&mut a)], 0, 1);
+    let engine = engine(&mut heap, &mut memory);
+    let verify = checker(&engine);
+    let lines = Lines::default();
+    let lanes = lanes_of(&bed, "a");
+    let mut owner_bucket = bed.bucket();
+    let owner_calls = owner_bucket.calls.clone();
+    let w = bed.claim("a", &mut owner_bucket).unwrap();
+    let group = Group::new(
+        bed.config(),
+        Rc::new(RefCell::new(owner_bucket)),
+        Rc::new(RefCell::new(w)),
+        millis,
+        Box::new(lines.clone()),
+    )
+    .with_offload(&lanes);
+    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    let mut handle = bed.local("a");
+    let mut vfs = group.vfs("main.db", &mut handle).unwrap();
+    let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
+    exec(
+        &mut db,
+        "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)",
+    );
+    advance(15_000);
+    for _ in 0..3 {
+        rest_free(&group, &owner_calls).unwrap();
+        lanes.run_all();
+    }
+    rest_free(&group, &owner_calls).unwrap();
+    assert!(lines.has("published file=main.db"), "{:?}", lines.since(0));
+
+    // De volgende capture: de PUT van zijn manifest landt, het antwoord niet.
+    exec(&mut db, "INSERT INTO t VALUES (2)");
+    advance(15_000);
+    rest_free(&group, &owner_calls).unwrap();
+    lanes.run_all();
+    rest_free(&group, &owner_calls).unwrap();
+    assert_eq!(lanes.data.borrow().len(), 1, "het manifest is onderweg");
+    bed.faults.lost_puts.set(1);
+    lanes.run_all();
+    let n = lines.len();
+    rest_free(&group, &owner_calls).unwrap();
+    assert!(
+        group
+            .writer()
+            .borrow()
+            .check(group::time_at(millis()).unwrap())
+            .is_ok()
+    );
+
+    // De store hangt: elke call 10 s. De banen lopen niet (hun calls wachten);
+    // elk rustmoment is vrij, het opzoeken staat op de databaan.
+    assert!(bed.faults.down.get());
+    bed.faults.timeout_ms.set(10_000);
+    let mut resolving = false;
+    for v in 3..11 {
+        advance(2_000);
+        group.keep_lease();
+        rest_free(&group, &owner_calls).unwrap();
+        resolving |= !lanes.data.borrow().is_empty();
+        assert!(
+            count(&mut db, "SELECT count(*) FROM t") >= 2,
+            "lezen gaat door"
+        );
+        exec(&mut db, &format!("INSERT INTO t VALUES ({v})"));
+    }
+    assert!(
+        resolving,
+        "het opzoeken ging naar de databaan: {:?}",
+        lines.since(n)
+    );
+    assert!(!lines.since(n).iter().any(|l| l.starts_with("published")));
+
+    // De store antwoordt weer: de uitkomst landt (het manifest stond er), de
+    // publicatie gaat verder met elke write.
+    bed.faults.down.set(false);
+    let m = lines.len();
+    for _ in 0..8 {
+        advance(5_000);
+        group.keep_lease();
+        rest_free(&group, &owner_calls).unwrap();
+        lanes.run_all();
+        rest_free(&group, &owner_calls).unwrap();
+        lanes.run_all();
+    }
+    rest_free(&group, &owner_calls).unwrap();
+    assert!(
+        lines.since(m).iter().any(|l| l == "published file=main.db"),
+        "{:?}",
+        lines.since(m)
+    );
+    assert!(!lines.has("failed"), "{:?}", lines.since(0));
+    assert!(!lines.has("lost"), "{:?}", lines.since(0));
+    assert_eq!(count(&mut db, "SELECT count(*) FROM t"), 10);
+    drop(db);
+    drop(vfs);
+    group.flush().unwrap();
+    assert!(!group.has_changes());
+    release_group(&bed, group);
+    assert_eq!(rows_restored(&bed, &engine, "b"), 10);
+}
+
+/// Een database die SQLite alleen aanmaakte (een bijgevoegd jaarbestand, 0
+/// bytes) heeft niets te publiceren: geen fout in de rustmomenten, een flush
+/// lukt en niets blijft onbevestigd (10-12-2026: de stop hield anders de
+/// lease vast). Na een write wordt hij gewoon gepubliceerd.
+#[test]
+fn an_empty_database_has_nothing_to_publish() {
+    let _sqlite = SQLITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bed = Bed::new("empty");
+    let (mut heap, mut a) = (vec![0_u64; 4 << 20], vec![0_u8; 1 << 16]);
+    let mut memory = Memory::new([Slot::new(&mut a)], 0, 1);
+    let engine = engine(&mut heap, &mut memory);
+    let verify = checker(&engine);
+    let lines = Lines::default();
+    let lanes = lanes_of(&bed, "a");
+    let mut owner_bucket = bed.bucket();
+    let w = bed.claim("a", &mut owner_bucket).unwrap();
+    let group = Group::new(
+        bed.config(),
+        Rc::new(RefCell::new(owner_bucket)),
+        Rc::new(RefCell::new(w)),
+        millis,
+        Box::new(lines.clone()),
+    )
+    .with_offload(&lanes);
+    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    assert!(!group.prepare("2026.db", bed.local("a"), &verify).unwrap());
+    {
+        // Zoals SQLite een bijgevoegd bestand aanmaakt: leeg.
+        let mut local = bed.local("a");
+        let id = local.open(c"2026.db", OpenFlags(0x106)).unwrap();
+        local.close(id).unwrap();
+        assert_eq!(
+            std::fs::metadata(bed.root.join("a/demo/2026.db"))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+    let mut handle = bed.local("a");
+    let mut vfs = group.vfs("main.db", &mut handle).unwrap();
+    let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
+    exec(
+        &mut db,
+        "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)",
+    );
+    for _ in 0..4 {
+        advance(15_000);
+        group.rest().unwrap();
+        lanes.run_all();
+        group.rest().unwrap();
+        lanes.run_all();
+    }
+    group.rest().unwrap();
+    assert!(lines.has("published file=main.db"), "{:?}", lines.since(0));
+    assert!(!lines.has("failed"), "{:?}", lines.since(0));
+    assert!(!group.has_changes(), "een leeg bestand heeft niets");
+    drop(db);
+    drop(vfs);
+    group.flush().unwrap();
+    assert!(!group.has_changes());
+
+    // Een write in het jaarbestand: dan wel publiceren.
+    let mut year = bed.local("a");
+    let mut vfs = group.vfs("2026.db", &mut year).unwrap();
+    let mut db = engine.open_with(c"2026.db", &mut vfs).unwrap();
+    exec(
+        &mut db,
+        "CREATE TABLE y(v INTEGER); INSERT INTO y VALUES (1)",
+    );
+    assert!(group.has_changes());
+    advance(15_000);
+    group.rest().unwrap();
+    lanes.run_all();
+    group.rest().unwrap();
+    lanes.run_all();
+    group.rest().unwrap();
+    assert!(lines.has("published file=2026.db"), "{:?}", lines.since(0));
+    drop(db);
+    drop(vfs);
+    group.flush().unwrap();
+    assert!(!group.has_changes());
+    assert!(!lines.has("failed"), "{:?}", lines.since(0));
+}
+
+/// De lease verliep (de store antwoordde zijn hele termijn niet). De host
+/// claimt een nieuwe; volgde die precies de onze op (niemand had hem
+/// ertussen), dan neemt de groep hem in gebruik zonder iets opnieuw voor te
+/// bereiden: dezelfde verbinding schrijft door, de publicatie gaat verder met
+/// het nieuwe token. Had een ander hem ertussen, dan niet.
+#[test]
+fn a_new_lease_after_our_own_is_adopted_in_place() {
+    let _sqlite = SQLITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bed = Bed::new("adopt");
+    let (mut heap, mut a) = (vec![0_u64; 4 << 20], vec![0_u8; 1 << 16]);
+    let mut memory = Memory::new([Slot::new(&mut a)], 0, 1);
+    let engine = engine(&mut heap, &mut memory);
+    let verify = checker(&engine);
+    let lines = Lines::default();
+    let lanes = lanes_of(&bed, "a");
+    let mut owner_bucket = bed.bucket();
+    let w = bed.claim("a", &mut owner_bucket).unwrap();
+    let generation = w.generation();
+    let group = Group::new(
+        bed.config(),
+        Rc::new(RefCell::new(owner_bucket)),
+        Rc::new(RefCell::new(w)),
+        millis,
+        Box::new(lines.clone()),
+    )
+    .with_offload(&lanes);
+    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    let mut handle = bed.local("a");
+    let mut vfs = group.vfs("main.db", &mut handle).unwrap();
+    let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
+    exec(
+        &mut db,
+        "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)",
+    );
+    let lapse = |bed: &Bed| {
+        bed.faults.down.set(true);
+        bed.faults.timeout_ms.set(10_000);
+        let mut lost = false;
+        for _ in 0..10 {
+            advance(2_000);
+            if group.rest() == Err(Error::LeaseLost) {
+                lost = true;
+                break;
+            }
+            lanes.run_all();
+        }
+        assert!(lost, "{:?}", lines.since(0));
+        bed.faults.down.set(false);
+    };
+    // Een nieuwe lease voor deze node, zoals de host hem claimt.
+    let claim = || {
+        let mut bucket = bed.bucket();
+        bed.claim("a", &mut bucket).expect("de lease is verlopen")
+    };
+    lapse(&bed);
+    assert_eq!(group.standing(), Standing::Lost);
+    assert_eq!(
+        count(&mut db, "SELECT count(*) FROM t"),
+        1,
+        "lezen gaat door"
+    );
+    try_exec(&mut db, "INSERT INTO t VALUES (2)").unwrap_err();
+    // Een andere node nam de lease niet: de nieuwe volgt de onze op.
+    let next = claim();
+    assert_eq!(next.generation(), generation + 1);
+    assert!(group.adopt(next).is_none(), "in gebruik genomen");
+    assert_eq!(group.standing(), Standing::Valid);
+    assert_eq!(group.writer().borrow().generation(), generation + 1);
+    exec(&mut db, "INSERT INTO t VALUES (2)");
+    let n = lines.len();
+    for _ in 0..3 {
+        advance(15_000);
+        group.rest().unwrap();
+        lanes.run_all();
+        group.rest().unwrap();
+        lanes.run_all();
+    }
+    group.rest().unwrap();
+    assert!(
+        lines.since(n).iter().any(|l| l == "published file=main.db"),
+        "{:?}",
+        lines.since(n)
+    );
+    assert!(
+        !lines
+            .since(n)
+            .iter()
+            .any(|l| l.starts_with("lost") || l.starts_with("failed"))
+    );
+
+    // Weer verlopen, en nu had een andere node de lease ertussen: niet in
+    // gebruik nemen (de host bereidt de bestanden opnieuw voor).
+    lapse(&bed);
+    {
+        let mut bucket = bed.bucket();
+        bed.claim("x", &mut bucket).expect("x claimt");
+    }
+    advance(31_000);
+    let after = claim();
+    assert!(
+        group.adopt(after).is_some(),
+        "een ander had de lease ertussen"
+    );
+    assert_eq!(group.standing(), Standing::Lost);
+    try_exec(&mut db, "INSERT INTO t VALUES (3)").unwrap_err();
+    drop(db);
+    drop(vfs);
+    drop(group.close());
+}
+
+/// Een trage store laat de lease nooit verlopen: elke call van de lease kost 8 s (en
+/// antwoordt), terwijl de uploads falen en opnieuw geprobeerd worden. De backoff van de
+/// uploads houdt de vernieuwingen niet op (die hebben hun eigen baan en backoff), de eigenaar
+/// wacht nergens op, writes gaan door; als de store weer antwoordt, staat alles erin
+/// (10-12-2026: "replicatie en lease mag toch niet zo vast staan").
+#[test]
+fn a_slow_store_never_lets_the_lease_run_out() {
+    let _sqlite = SQLITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bed = Bed::new("slow");
+    let (mut heap, mut a) = (vec![0_u64; 4 << 20], vec![0_u8; 1 << 16]);
+    let mut memory = Memory::new([Slot::new(&mut a)], 0, 1);
+    let engine = engine(&mut heap, &mut memory);
+    let verify = checker(&engine);
+    let lines = Lines::default();
+    let lanes = lanes_of(&bed, "a");
+    let mut owner_bucket = bed.bucket();
+    let owner_calls = owner_bucket.calls.clone();
+    let w = bed.claim("a", &mut owner_bucket).unwrap();
+    let generation = w.generation();
+    let group = Group::new(
+        bed.config(),
+        Rc::new(RefCell::new(owner_bucket)),
+        Rc::new(RefCell::new(w)),
+        millis,
+        Box::new(lines.clone()),
+    )
+    .with_offload(&lanes);
+    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    let mut handle = bed.local("a");
+    let mut vfs = group.vfs("main.db", &mut handle).unwrap();
+    let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
+    exec(&mut db, "CREATE TABLE t(v INTEGER)");
+    bed.faults.lease_slow_ms.set(9_500);
+    bed.faults.data_down.set(true);
+    let mut rows = 0;
+    for v in 0..60 {
+        advance(1_000);
+        group.keep_lease();
+        rest_free(&group, &owner_calls).unwrap();
+        assert_eq!(group.standing(), Standing::Valid, "{:?}", lines.since(0));
+        exec(&mut db, &format!("INSERT INTO t VALUES ({v})"));
+        rows += 1;
+        lanes.run_all();
+    }
+    assert!(
+        lines.has("step=upload error=Object(Transport)"),
+        "{:?}",
+        lines.since(0)
+    );
+    bed.faults.lease_slow_ms.set(0);
+    bed.faults.data_down.set(false);
+    for _ in 0..6 {
+        advance(5_000);
+        rest_free(&group, &owner_calls).unwrap();
+        lanes.run_all();
+    }
+    rest_free(&group, &owner_calls).unwrap();
+    assert!(!lines.has("lost"), "{:?}", lines.since(0));
+    assert!(lines.has("published file=main.db"), "{:?}", lines.since(0));
+    assert_eq!(group.writer().borrow().generation(), generation);
+    drop(db);
+    drop(vfs);
+    group.flush().unwrap();
+    assert!(!group.has_changes());
+    release_group(&bed, group);
+    assert_eq!(rows_restored(&bed, &engine, "b"), rows);
 }

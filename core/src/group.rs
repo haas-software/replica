@@ -37,9 +37,9 @@
 //! - **Banen** ([`Group::with_offload`], zie [`crate::lanes`]): de uploads,
 //!   de PUT van hun manifest, het onderhoud en de lease buiten de stack van
 //!   de eigenaar. De eigenaar doet in rust alleen wat lokaal is: de capture,
-//!   en de marker vóór en na het manifest. Alleen een onzeker manifest (na
-//!   een PUT die faalde) lost hij in rust met de store op, en alleen als een
-//!   baan de store net hoorde.
+//!   en de marker vóór en na het manifest. Ook een onzeker manifest (na een
+//!   PUT die faalde) zoekt een baan op ([`Replica::resolve_begin`]); de
+//!   eigenaar wacht in rust nooit op de store.
 //! - **Welke writes de store heeft** ([`Publications`]): de nummers die de
 //!   eigenaar van elke database zijn captures geeft ([`Replica::begun`],
 //!   [`Synced::capture`]), gedeeld met wie wacht.
@@ -58,11 +58,11 @@ use crate::lanes::{DynStorage, DynStore, Job, Keep, KeepLease, Lane, LaneSide, O
 use crate::local::Name;
 use crate::object::{Object, Parallel, Replies, Store, StoreError};
 use crate::owner::{
-    Config as ReplicaConfig, Maintenance, Pending, Publishing, Replica, Synced, Vfs,
+    Config as ReplicaConfig, Maintenance, Pending, Publishing, Replica, Resolving, Synced, Vfs,
 };
 use crate::prepare::Reason;
 use crate::publications::Publications;
-use crate::replication::Uploaded;
+use crate::replication::{Resolution, Uploaded};
 use crate::time::Time;
 use crate::writer::{self, Backend, Held, Writer};
 use crate::{Error, Result, marker};
@@ -265,6 +265,8 @@ enum Landed {
     Published(Publishing, Result),
     /// Een onderhoudsbeurt liep ([`Replica::maintenance_finish`]).
     Maintained(Result<Synced>),
+    /// De store zei of een onzeker manifest landde ([`Replica::resolve_finish`]).
+    Resolved(Result<Resolution>),
 }
 /// Het antwoordvak van een job: `None` zolang hij loopt.
 type Slot<T> = Rc<RefCell<Option<T>>>;
@@ -444,8 +446,11 @@ pub const SETTLE_MS: u64 = 1_500;
 /// (ms): een vernieuwing onderweg houdt de Writer; zonder hem gaat de lease
 /// bij naam terug ([`Held::Named`]).
 pub const CLOSE_SETTLE_MS: u64 = 500;
-/// De store antwoordde een baan binnen zo lang (ms): hij antwoordt.
-const ANSWERED_MS: i64 = 10_000;
+/// De langste backoff na een mislukte vernieuwing van de lease (ms): één
+/// kleine call op zijn eigen baan, en een lease die niet vernieuwd wordt,
+/// verloopt. Na een time-out van 10 s en deze backoff blijft er van 30 s
+/// lease nog ruimte voor de volgende poging.
+const LEASE_BACKOFF_MS: i64 = 1_000;
 /// De langste backoff tussen twee pogingen na een fout: een zesde lease, zodat
 /// een store die weer antwoordt binnen een paar seconden gebruikt wordt, ruim
 /// vóór de lease verloopt.
@@ -482,8 +487,13 @@ struct Keeper<'h> {
     /// Store-stappen (vernieuwingen, publicaties) die op rij mislukten en
     /// opnieuw geprobeerd worden; 0 zolang de store antwoordt.
     retries: Cell<u32>,
-    /// Geen store-stap vóór dit moment (Unix-ms): de backoff na een fout.
+    /// Geen publicatie vóór dit moment (Unix-ms): de backoff na een fout.
     retry_at: Cell<i64>,
+    /// Geen vernieuwing van de lease vóór dit moment (Unix-ms). Met banen
+    /// zijn eigen korte backoff ([`LEASE_BACKOFF_MS`]), los van die van de
+    /// publicaties: een upload die faalt, houdt de lease niet op. Zonder
+    /// banen gelijk aan `retry_at`.
+    lease_retry_at: Cell<i64>,
     /// Wanneer de eerste van die fouten gebeurde (Unix-ms).
     failing_since: Cell<i64>,
     /// De laatste vernieuwing van de lease mislukte.
@@ -496,10 +506,6 @@ struct Keeper<'h> {
     offload: Cell<Option<&'h dyn Offload>>,
     /// Een [`Lane::Lease`]-vernieuwing die de eigenaar nog niet terugnam.
     lease_flight: RefCell<Option<Slot<Result>>>,
-    /// Wanneer een baan de store het laatst hoorde antwoorden (Unix-ms): de
-    /// eigenaar roept de store in rust (een onzeker manifest) alleen aan
-    /// zolang die antwoordt.
-    answered_at: Cell<i64>,
     /// Een vernieuwing op de eigenaar zelf loopt ([`Group::renew`]): de waiter
     /// zet er geen tweede op de leasebaan naast.
     renewing: Cell<bool>,
@@ -537,7 +543,7 @@ impl Keeper<'_> {
         if valid {
             Standing::Valid
         } else {
-            let wait = self.retry_at.get().saturating_sub(at).max(1000);
+            let wait = self.lease_retry_at.get().saturating_sub(at).max(1000);
             Standing::Held(u64::try_from(wait).unwrap_or(1000))
         }
     }
@@ -589,11 +595,26 @@ impl Keeper<'_> {
             // Writes wachten: de lease snel terug zodra de store antwoordt.
             backoff = backoff.min(2000);
         }
-        self.retry_at.set(at.saturating_add(backoff));
+        // Met banen heeft de lease zijn eigen korte backoff: elke gemiste
+        // vernieuwing brengt hem dichter bij het verlopen, en een poging kost
+        // de eigenaar niets (10-12-2026). Zonder banen vernieuwt de eigenaar
+        // zelf: één backoff voor alles, zoals altijd.
+        let lanes = self.offload.get().is_some();
         let next = if file == "lease" {
+            let backoff = if lanes {
+                backoff.min(LEASE_BACKOFF_MS)
+            } else {
+                self.retry_at.set(at.saturating_add(backoff));
+                backoff
+            };
+            self.lease_retry_at.set(at.saturating_add(backoff));
             self.lease_failing.set(true);
             backoff
         } else {
+            self.retry_at.set(at.saturating_add(backoff));
+            if !lanes {
+                self.lease_retry_at.set(at.saturating_add(backoff));
+            }
             let mut failing = self.files_failing.borrow_mut();
             if !failing.iter().any(|f| f == file) {
                 failing.push(String::from(file));
@@ -614,6 +635,7 @@ impl Keeper<'_> {
         }
         let n = self.retries.replace(0);
         self.retry_at.set(i64::MIN);
+        self.lease_retry_at.set(i64::MIN);
         let ms = (self.millis)().saturating_sub(self.failing_since.get());
         self.report.recovered(n, ms);
     }
@@ -637,7 +659,7 @@ impl Keeper<'_> {
     /// een lease die we niet kunnen houden). `Some(nu)` als hij mag.
     fn look(&self) -> Option<i64> {
         let at = (self.millis)();
-        if at.saturating_sub(self.lease_tried.get()) < 1000 || at < self.retry_at.get() {
+        if at.saturating_sub(self.lease_tried.get()) < 1000 || at < self.lease_retry_at.get() {
             return None;
         }
         self.lease_tried.set(at);
@@ -717,7 +739,12 @@ impl Keeper<'_> {
         match out {
             Ok(()) => {
                 self.lease_failing.set(false);
-                self.answered_at.set((self.millis)());
+                // Een vernieuwing die na het eind van de termijn landde: haar
+                // voorwaardelijke schrijf bewees dat niemand de lease sindsdien
+                // schreef. Hij is weer van ons, met hetzelfde token.
+                if self.fenced.get() && self.standing() != Standing::Lost {
+                    self.fenced.set(false);
+                }
                 Ok(())
             }
             Err(Error::Busy) => Ok(()),
@@ -784,13 +811,13 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
             lease_tried: Cell::new(i64::MIN),
             retries: Cell::new(0),
             retry_at: Cell::new(i64::MIN),
+            lease_retry_at: Cell::new(i64::MIN),
             failing_since: Cell::new(0),
             lease_failing: Cell::new(false),
             files_failing: RefCell::new(Vec::new()),
             fenced: Cell::new(false),
             offload: Cell::new(None),
             lease_flight: RefCell::new(None),
-            answered_at: Cell::new(i64::MIN),
             renewing: Cell::new(false),
         });
         Group {
@@ -871,6 +898,52 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     /// Waar de lease nu staat (zie [`Standing`]).
     pub fn standing(&self) -> Standing {
         self.keeper.standing()
+    }
+    /// Neemt `writer`, een nieuwe lease na het verlopen van de onze, in
+    /// gebruik zonder de databases opnieuw voor te bereiden: alleen als hij
+    /// precies onze verlopen lease opvolgde ([`Writer::succeeds`]: onze
+    /// eigenaar en generatie). Dan had niemand de lease ertussen en schreef
+    /// niemand anders in de store; de databases, hun markers en de dirty logs
+    /// gelden nog, alleen het token is nieuw. Writes gaan meteen door.
+    ///
+    /// `None`: in gebruik genomen. Anders (een ander had de lease ertussen, of
+    /// de onze geldt nog, of een vernieuwing van de oude is nog onderweg op de
+    /// leasebaan) komt `writer` terug: de host bereidt de databases dan onder
+    /// de nieuwe lease opnieuw voor (Prepare beslist of de lokale kopie nog
+    /// geldt). Geen I/O.
+    #[must_use]
+    pub fn adopt(&self, writer: Writer) -> Option<Writer> {
+        let k = &self.keeper;
+        let follows = k.writer.try_borrow().is_ok_and(|old| {
+            !old.is_lost()
+                && writer.generation() > old.generation()
+                && writer.succeeds() == Some((old.owner(), old.generation()))
+        });
+        if !follows || k.standing() != Standing::Lost {
+            return Some(writer);
+        }
+        // Een vernieuwing van de oude lease die nog op de baan staat, schreef
+        // straks op de nieuwe Writer: eerst afwachten. Een die landde, telt
+        // niet meer (de nieuwe lease volgde hem op).
+        let flying = k
+            .lease_flight
+            .borrow()
+            .as_ref()
+            .is_some_and(|slot| slot.borrow().is_none());
+        if flying {
+            return Some(writer);
+        }
+        let Ok(mut w) = k.writer.try_borrow_mut() else {
+            return Some(writer);
+        };
+        *w = writer;
+        drop(w);
+        *k.lease_flight.borrow_mut() = None;
+        k.fenced.set(false);
+        k.lease_failing.set(false);
+        k.lease_retry_at.set(i64::MIN);
+        k.lease_tried.set((k.millis)());
+        None
     }
     fn classify(&self, e: &Error) -> Failure {
         self.keeper.classify(e)
@@ -999,6 +1072,26 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
         );
         slot
     }
+    /// Zet het opzoeken van een onzeker manifest op [`Lane::Data`]: alleen de store.
+    fn push_resolve(&self, off: &dyn Offload, resolving: Resolving) -> Slot<Landed> {
+        let slot: Slot<Landed> = Rc::new(RefCell::new(None));
+        let back = slot.clone();
+        let domain = self.config.domain.clone();
+        off.push(
+            Lane::Data,
+            Job::of(move |side: &mut dyn LaneSide| {
+                let mut out = Err(Error::State);
+                let opened = side.files(&domain, &mut |_, s| {
+                    out = resolving.run(&mut DynStore(s));
+                });
+                if opened.is_err() {
+                    out = Err(Error::Storage(replica_sqlite::Error::CANNOT_OPEN));
+                }
+                *back.borrow_mut() = Some(Landed::Resolved(out));
+            }),
+        );
+        slot
+    }
     fn replica_config(&self, file: &str) -> Result<ReplicaConfig> {
         let (endpoint, bucket) = self.store.borrow().identity();
         let destination = self.config.destination(&endpoint, &bucket, file)?;
@@ -1111,7 +1204,16 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
                 return Err(self.lost("lease", "renew", None, self.keeper.loss()));
             }
             // In de backoff: het volgende rustmoment daarna probeert opnieuw.
-            _ if !all && (self.keeper.millis)() < self.keeper.retry_at.get() => return Ok(()),
+            _ if !all
+                && (self.keeper.millis)()
+                    < self
+                        .keeper
+                        .retry_at
+                        .get()
+                        .max(self.keeper.lease_retry_at.get()) =>
+            {
+                return Ok(());
+            }
             _ => {}
         }
         if let Err(e) = self.renew() {
@@ -1216,23 +1318,29 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     /// 2. De lease gaat op [`Lane::Lease`] als een vernieuwing aan de beurt is.
     /// 3. Per database, tenzij er een job van hem onderweg is: de capture van
     ///    wat veranderde als zijn interval voorbij is ([`Replica::begin`]:
-    ///    lokaal) en zijn upload op [`Lane::Data`]; anders een onderhoudsbeurt
-    ///    als die aan de beurt is ([`Replica::maintenance_begin`]).
+    ///    lokaal) en zijn upload op [`Lane::Data`] (een onzeker manifest
+    ///    eerst: [`Replica::resolve_begin`], het opzoeken op [`Lane::Data`]);
+    ///    anders een onderhoudsbeurt als die aan de beurt is
+    ///    ([`Replica::maintenance_begin`]).
     ///
     /// Niets nieuws begint zolang de lease voorbij zijn schrijfdeadline is of
     /// in de backoff na een fout. `all` (een flush): eerst even wachten op de
     /// banen ([`Offload::settle`]), terugnemen wat ze deden, niets beginnen.
     fn sync_lanes(&self, off: &dyn Offload, all: bool) -> Result {
+        // Eerst een vernieuwing die landde: ook een die na het eind van de
+        // termijn landde, houdt de lease (zie [`Keeper::lease_landed`]).
+        self.lease_landed()?;
         if self.standing() == Standing::Lost {
             return Err(self.lost("lease", "renew", None, self.keeper.loss()));
         }
         if all {
             off.settle(SETTLE_MS);
+            self.lease_landed()?;
         }
-        self.lease_landed()?;
         let at = (self.keeper.millis)();
         let backoff = at < self.keeper.retry_at.get();
-        if !all && !backoff && self.lease_due(at) && self.push_lease(off) {
+        let lease_backoff = at < self.keeper.lease_retry_at.get();
+        if !all && !lease_backoff && self.lease_due(at) && self.push_lease(off) {
             self.keeper.lease_tried.set(at);
         }
         let valid = self.standing() == Standing::Valid;
@@ -1257,9 +1365,6 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
                 let (step, out) = match l {
                     Landed::Upload(pending, uploaded) if all => {
                         // Een flush publiceert de rest toch op de eigenaar.
-                        if uploaded.is_ok() {
-                            self.keeper.answered_at.set(at);
-                        }
                         let mut store = self.store.borrow_mut();
                         let out =
                             f.replica
@@ -1267,9 +1372,6 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
                         ("upload", out)
                     }
                     Landed::Upload(pending, uploaded) => {
-                        if uploaded.is_ok() {
-                            self.keeper.answered_at.set(at);
-                        }
                         match f.replica.finish_begin(&mut f.sync, pending, uploaded, now) {
                             Ok(publishing) => {
                                 // De PUT van het manifest op de baan: de
@@ -1281,17 +1383,14 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
                         }
                     }
                     Landed::Published(publishing, put) => {
-                        if put.is_ok() {
-                            self.keeper.answered_at.set(at);
-                        }
                         let out = f.replica.finish_end(&mut f.sync, publishing, put, now);
                         ("upload", out)
                     }
                     Landed::Maintained(round) => {
-                        if round.is_ok() {
-                            self.keeper.answered_at.set(at);
-                        }
                         ("maintain", f.replica.maintenance_finish(&mut f.sync, round))
+                    }
+                    Landed::Resolved(found) => {
+                        ("resolve", f.replica.resolve_finish(&mut f.sync, found, now))
                     }
                 };
                 // Alleen het eigen nummer van de capture landt: een capture die
@@ -1319,10 +1418,21 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
                 continue;
             }
             if f.replica.is_due(now) {
-                // Een onzeker manifest wordt in `begin` opgelost, in rust, met
-                // store-calls: alleen zolang de banen de store horen antwoorden.
+                // Een onzeker manifest zoekt een baan op; de capture wacht tot
+                // de uitkomst terug is (een `begin` loste het anders in rust
+                // op, met calls van de eigenaar op de store: 10-12-2026, rusten
+                // van 27 s terwijl de store niet antwoordde).
                 let uncertain = f.replica.try_marker().is_ok_and(|m| m.uncertain != 0);
-                if uncertain && at.saturating_sub(self.keeper.answered_at.get()) > ANSWERED_MS {
+                if uncertain && !f.replica.resumes() {
+                    match f.replica.resolve_begin(now) {
+                        Ok(Some(resolving)) => f.flight = Some(self.push_resolve(off, resolving)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            if let Some(e) = self.lane_failed(&f.name, "resolve", e)? {
+                                first.get_or_insert(e);
+                            }
+                        }
+                    }
                     continue;
                 }
                 let begun = {

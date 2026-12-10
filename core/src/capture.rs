@@ -264,7 +264,8 @@ pub struct Plan {
     shadow: Shared,
 }
 impl Plan {
-    /// `None`: niets veranderde en de grootte bleef gelijk; er is geen capture.
+    /// `None`: niets veranderde en de grootte bleef gelijk, of een snapshot
+    /// van een lege database (0 bytes, nog nooit geschreven); er is geen capture.
     pub fn new<B: replica_sqlite::Storage>(
         b: &mut B,
         path: Name,
@@ -285,6 +286,12 @@ impl Plan {
         }
         let mut file = File::open(b, &path, false)?;
         let size = file.size()?;
+        if size == 0 && snapshot {
+            // Nog nooit geschreven (SQLite maakt een bijgevoegd bestand leeg
+            // aan): geen database en niets te publiceren, geen schade.
+            file.close()?;
+            return Ok(None);
+        }
         let mut header = [0u8; 100];
         file.read(0, &mut header)?;
         file.close()?;

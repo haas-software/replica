@@ -106,7 +106,29 @@ rust alleen lokaal werk, sinds v3.2.6 ook bij het manifest:
    de marker duurzaam onzeker op zijn sequence;
 3. `Replica::finish_end` nadat de databaan de PUT deed: de marker op de
    nieuwe sequence en de bevestiging van de tracking. Een mislukte PUT laat de
-   marker onzeker; de volgende capture lost hem op.
+   marker onzeker. Sinds v3.2.9 zoekt de databaan dat op
+   (`Replica::resolve_begin`, `Resolving::run`, `Replica::resolve_finish`):
+   de eigenaar roept de store in rust nooit aan, ook niet voor een onzeker
+   manifest (10-12-2026: rusten van 27 s terwijl de store niet antwoordde).
+   De capture wacht tot de uitkomst terug is; SQL schrijft door.
+
+De lease (v3.2.9):
+
+- een vernieuwing voorbij de schrijfdeadline is eerst dezelfde ene
+  voorwaardelijke schrijf op onze handle (`renew_or_reclaim`); pas als die
+  verliest, lezen en heroveren. Een trage store kostte anders twee calls in
+  de laatste derde van de lease;
+- de backoff na een mislukte vernieuwing is hoogstens 1 s, los van die van
+  de publicaties: een upload die faalt, houdt de lease niet op;
+- een vernieuwing die na het eind van de termijn landt, houdt de lease (haar
+  voorwaardelijke schrijf bewees dat niemand hem schreef);
+- verliep hij toch, dan neemt `Group::adopt` de nieuwe lease van de host in
+  gebruik zonder de databases opnieuw voor te bereiden, als die precies de
+  onze opvolgde (`Writer::succeeds`): niemand anders schreef dan in de store.
+
+Een lege database (0 bytes, door SQLite alleen aangemaakt) heeft niets te
+publiceren: de capture geeft `None` en `Replica::has_changes` is `false` tot
+er een write komt.
 
 De leasebaan doet de vernieuwing, nooit achter een upload; de databaan de
 uploads, de PUT van het manifest (`Publishing::put`, met een fence op de

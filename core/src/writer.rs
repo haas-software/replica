@@ -37,6 +37,9 @@ pub struct Writer {
     generation: u64,
     confirmed: u64,
     lost: bool,
+    /// De lease die deze claim opvolgde (eigenaar en generatie zoals de
+    /// claim hem las); `None` als er geen stond.
+    succeeds: Option<(String, u64)>,
 }
 fn millis(now: Time) -> Result<u64> {
     if now.seconds() < 1_577_836_800 {
@@ -82,6 +85,10 @@ pub fn claim<B: Storage, L: Backend>(
         Ok((state, _)) if !state.owner.is_empty() => Some(string(&state.owner)?),
         _ => None,
     };
+    let succeeds = match (&read, &leader) {
+        (Ok((state, _)), Some(owner)) => Some((string(owner)?, state.generation)),
+        _ => None,
+    };
     match discovery.plan_claim(read, at) {
         Claim::Write { prev, state } => {
             let written = lease.write(&prev, &state);
@@ -92,6 +99,7 @@ pub fn claim<B: Storage, L: Backend>(
                     generation: state.generation,
                     confirmed: at,
                     lost: false,
+                    succeeds,
                 })),
                 // Een andere node won de race op dezelfde handle.
                 Err(hop_discovery::Error::LeaseHeld) => Ok(Role::Reader { leader }),
@@ -110,6 +118,13 @@ impl Writer {
     /// De eigenaar in de lease: `node#achtervoegsel`.
     pub fn owner(&self) -> &str {
         self.discovery.node_addr()
+    }
+    /// De lease die deze claim opvolgde: de eigenaar en generatie die de
+    /// claim las, `None` als er geen lease stond. Volgde hij precies de eigen
+    /// verlopen lease van een schrijver op (diens eigenaar en generatie), dan
+    /// had niemand de lease ertussen: niemand anders schreef in de store.
+    pub fn succeeds(&self) -> Option<(&str, u64)> {
+        self.succeeds.as_ref().map(|(o, g)| (o.as_str(), *g))
     }
     /// Is de lease blijvend verloren (een andere houder)?
     pub fn is_lost(&self) -> bool {
@@ -176,6 +191,20 @@ impl Writer {
                 self.lost = true;
                 Err(Error::LeaseLost)
             }
+        }
+    }
+    /// Als [`Writer::renew_request`], maar ook voorbij de schrijfdeadline:
+    /// de voorwaardelijke schrijf op onze laatste handle is zelf het bewijs
+    /// dat niemand de lease sindsdien schreef. `None` zonder handle (dan eerst
+    /// lezen, [`Writer::reclaim_request`]).
+    fn extend_request(&mut self, now: Time) -> Result<Option<Renewal>> {
+        if self.lost {
+            return Err(Error::LeaseLost);
+        }
+        let at = millis(now)?;
+        match self.discovery.renew_op(at) {
+            RenewOp::Write { prev, state } => Ok(Some(Renewal { at, prev, state })),
+            RenewOp::Claim => Ok(None),
         }
     }
     /// De uitkomst van `lease.write(&renewal.prev, &renewal.state)`. Een
@@ -318,14 +347,23 @@ pub fn renew_or_reclaim<L: Backend + ?Sized>(
         w.check(now).is_ok()
     };
     let mut at = millis(now)?;
-    if valid {
-        let renewal = writer
-            .try_borrow_mut()
-            .map_err(|_| Error::Busy)?
-            .renew_request(now)?;
-        let Some(renewal) = renewal else {
-            return Ok(());
-        };
+    // Geldig: op leeftijd. Voorbij de schrijfdeadline: eerst dezelfde ene
+    // voorwaardelijke schrijf op onze handle; pas als die verliest, lezen en
+    // heroveren. Een trage store kostte anders twee calls (lezen en
+    // schrijven) precies in de laatste derde van de lease, en liet hem zo
+    // verlopen (een host-app, 10-12-2026).
+    let renewal = {
+        let mut w = writer.try_borrow_mut().map_err(|_| Error::Busy)?;
+        if valid {
+            w.renew_request(now)?
+        } else {
+            w.extend_request(now)?
+        }
+    };
+    if valid && renewal.is_none() {
+        return Ok(());
+    }
+    if let Some(renewal) = renewal {
         let written = lease.write(&renewal.prev, &renewal.state);
         let renewed = writer
             .try_borrow_mut()
