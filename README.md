@@ -12,7 +12,7 @@ The vendored SQLite sources are public domain.
 
 ## Status
 
-Version **3.2.8**. The library covers the whole life cycle of a replicated
+Version **3.2.9**. The library covers the whole life cycle of a replicated
 database: change tracking, prepare/restore, snapshots and increments, recovery
 from uncertain publications, compaction, retention, generation cleanup, a
 restore-point catalogue, offline fetch, and a single-writer lease in S3 with
@@ -72,7 +72,7 @@ those pages at a checkpoint.
 
 Replica follows the HopOS version numbers; a Replica-only patch may run ahead
 of its HopOS pin (3.2.5 and 3.2.6 pinned HopOS v3.2.4; 3.2.7 pinned HopOS
-v3.2.5; 3.2.8 pins HopOS v3.2.6). Consumers pin a tag, not a branch revision.
+v3.2.5; 3.2.8 and 3.2.9 pin HopOS v3.2.6). Consumers pin a tag, not a branch revision.
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
