@@ -1428,3 +1428,149 @@ fn a_slow_store_never_lets_the_lease_run_out() {
     release_group(&bed, group);
     assert_eq!(rows_restored(&bed, &engine, "b"), rows);
 }
+
+/// REVIEW v3.2.9, finding 6: one database whose lane job comes back with an
+/// error that is neither transport nor the lease (here: its spool is gone;
+/// equally `Unproven` or `Limit` from a maintenance round) ends the whole
+/// flush. `Group::sync` returns on the error of `sync_lanes` before the
+/// owner publishes the other databases, so a database with nothing wrong
+/// stays unpublished at the close.
+///
+/// Expected: the flush still publishes `2026.db`. Actual: it returns the
+/// error of `main.db` and `2026.db` is not published.
+#[test]
+fn review_a_failed_job_of_one_database_does_not_keep_the_flush_from_the_others() {
+    let _sqlite = SQLITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bed = Bed::new("review-flush");
+    let (mut heap, mut a) = (vec![0_u64; 4 << 20], vec![0_u8; 1 << 16]);
+    let mut memory = Memory::new([Slot::new(&mut a)], 0, 1);
+    let engine = engine(&mut heap, &mut memory);
+    let verify = checker(&engine);
+    let lines = Lines::default();
+    let lanes = lanes_of(&bed, "a");
+    let mut owner_bucket = bed.bucket();
+    let w = bed.claim("a", &mut owner_bucket).unwrap();
+    let group = Group::new(
+        bed.config(),
+        Rc::new(RefCell::new(owner_bucket)),
+        Rc::new(RefCell::new(w)),
+        millis,
+        Box::new(lines.clone()),
+    )
+    .with_offload(&lanes);
+    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    assert!(!group.prepare("2026.db", bed.local("a"), &verify).unwrap());
+    {
+        // As SQLite creates an attached file: empty.
+        let mut local = bed.local("a");
+        let id = local.open(c"2026.db", OpenFlags(0x106)).unwrap();
+        local.close(id).unwrap();
+    }
+    {
+        let mut handle = bed.local("a");
+        let mut vfs = group.vfs("main.db", &mut handle).unwrap();
+        let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
+        exec(
+            &mut db,
+            "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)",
+        );
+    }
+    // The capture of main.db is taken; its upload waits on the data lane.
+    advance(15_000);
+    group.rest().unwrap();
+    assert_eq!(lanes.data.borrow().len(), 1, "the upload of main.db");
+    // Its spool is lost before the lane gets to it.
+    std::fs::remove_file(bed.root.join("a/demo/main.db.replica-capture")).unwrap();
+    // Meanwhile the year file gets its first write.
+    {
+        let mut year = bed.local("a");
+        let mut vfs = group.vfs("2026.db", &mut year).unwrap();
+        let mut db = engine.open_with(c"2026.db", &mut vfs).unwrap();
+        exec(
+            &mut db,
+            "CREATE TABLE y(v INTEGER); INSERT INTO y VALUES (1)",
+        );
+    }
+    // The close: everything that can be published, is.
+    let flushed = group.flush();
+    assert!(
+        lines.has("published file=2026.db"),
+        "flush gave {flushed:?} and left 2026.db unpublished: {:?}",
+        lines.since(0)
+    );
+}
+
+/// REVIEW v3.2.9, finding 7: releasing the lease does not stop a job that is
+/// still on a lane. `Group::close` hands the lease back by name
+/// (`Held::Named`) while a `Publishing` on the data lane still shares the
+/// `Writer`; nobody marks that Writer lost, its write deadline is up to two
+/// thirds of the term away, so `Publishing::put` passes its fence and writes
+/// the manifest (and `current`) after the lease object is gone and a
+/// successor may have claimed it and restored the older state.
+///
+/// Expected: nothing reaches the store under a released lease. Actual: the
+/// snapshot manifest and `current` land after the release.
+#[test]
+fn review_no_manifest_lands_after_the_lease_is_released() {
+    let _sqlite = SQLITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bed = Bed::new("review-release");
+    let (mut heap, mut a) = (vec![0_u64; 4 << 20], vec![0_u8; 1 << 16]);
+    let mut memory = Memory::new([Slot::new(&mut a)], 0, 1);
+    let engine = engine(&mut heap, &mut memory);
+    let verify = checker(&engine);
+    let lines = Lines::default();
+    let lanes = lanes_of(&bed, "a");
+    let mut owner_bucket = bed.bucket();
+    let w = bed.claim("a", &mut owner_bucket).unwrap();
+    let group = Group::new(
+        bed.config(),
+        Rc::new(RefCell::new(owner_bucket)),
+        Rc::new(RefCell::new(w)),
+        millis,
+        Box::new(lines.clone()),
+    )
+    .with_offload(&lanes);
+    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    {
+        let mut handle = bed.local("a");
+        let mut vfs = group.vfs("main.db", &mut handle).unwrap();
+        let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
+        exec(
+            &mut db,
+            "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)",
+        );
+    }
+    // Capture, upload, and the manifest PUT waits on the data lane.
+    advance(15_000);
+    group.rest().unwrap();
+    lanes.run_all();
+    group.rest().unwrap();
+    assert_eq!(lanes.data.borrow().len(), 1, "the manifest is on its way");
+    let current = "replica/demo/main.db/current";
+    assert_eq!(bed.bucket().get(current, 255), Err(StoreError::Missing));
+    // The host closes and releases; a successor claims at once.
+    let held = group.close().unwrap();
+    assert!(
+        matches!(held, Held::Named { .. }),
+        "the job shares the Writer"
+    );
+    let (out, _) = group::release(&mut bed.bucket(), &bed.config().lease_key(), TTL, held);
+    out.unwrap();
+    let mut successor = bed.bucket();
+    assert!(
+        bed.claim("b", &mut successor).is_some(),
+        "the lease is free"
+    );
+    // The lane gets to the old owner's job.
+    advance(1_000);
+    lanes.run_all();
+    assert_eq!(
+        bed.bucket().get(current, 255),
+        Err(StoreError::Missing),
+        "the old owner published after it released the lease, under the successor's term"
+    );
+}
