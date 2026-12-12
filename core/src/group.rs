@@ -449,15 +449,29 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     }
     /// Vóór het sluiten: van elke database met wijzigingen het beeld nemen,
     /// de pomp hoogstens [`SETTLE_MS`] de tijd geven en bevestigen wat landde.
-    /// Geeft de databases terug die dan nog iets hebben dat niet in de store
-    /// staat: leeg als alles gepubliceerd is. Wat overblijft, staat lokaal
-    /// duurzaam (de intentie en de dirty log) voor de volgende eigenaar van
-    /// dit volume; een andere node krijgt het vorige herstelpunt.
+    /// Een snapshot die in stappen gelezen wordt, leest de eigenaar hier door,
+    /// ook hoogstens [`SETTLE_MS`] (op de monotone klok): een kleine database
+    /// is dan uit, een grote niet. Geeft de databases terug die dan nog iets
+    /// hebben dat niet in de store staat: leeg als alles gepubliceerd is. Wat
+    /// overblijft, staat lokaal duurzaam (de intentie en de dirty log) voor de
+    /// volgende eigenaar van dit volume; een andere node krijgt het vorige
+    /// herstelpunt.
     pub fn flush(&self) -> Result<Vec<String>> {
+        let until = (self.mono)().saturating_add(SETTLE_MS);
         let mut left = SETTLE_MS;
         loop {
             self.round(true)?;
-            let flying = self.files.borrow().iter().any(|f| f.flight.is_some());
+            let (flying, reading) = {
+                let files = self.files.borrow();
+                (
+                    files.iter().any(|f| f.flight.is_some()),
+                    files.iter().any(|f| f.replica.is_reading()),
+                )
+            };
+            // Lokaal werk: zolang het recht geldt, leest elke ronde verder.
+            if reading && matches!(self.phase(), Phase::Valid(_)) && (self.mono)() < until {
+                continue;
+            }
             if !flying || left == 0 {
                 break;
             }

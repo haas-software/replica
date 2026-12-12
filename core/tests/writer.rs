@@ -373,10 +373,10 @@ fn a_revoked_lease_is_written_expired_once_and_the_next_claim_does_not_wait() {
     let (found, _) = lease.inner.read().unwrap();
     assert_eq!(
         (found.generation, &found.owner, found.expires_at),
-        (1, &stored.owner, 1_790_765_296_000 + 7_000)
+        (1, &stored.owner, 1_790_765_296_000 + 7_000 - 1)
     );
-    // Seven seconds after the first claim instead of thirty.
-    let b = writer(claim(&mut fs, &mut lease, "b", TTL, at(7_001), mono(7_001)).unwrap());
+    // Seven seconds after the first claim instead of thirty, at that very moment.
+    let b = writer(claim(&mut fs, &mut lease, "b", TTL, at(7_000), mono(7_000)).unwrap());
     assert_eq!(b.generation(), 2);
     // A late expire of the old owner loses on its handle: b keeps the lease.
     let held = lease.inner.read().unwrap().0;

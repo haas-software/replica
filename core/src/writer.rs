@@ -361,8 +361,9 @@ impl Lease {
         self.right.phase(mono)
     }
     /// Na het intrekken ([`Right::revoke`], de eigenaar sloot): de lease nog
-    /// één keer schrijven met `expires_at` op nu, zodat een overdracht of
-    /// heropening niet de hele termijn wacht. Voorwaardelijk op de laatste
+    /// één keer schrijven met `expires_at` op nu (verlopen voor elke claim
+    /// vanaf dit moment), zodat een overdracht of heropening niet de hele
+    /// termijn wacht. Voorwaardelijk op de laatste
     /// handle, dezelfde generatie, geen delete; lukt het niet, dan verloopt
     /// de lease vanzelf. Doet niets zolang het recht niet ingetrokken is.
     pub fn expire<L: Backend + ?Sized>(&mut self, lease: &mut L, now: Time, mono: u64) {
@@ -371,7 +372,10 @@ impl Lease {
         };
         let at = self.wall(now, mono);
         if let RenewOp::Write { prev, mut state } = self.discovery.renew_op(at) {
-            state.expires_at = at;
+            // Eén milliseconde terug: een claim neemt een lease over zodra
+            // zijn klok voorbij `expires_at` is, dus ook een op dit moment.
+            // De kale wandklok als die vroeger is: weggeven mag altijd eerder.
+            state.expires_at = at.min(now).saturating_sub(1);
             let _ = lease.write(&prev, &state);
         }
     }

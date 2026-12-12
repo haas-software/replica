@@ -364,7 +364,7 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
     clock.set(Some(closed));
     turn(0);
     let expired = LeaseState {
-        expires_at: u64::try_from(closed).unwrap(),
+        expires_at: u64::try_from(closed).unwrap() - 1,
         ..before.1.clone()
     };
     assert_eq!((calls(), stored()), ((before.0.0 + 1, before.0.1), expired));
