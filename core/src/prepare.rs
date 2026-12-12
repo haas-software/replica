@@ -34,11 +34,13 @@
 //!
 //! [`Restoring`] is het ene herstel, in stappen: [`Restoring::begin`], een
 //! ronde GETs per [`Restoring::step`], [`Restoring::seal`], en dan
-//! [`install`] (de controle, de kopie als die nodig is, de marker).
-//! [`reconcile`] doet ze achter elkaar; een host met een job-rij doet de
-//! stappen in een job en [`install`] op de eigenaar. Een compleet lokaal
-//! bestand blijft staan tot de herstelde kopie compleet en gecontroleerd is
-//! ([`crate::restore`]).
+//! [`install`] (de controle, de kopie, de marker). De pagina's gaan altijd
+//! naar een scratchbestand; de bestemming verandert pas in [`install`]
+//! ([`crate::restore`]). [`reconcile`] doet de stappen achter elkaar; een
+//! host met een job-rij doet ze in een job en [`install`] op de eigenaar, in
+//! hetzelfde leven: een herstel dat een leven niet afmaakte, begint in het
+//! volgende opnieuw bij de tip van dan ([`Restoring::begin`] gooit het
+//! zegel van een eerder herstel weg).
 use crate::{
     Error, Result,
     local::{File, Name},
@@ -508,11 +510,10 @@ pub struct Restoring {
     restore: restore::Restore,
 }
 impl Restoring {
-    /// Begint het herstel van `options.path`. `None`: de store heeft dit
-    /// bestand niet, en er is niets veranderd. Staat er lokaal een compleet
-    /// bestand, dan blijft het staan tot [`install`]; anders gaan de pagina's
-    /// rechtstreeks in het bestand, onder de herstelintentie. Roept de store
-    /// aan.
+    /// Begint het herstel van `options.path`, naar het scratchbestand
+    /// ernaast. `None`: de store heeft dit bestand niet, en er is niets
+    /// veranderd. Wat er lokaal staat, blijft staan tot [`install`]. Roept
+    /// de store aan.
     pub fn begin<B: Storage, S: Store>(
         b: &mut B,
         store: &mut S,
@@ -526,20 +527,13 @@ impl Restoring {
         Self::from(b, options, tip).map(Some)
     }
     fn from<B: Storage>(b: &mut B, options: &Options<'_>, tip: Tip) -> Result<Self> {
-        // Het zegel van een eerder herstel naar scratch hoort bij díe bytes.
+        // Het zegel van een eerder herstel hoort bij díe bytes en díe tip.
         let sealed = options.path.suffix(restore::SCRATCH)?.suffix(".replica")?;
         if b.exists(sealed.cstr()?)? {
             b.remove(sealed.cstr()?, true)?;
         }
-        let direct = !restore::is_complete(b, options.path)?;
-        let restore = restore::Restore::begin(
-            b,
-            &tip.layout,
-            None,
-            options.path,
-            options.page_limit,
-            direct,
-        )?;
+        let restore =
+            restore::Restore::begin(b, &tip.layout, None, options.path, options.page_limit)?;
         Ok(Self { tip, restore })
     }
     /// Hoe ver het herstel is.
@@ -557,18 +551,13 @@ impl Restoring {
     ) -> Result<bool> {
         self.restore.step(b, store, &self.tip.layout, streams)
     }
-    /// Elk deel is er: elke pagina aanwezig, het bestand duurzaam, en de
-    /// marker van een voltooid herstel ernaast (bij een herstel naar scratch:
-    /// naast het scratchbestand). Het bestand telt nog niet als lokaal: dat
-    /// doet [`install`], op de eigenaar.
+    /// Elk deel is er: elke pagina aanwezig, het scratchbestand duurzaam, en
+    /// de marker van een voltooid herstel ernaast (het zegel). De bestemming
+    /// is onaangeroerd: [`install`] vervangt haar, op de eigenaar.
     pub fn seal<B: Storage>(self, b: &mut B, options: &Options<'_>) -> Result {
         let staged = self.restore.finish(b)?;
         let value = restored_marker(options, &self.tip, &staged.result())?;
-        if restore::is_complete(b, options.path)? {
-            // Naar scratch: de bestemming blijft tot `install` onaangeroerd.
-            return LocalMarker::new(options.path.suffix(restore::SCRATCH)?, value)?.save(b);
-        }
-        settle_marker(b, options, value)
+        LocalMarker::new(options.path.suffix(restore::SCRATCH)?, value)?.save(b)
     }
 }
 /// De marker en de tracking van een net herstelde database op haar plaats.
@@ -590,14 +579,19 @@ fn result_of(m: &Marker) -> restore::Restored {
     }
 }
 /// Het slot van een herstel, op de eigenaar: wat [`Restoring::seal`]
-/// achterliet controleren (`verify` krijgt de complete herstelde database:
-/// het scratchbestand, of de bestemming onder haar intentie), een
-/// scratchkopie over de bestemming zetten, en de intentie weg. Daarna is het
-/// bestand lokaal en compleet, en opent [`open_local`] het.
+/// achterliet controleren (`verify` krijgt het complete scratchbestand), de
+/// kopie over de bestemming zetten, de marker, en de intentie weg. Daarna is
+/// het bestand lokaal en compleet, en opent [`open_local`] het.
 ///
 /// `false`: er ligt geen afgerond herstel; er is niets veranderd. Na een
-/// crash halverwege doet dezelfde call het opnieuw. Mislukt de controle, dan
-/// blijft een compleet lokaal bestand zoals het was.
+/// crash halverwege de kopie doet dezelfde call het opnieuw. Mislukt de
+/// controle, dan blijft de bestemming zoals zij was.
+///
+/// Alleen in het leven (onder de lease) dat het herstel begon: het zegel
+/// draagt de tip van toen. Een host bewaart een herstel dat klaarligt dus
+/// niet over een sluiting heen; het volgende leven begint opnieuw
+/// ([`Restoring::begin`]). Gebeurt het toch, dan eindigt de keten in de store
+/// vóór wat een eerdere houder daarna nog had ([`crate::manifest::Layout::new`]).
 pub fn install<B: Storage>(
     b: &mut B,
     options: &Options<'_>,
@@ -605,27 +599,15 @@ pub fn install<B: Storage>(
 ) -> Result<bool> {
     let scratch = options.path.suffix(restore::SCRATCH)?;
     let sealed = scratch.suffix(".replica")?;
-    if b.exists(sealed.cstr()?)? {
-        let value = LocalMarker::load(b, scratch)?.value;
-        let staged = restore::Staged::found(options.path, true, result_of(&value))?;
-        let installed = staged.verify(b, verify)?.install(b)?;
-        settle_marker(b, options, value)?;
-        b.remove(sealed.cstr()?, true)?;
-        installed.commit(b)?;
-        return Ok(true);
-    }
-    if !b.exists(options.path.suffix(restore::INTENT)?.cstr()?)?
-        || !b.exists(options.path.suffix(".replica")?.cstr()?)?
-    {
+    if !b.exists(sealed.cstr()?)? {
         return Ok(false);
     }
-    // Rechtstreeks hersteld: de marker onder de intentie is het zegel.
-    let value = LocalMarker::load(b, options.path)?.value;
-    if !value.complete || !value.clean {
-        return Ok(false);
-    }
-    let staged = restore::Staged::found(options.path, false, result_of(&value))?;
-    staged.verify(b, verify)?.install(b)?.commit(b)?;
+    let value = LocalMarker::load(b, scratch)?.value;
+    let staged = restore::Staged::found(options.path, result_of(&value))?;
+    let installed = staged.verify(b, verify)?.install(b)?;
+    settle_marker(b, options, value)?;
+    b.remove(sealed.cstr()?, true)?;
+    installed.commit(b)?;
     Ok(true)
 }
 /// Vergelijkt `options.path` met de store en doet wat de vijf regels zeggen

@@ -1,15 +1,19 @@
-//! Het ene herstel: de committed bytes in stappen naar een doelbestand, dan
-//! verificatie, dan (als het doel een scratchbestand is) de kopie over de
-//! bestemming onder een duurzame intentie.
+//! Het ene herstel: de committed bytes in stappen naar een scratchbestand,
+//! dan verificatie, dan de kopie over de bestemming onder een duurzame
+//! intentie.
 //!
-//! Een herstel maakt een compleet lokaal bestand nooit stuk voordat de
-//! herstelde kopie compleet en gecontroleerd is: staat er al een compleet
-//! bestand op de bestemming, dan gaan de pagina's naar scratch
-//! (`.replica-restore-data`) en vervangt pas [`Verified::install`] de
-//! bestemming. Staat er niets compleets (geen bestand, of een bestand onder
-//! een intentie), dan gaan de pagina's rechtstreeks in de bestemming, onder
-//! de intentie (`.replica-restoring`) van de eerste tot de laatste stap:
-//! een herstel van gigabytes hoeft dan niet twee keer geschreven te worden.
+//! De pagina's gaan altijd naar scratch (`.replica-restore-data`); de
+//! bestemming verandert pas in [`Verified::install`], als de herstelde kopie
+//! compleet en gecontroleerd is. Een compleet lokaal bestand blijft tot dan
+//! staan, en een bestand dat er niet was, bestaat tot dan niet. Er is één
+//! weg, geen tweede voor "er stond toch niets".
+//!
+//! De installatie is een kopie onder de intentie (`.replica-restoring`),
+//! geen rename: het opslagcontract ([`Storage`]) en HopFS eronder kennen geen
+//! rename (de system-client van HopOS heeft lezen, schrijven, truncate, sync,
+//! stat, list en remove). Een herstel wordt lokaal dus twee keer geschreven;
+//! een crash halverwege de kopie laat de intentie staan en het scratchbestand
+//! met zijn zegel, zodat dezelfde installatie opnieuw kan.
 use crate::{
     Error, Result,
     coverage::Pages,
@@ -47,7 +51,7 @@ pub struct Restored {
 /// stappen waar hij wil (een job, een open-pad), buiten een verzoek.
 pub struct Restore {
     destination: Name,
-    /// Waar de pagina's heen gaan: de bestemming zelf of scratch.
+    /// Waar de pagina's heen gaan: het scratchbestand naast de bestemming.
     target: Name,
     at: Option<Time>,
     page_limit: u32,
@@ -72,29 +76,21 @@ pub struct Progress {
     pub waited_ms: u64,
 }
 impl Restore {
-    /// Begint het herstel van `destination` uit `layout` (tot `at`). `direct`:
-    /// rechtstreeks in de bestemming, onder de intentie; alleen als daar niets
-    /// compleets staat ([`is_complete`]). Anders naar scratch.
+    /// Begint het herstel van `destination` uit `layout` (tot `at`), naar het
+    /// scratchbestand ernaast. De bestemming blijft onaangeroerd.
     pub fn begin<B: Storage>(
         b: &mut B,
         layout: &Layout,
         at: Option<Time>,
         destination: Name,
         page_limit: u32,
-        direct: bool,
     ) -> Result<Self> {
         let total = layout
             .plan(at)?
             .iter()
             .flat_map(|m| m.parts.iter())
             .try_fold(0_u64, |n, p| n.checked_add(p.size).ok_or(Error::Limit))?;
-        let target = if direct {
-            local::write(b, &destination.suffix(INTENT)?, b"restore")?;
-            clear(b, destination)?;
-            destination
-        } else {
-            destination.suffix(SCRATCH)?
-        };
+        let target = destination.suffix(SCRATCH)?;
         let mut file = File::open(b, &target, true)?;
         file.truncate(0)?;
         file.close()?;
@@ -266,11 +262,6 @@ impl Restore {
         })
     }
 }
-/// Staat er op `destination` een compleet bestand: het bestaat en er staat
-/// geen herstelintentie naast?
-pub fn is_complete<B: Storage>(b: &mut B, destination: Name) -> Result<bool> {
-    Ok(b.exists(destination.cstr()?)? && !b.exists(destination.suffix(INTENT)?.cstr()?)?)
-}
 /// Wat van een vorige kopie op `destination` niet over de nieuwe pagina's
 /// heen mag: de marker (een crash vindt dan een database zonder marker, nooit
 /// de oude marker op nieuwe pagina's) en het rollbackjournal (SQLite speelde
@@ -284,10 +275,9 @@ fn clear<B: Storage>(b: &mut B, destination: Name) -> Result {
     }
     Ok(())
 }
-/// Een compleet doelbestand; nog geen toestemming om de database te vervangen.
+/// Een compleet scratchbestand; nog geen toestemming om de database te vervangen.
 pub struct Staged {
     destination: Name,
-    /// Scratch, of de bestemming zelf (dan staat de intentie er al).
     scratch: Name,
     result: Restored,
 }
@@ -309,7 +299,7 @@ pub fn stage<B: Storage, S: Store>(
     page_limit: u32,
 ) -> Result<Staged> {
     let staged = (|| {
-        let mut restore = Restore::begin(b, layout, at, destination, page_limit, false)?;
+        let mut restore = Restore::begin(b, layout, at, destination, page_limit)?;
         while restore.step(b, store, layout, usize::MAX)? {}
         restore.finish(b)
     })();
@@ -317,17 +307,12 @@ pub fn stage<B: Storage, S: Store>(
     staged
 }
 impl Staged {
-    /// Een doelbestand dat een eerdere [`Restore::finish`] compleet achterliet
-    /// (de host bewaarde `result` duurzaam): `scratch` zegt of het naast de
-    /// bestemming ligt of de bestemming zelf is.
-    pub fn found(destination: Name, scratch: bool, result: Restored) -> Result<Self> {
+    /// Het scratchbestand dat een eerdere [`Restore::finish`] compleet
+    /// achterliet (de host bewaarde `result` duurzaam).
+    pub fn found(destination: Name, result: Restored) -> Result<Self> {
         Ok(Self {
             destination,
-            scratch: if scratch {
-                destination.suffix(SCRATCH)?
-            } else {
-                destination
-            },
+            scratch: destination.suffix(SCRATCH)?,
             result,
         })
     }
@@ -348,16 +333,13 @@ impl Staged {
 impl Verified {
     /// De herstelde pagina's op de bestemming: uit scratch erheen gekopieerd,
     /// onder de intentie, na het weghalen van de oude marker en het journal.
-    /// Ging het herstel rechtstreeks in de bestemming, dan staat alles er al.
     /// Bij elke fout hierna blijft de intentie staan: het bestand telt niet
     /// als compleet tot [`Installed::commit`].
     pub fn install<B: Storage>(self, b: &mut B) -> Result<Installed> {
         let s = self.0;
-        if s.scratch != s.destination {
-            local::write(b, &s.destination.suffix(INTENT)?, b"restore")?;
-            clear(b, s.destination)?;
-            copy(b, &s.scratch, &s.destination, s.result.size)?;
-        }
+        local::write(b, &s.destination.suffix(INTENT)?, b"restore")?;
+        clear(b, s.destination)?;
+        copy(b, &s.scratch, &s.destination, s.result.size)?;
         Ok(Installed(s))
     }
     /// [`Verified::install`] en [`Installed::commit`] achter elkaar, voor een
@@ -380,10 +362,8 @@ impl Installed {
     pub fn commit<B: Storage>(self, b: &mut B) -> Result<Restored> {
         let s = self.0;
         b.remove(s.destination.suffix(INTENT)?.cstr()?, true)?;
-        if s.scratch != s.destination {
-            // De bestemming is al bevestigd; cleanup verandert de commit niet.
-            let _ = b.remove(s.scratch.cstr()?, true);
-        }
+        // De bestemming is al bevestigd; cleanup verandert de commit niet.
+        let _ = b.remove(s.scratch.cstr()?, true);
         Ok(s.result)
     }
 }

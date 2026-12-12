@@ -776,10 +776,10 @@ fn the_marker_keeps_its_tokens_and_reads_older_markers() {
 }
 /// Het ene herstel in stappen, zoals een host met een job-rij het doet:
 /// `Restoring` in de job, `install` op de eigenaar, dan `open_local`.
-/// Zonder lokaal bestand gaan de pagina's rechtstreeks in het bestand, onder
-/// de intentie; het telt pas als lokaal na `install`.
+/// Ook zonder lokaal bestand gaan de pagina's naar scratch: het bestand
+/// bestaat pas na `install`, en telt dan als lokaal.
 #[test]
-fn a_restore_in_steps_without_a_local_file_goes_straight_into_the_file() {
+fn a_restore_in_steps_without_a_local_file_makes_the_file_at_the_install() {
     let mut bucket = Bucket::default();
     remote(&mut bucket, OLD, 1, 2);
     remote(&mut bucket, OLD, 2, 3);
@@ -798,16 +798,14 @@ fn a_restore_in_steps_without_a_local_file_goes_straight_into_the_file() {
     let mut restoring = prepare::Restoring::begin(&mut fs, &mut bucket, &options(&dest, false))
         .unwrap()
         .unwrap();
-    assert!(
-        fs.data("db.replica-restoring").is_some(),
-        "de intentie eerst"
-    );
-    assert!(fs.data("db.replica-restore-data").is_none(), "geen scratch");
+    assert!(fs.data("db.replica-restore-data").is_some(), "naar scratch");
+    let untouched = |fs: &Fs| fs.data("db").is_none() && fs.data("db.replica-restoring").is_none();
+    assert!(untouched(&fs));
     assert!(
         prepare::open_local(&mut fs, options(&dest, false))
             .unwrap()
             .is_none(),
-        "een half bestand opent niet"
+        "wat er niet is, opent niet"
     );
     // Eén deel per ronde (de toetsstore haalt er één tegelijk).
     let mut rounds = 0;
@@ -819,17 +817,18 @@ fn a_restore_in_steps_without_a_local_file_goes_straight_into_the_file() {
     assert_eq!(progress.bytes, progress.total);
     restoring.seal(&mut fs, &options(&dest, false)).unwrap();
     // Verzegeld, maar nog niet lokaal: de controle van de eigenaar ontbreekt.
+    assert!(untouched(&fs));
     assert!(
         prepare::open_local(&mut fs.cold(), options(&dest, false))
             .unwrap()
             .is_none()
     );
-    // Een controle die faalt, laat de intentie staan.
+    // Een controle die faalt, verandert niets.
     assert_eq!(
         prepare::install(&mut fs, &options(&dest, false), |_, _| Err(Error::Corrupt)),
         Err(Error::Corrupt)
     );
-    assert!(fs.data("db.replica-restoring").is_some());
+    assert!(untouched(&fs));
     let mut checked = Vec::new();
     assert!(
         prepare::install(&mut fs, &options(&dest, false), |_, name| {
@@ -838,12 +837,18 @@ fn a_restore_in_steps_without_a_local_file_goes_straight_into_the_file() {
         })
         .unwrap()
     );
-    assert_eq!(checked, [c"db".to_owned()]);
+    assert_eq!(checked, [c"db.replica-restore-data".to_owned()]);
     assert!(
         !prepare::install(&mut fs, &options(&dest, false), |_, _| panic!("al gedaan")).unwrap()
     );
     let mut cold = fs.cold();
-    assert!(cold.data("db.replica-restoring").is_none());
+    for gone in [
+        "db.replica-restoring",
+        "db.replica-restore-data",
+        "db.replica-restore-data.replica",
+    ] {
+        assert!(cold.data(gone).is_none(), "{gone}");
+    }
     let opened = prepare::open_local(&mut cold, options(&dest, false))
         .unwrap()
         .unwrap();
@@ -861,7 +866,7 @@ fn a_restore_in_steps_without_a_local_file_goes_straight_into_the_file() {
         "een herstel schrijft niets in de store"
     );
 }
-/// Met een compleet lokaal bestand: de pagina's gaan naar scratch, en het
+/// Met een compleet lokaal bestand: het
 /// lokale bestand blijft byte voor byte staan tot de herstelde kopie compleet
 /// en gecontroleerd is, ook als een GET of de controle faalt.
 #[test]
