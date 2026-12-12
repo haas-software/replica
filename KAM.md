@@ -428,12 +428,10 @@ What v4 removed, one line each:
 
 ## Pending in code
 
-One pin: `Storage::rename` on HopOS needs HopOS 3.2.7 (`OP_RENAME`). Until
-that tag exists, the workspace `Cargo.toml` patches `applib` and `sync` to a
-local HopOS worktree (marked TEMPORARY) and the pins still read v3.2.6. A
-release waits for the tag.
+Nothing. `Storage::rename` on HopOS uses HopOS v3.2.7 (`OP_RENAME`); a node
+runs a kernel with `OP_RENAME` (3.2.7 or 3.3.1 and later) before this replica.
 
-Otherwise nothing: the code on `lean-v4-fix2` (12-12-2026, after the second
+The code on `lean-v4-fix2` (12-12-2026, after the second
 review) is the scope above. What the two review rounds landed:
 
 - the monotonic write deadline (`Storage::monotonic_millis`; the wall clock

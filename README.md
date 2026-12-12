@@ -88,18 +88,18 @@ those pages at a checkpoint.
 
 Replica follows the HopOS version numbers; a Replica-only patch may run ahead
 of its HopOS pin (3.2.5 and 3.2.6 pinned HopOS v3.2.4; 3.2.7 pinned HopOS
-v3.2.5; 3.2.8, 3.2.9 and 4.0.0 pin HopOS v3.2.6; 4.0.0 is Replica's own major
-version). Consumers pin a tag, not a branch revision.
+v3.2.5; 3.2.8 and 3.2.9 pinned HopOS v3.2.6; 4.0.0 pins HopOS v3.2.7, for
+`rename`, and is Replica's own major version). Consumers pin a tag, not a branch revision.
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
-| HopOS (`hop-os/HopOS`) | `applib`, `sync` | `v3.2.6` |
+| HopOS (`hop-os/HopOS`) | `applib`, `sync` | `v3.2.7` |
 | Lean (`haas-software/lean`) | `leans3`, `leans3http`, `leanhttp`, `leanhttps`, `leantls`, `leancrypto` (and `leannet` via applib) | `v3.3.0` |
 | Hop (`hop-os/hop`) | `types`, `discovery` | `v3.2.1` |
 | SQLite | vendored in `vendor/sqlite` | 3.53.4 |
 | Rust | `rust-toolchain.toml` | 1.93.0 |
 
-Lean uses the tag HopOS itself pins (HopOS v3.2.6 pins Lean v3.3.0): applib
+Lean uses the tag HopOS itself pins (HopOS v3.2.7 pins Lean v3.3.0): applib
 brings `leannet`, and `TcpConn` must know the same `Dial` as leanhttp.
 `tools/gate.sh` checks this table against the `Cargo.toml` files.
 
