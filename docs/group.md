@@ -1,5 +1,9 @@
 # Meer databases onder één lease: de groep
 
+*De scope staat normatief in [KAM.md](../KAM.md): wat blijft, wat bewust
+kleiner is, wat weg is, de getallen en de regel voor iets nieuws. Dit document
+vat samen; waar het afwijkt, geldt KAM.*
+
 Het is een back-up, met zorg dat niets dubbel geschreven wordt. Geen realtime
 sync: we pompen zoveel we kunnen en aanvaarden verlies van de laatste writes.
 De lokale SQLite-database is de primaire kopie. Twee garanties, meer niet:
@@ -87,7 +91,9 @@ die de claim in de store aantrof, dus niemand anders had de lease.
 - **Aansluitend:** `Group::open_local(file, sync)`, zonder één store-call. Het
   lokale bestand is de waarheid; een increment dat onderweg was gaat opnieuw
   de deur uit (zelfde sleutel en bytes), een onderbroken snapshot begint
-  opnieuw, een bestand dat nergens bestaat begint leeg.
+  opnieuw. `open_local` is voor een bestand dat lokaal compleet is of dat de
+  bucket niet heeft; een ontbrekend bestand maakt hij niet aan (KAM, nog niet
+  in de code).
 - **Anders:** `Group::prepare(file, sync, &verify)` in de open-job of een
   jaar-job, vijf regels:
 
@@ -124,7 +130,9 @@ marker, geen incrementeel volgen.
 4. SQL via `Group::vfs(file, &mut handle)`.
 5. Tussen twee verzoeken `Group::rest` (alleen lokaal werk); alleen
    `Error::LeaseLost` betekent sluiten. `Group::phase` zegt of writes wachten.
-6. Sluiten: SQL dicht, `Group::flush`, `Group::close`. Geen vrijgave.
+6. Sluiten: SQL dicht, `Group::flush`, `Group::close`. Geen vrijgave en geen
+   delete (KAM: de leasetaak schrijft bij intrekken nog één keer
+   `expires_at = nu`).
 
 `Report`: `retry` (met oorzaak en `next_ms`), `failed`, `published`,
 `restored`.
