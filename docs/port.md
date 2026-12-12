@@ -1,5 +1,8 @@
 # Replica: contracten en aansluiting
 
+*De scope staat normatief in [KAM.md](../KAM.md); dit document beschrijft de
+contracten per module daarbinnen. Waar het afwijkt, geldt KAM.*
+
 Uitgangspunten: één eigenaar, `no_std + alloc`, faalbare allocaties en
 Git-tags over repo-grenzen. `replica-core` en `replica-s3` verbieden unsafe;
 `replica-hopos` staat het alleen toe op de stacks van de banen

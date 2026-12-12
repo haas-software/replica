@@ -21,6 +21,12 @@ writing) and **a restorable previous backup** (after any failed or aborted
 backup an empty node still opens the last complete restore point, even if an
 old request lands later).
 
+**Scope: [KAM.md](KAM.md) is normative.** It says what is kept, what is
+deliberately narrowed and what was removed, with the numbers and the rule for
+adding anything. This README and `docs/` summarize it; where they differ, KAM
+wins and the difference is a documentation bug. KAM's "Pending in code" lists
+the review decisions this branch does not carry yet.
+
 The library covers change tracking, snapshots and increments, the open rules,
 restore, compaction, retention, generation cleanup, a restore-point catalogue
 and offline fetch. On top of that: several databases under one lease
@@ -34,8 +40,10 @@ On HopOS, SQLite has real persistent file I/O through a parkable C stack
 (`OP_SYNC`). Replica is used by a HopOS application in production-like tests
 against external S3.
 
-Not done yet: parallel uploads of one capture, real-time replication to a
-standby, and a RISC-V runtime test (see [TODO.md](TODO.md)).
+Outside the scope by decision (KAM): parallel uploads of one capture, and
+real-time replication to a standby, which is a separate future thing and
+never part of the backup path. Not done: a RISC-V runtime test (see
+[TODO.md](TODO.md)).
 
 ## Crates
 
@@ -208,7 +216,9 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    - It follows: `Replica::open_local` (or `Group::open_local`), without one
      store call. The local file is the truth; an increment that was on its
      way is sent again with the same key and bytes, an interrupted snapshot
-     starts fresh, a file that exists nowhere starts empty.
+     starts fresh. `open_local` is for a file that is complete locally or that
+     the bucket does not have; it does not create a missing file (KAM, pending
+     in code).
    - Otherwise: `Replica::prepare` (`prepare::reconcile`) in an open job. The
      callback verifies a scratch restore with real SQLite
      `PRAGMA integrity_check`. Five rules:
@@ -253,8 +263,10 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    `Replica::maintenance_finish`, at most once per minute.
 7. **Close.** Close SQL, give the pump a moment (`Group::flush` says honestly
    what is not published), then `Replica::close` / `Group::close`: the right
-   is revoked locally, also for jobs still on a lane. Nothing is released:
-   the lease runs out and the next holder claims it at most one TTL later.
+   is revoked locally, also for jobs still on a lane. Nothing is released
+   or deleted: the lease runs out and the next holder claims it at most one
+   TTL later (sooner once the lease task writes `expires_at = now` on revoke;
+   KAM, pending in code).
    What was not published stays durable locally for the next life of this
    volume; another node gets the previous restore point.
 
@@ -339,7 +351,7 @@ tests use in-memory and directory stores. Physical power loss and a RISC-V
 runtime are not tested. The backend must provide strong GET/LIST consistency
 and atomic PUT.
 
-More: [docs/port.md](docs/port.md) (contracts per module and the HopOS
+More: [KAM.md](KAM.md) (normative scope), [docs/port.md](docs/port.md) (contracts per module and the HopOS
 storage path), [docs/group.md](docs/group.md), [docs/compress.md](docs/compress.md),
 [docs/bench.md](docs/bench.md). The docs are in Dutch.
 
