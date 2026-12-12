@@ -1,28 +1,27 @@
 //! REVIEW v3.2.9, finding 4 (availability/cost): an interrupted snapshot
-//! upload is never resumed against real S3, and never within one life.
+//! upload was never resumed against real S3 (`replica-s3` lists keys without
+//! sizes, the resume compared sizes), and never within one life.
 //!
-//! (a) `Capture::upload` skips a part only when the listing reports the same
-//! key *and size* (`present[at].size == Some(len)`). `replica-s3` lists keys
-//! without sizes (`Object { key, size: None }`, s3/src/lib.rs `objects`), so
-//! on S3 every part is sent again after a restart. The existing test
-//! (`owner_resume.rs`) passes because the in-memory bucket reports sizes.
+//! v4 (Derek, 12 Dec 2026) deletes snapshot-upload resume instead of fixing
+//! it: "keep the previous complete restore point and start a new attempt
+//! from the local database". This test is rewritten to that rule:
 //!
-//! (b) Without a restart there is no resume at all: `Replica::finish` (and
-//! `finish_begin`) drop the `Pending` of a failed upload, and the next
-//! `begin` makes a new capture under a new attempt prefix. A snapshot of
-//! many segments on a store that fails now and then starts from zero each
-//! time, and can fail to ever complete.
-//!
-//! Expected in both: only the missing parts are sent. Actual: all of them.
+//! (a) After a restart the interrupted attempt is abandoned: no listing, a
+//!     new attempt sends every part. Until it lands, another node restores
+//!     the previous complete point; afterwards the new one.
+//! (b) Within one life the pump sends the same publication again; the parts
+//!     the store already confirmed in this life are not sent twice (counted
+//!     in memory, no listing).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
     local::Name,
     object::{Object, Store, StoreError},
     owner::{Config, Replica},
+    prepare::Reason,
     time::Time,
 };
-use replica_sqlite::Engine;
+use replica_sqlite::{Engine, Value};
 use support::{Bucket, Fs};
 fn at(n: i64) -> Time {
     Time::unix(1_790_765_296 + n, 0).unwrap()
@@ -36,6 +35,8 @@ fn config() -> Config {
     )
     .unwrap();
     config.segment_bytes = 65536;
+    // A generation lasts 100 s: the second snapshot of this test is a renewal.
+    config.generation = 100;
     config
 }
 /// The bucket as `replica-s3` shows it: a listing has keys, no sizes.
@@ -70,13 +71,39 @@ impl Store for LikeS3 {
         Ok(out)
     }
 }
-fn sql(r: &mut Replica, fs: &mut Fs, heap: &mut [u64], sql: &std::ffi::CStr) {
+fn sql(r: &Replica, fs: &mut Fs, heap: &mut [u64], sql: &std::ffi::CStr) {
     let mut vfs = r.vfs(fs).unwrap();
     // SAFETY: one SQLite test in this binary; every engine closes before the next.
     let mut engine = unsafe { Engine::initialize(heap, &mut vfs) }.unwrap();
     engine.open(c"db").unwrap().execute(sql).unwrap();
 }
-/// A database of many segments whose first snapshot breaks at the tenth part.
+/// What another node (no local files) restores from the bucket now: the rows.
+fn restored(bucket: &mut LikeS3, heap: &mut [u64], t: i64) -> i64 {
+    let mut fs = Fs::default();
+    fs.clock.set(t * 1000);
+    let r = Replica::prepare(
+        &mut fs,
+        bucket,
+        support::writer(),
+        config(),
+        at(t),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(r.status().reason, Reason::Restored);
+    drop(r);
+    // SAFETY: one SQLite test in this binary; no other engine lives now.
+    let mut engine = unsafe { Engine::initialize(heap, &mut fs) }.unwrap();
+    let mut db = engine.open(c"db").unwrap();
+    let mut q = db.prepare(c"SELECT count(*) FROM item").unwrap();
+    assert!(q.step().unwrap());
+    match q.column(0).unwrap() {
+        Value::Integer(n) => n,
+        other => panic!("{other:?}"),
+    }
+}
+/// A published database (the previous complete restore point, 10 rows), then
+/// many more rows and a renewal snapshot whose upload breaks at its tenth part.
 fn interrupted(heap: &mut [u64]) -> (Replica, Fs, LikeS3, usize) {
     let mut fs = Fs::default();
     let mut bucket = LikeS3::default();
@@ -90,24 +117,40 @@ fn interrupted(heap: &mut [u64]) -> (Replica, Fs, LikeS3, usize) {
     )
     .unwrap();
     sql(
-        &mut r,
+        &r,
         &mut fs,
         heap,
         c"CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT);
-          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10)
           INSERT INTO item(value) SELECT printf('%0500d', i) FROM n",
     );
+    fs.clock.set(1_000);
+    assert!(
+        support::sync(&mut r, &mut fs, &mut bucket, at(1))
+            .unwrap()
+            .published
+    );
+    sql(
+        &r,
+        &mut fs,
+        heap,
+        c"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
+          INSERT INTO item(value) SELECT printf('%0500d', i) FROM n",
+    );
+    // The generation is old now: this capture is a whole new snapshot.
+    bucket.sent = 0;
     bucket.inner.fail_put_match = Some("000010.seg".into());
     bucket.inner.fail_before_put = true;
-    let pending = r.begin(&mut fs, &mut bucket, at(1)).unwrap().unwrap();
-    let total = pending.pages().div_ceil(16) as usize;
+    fs.clock.set(200_000);
+    let publication = r.capture(&mut fs, at(200)).unwrap().unwrap();
+    let total = publication.pages().div_ceil(16) as usize;
     assert!(total > 12, "enough segments to interrupt: {total}");
-    let uploaded = pending.upload(&mut fs, &mut bucket);
-    assert!(uploaded.is_err());
-    assert!(
-        r.finish(&mut fs, &mut bucket, pending, uploaded, at(2))
-            .is_err()
+    let sent = publication.send(&mut fs, &mut bucket);
+    assert_eq!(
+        sent,
+        Err(replica_core::Error::Object(StoreError::Transport))
     );
+    assert!(r.acknowledge(&mut fs, publication, sent, at(201)).is_err());
     assert_eq!(bucket.sent, 9);
     bucket.inner.fail_put_match = None;
     bucket.inner.fail_before_put = false;
@@ -115,40 +158,62 @@ fn interrupted(heap: &mut [u64]) -> (Replica, Fs, LikeS3, usize) {
     (r, fs, bucket, total)
 }
 #[test]
-fn an_interrupted_snapshot_upload_sends_only_the_missing_parts() {
+fn an_interrupted_snapshot_starts_fresh_and_the_previous_point_stays_restorable() {
     let mut heap = vec![0u64; 512 * 1024];
     let heap = &mut heap[..];
-    // (a) After a restart, with a listing as S3 gives it.
-    let restart = {
-        let (mut r, mut fs, mut bucket, total) = interrupted(heap);
+    // (a) After a restart: a new attempt from the local database.
+    {
+        let (mut r, fs, mut bucket, total) = interrupted(heap);
         r.close();
+        drop(r);
+        assert_eq!(
+            restored(&mut bucket, heap, 210),
+            10,
+            "the previous complete restore point, while the snapshot is broken"
+        );
+        let mut fs = fs.cold();
+        fs.clock.set(230_000);
         let mut r = Replica::prepare(
             &mut fs,
             &mut bucket,
             support::writer(),
             config(),
-            at(30),
-            |_, _| panic!("a resumable snapshot needs no restore"),
+            at(230),
+            |_, _| panic!("the local database is whole: no restore"),
         )
         .unwrap();
-        assert!(r.resumes());
-        let pending = r.begin(&mut fs, &mut bucket, at(31)).unwrap().unwrap();
-        let uploaded = pending.upload(&mut fs, &mut bucket);
-        r.finish(&mut fs, &mut bucket, pending, uploaded, at(32))
-            .unwrap();
-        (bucket.sent, total - 9)
-    };
-    // (b) In the same life, on the next round.
-    let same_life = {
+        assert!(!r.has_outstanding(), "a snapshot is not resumed");
+        assert_eq!(
+            restored(&mut bucket, heap, 231),
+            10,
+            "still the previous point after the restart"
+        );
+        fs.clock.set(240_000);
+        bucket.sent = 0;
+        assert!(
+            support::sync(&mut r, &mut fs, &mut bucket, at(240))
+                .unwrap()
+                .published
+        );
+        assert_eq!(bucket.sent, total, "a fresh attempt sends every part");
+        assert_eq!(restored(&mut bucket, heap, 250), 4010);
+    }
+    // (b) In the same life: the same publication again, only the missing parts.
+    {
         let (mut r, mut fs, mut bucket, total) = interrupted(heap);
-        let pending = r.begin(&mut fs, &mut bucket, at(31)).unwrap().unwrap();
-        let uploaded = pending.upload(&mut fs, &mut bucket);
-        r.finish(&mut fs, &mut bucket, pending, uploaded, at(32))
-            .unwrap();
-        (bucket.sent, total - 9)
-    };
-    assert!(
-        restart.0 == restart.1 && same_life.0 == same_life.1,
-        "segments sent again (sent, missing): after a restart on an S3 listing {restart:?}, in the same life {same_life:?}"
-    );
+        assert!(r.has_outstanding());
+        assert_eq!(restored(&mut bucket, heap, 210), 10);
+        fs.clock.set(220_000);
+        assert!(
+            support::sync(&mut r, &mut fs, &mut bucket, at(220))
+                .unwrap()
+                .published
+        );
+        assert_eq!(
+            bucket.sent,
+            total - 9,
+            "parts the store confirmed are not sent again"
+        );
+        assert_eq!(restored(&mut bucket, heap, 250), 4010);
+    }
 }

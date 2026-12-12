@@ -4,18 +4,16 @@ use crate::{
     coverage::growth_gap,
     hash,
     local::{File, Name},
-    manifest::{MAX_PARTS, Part, field, hex, json_error, uint, unhex},
+    manifest::{MAX_PARTS, Part},
     object::{self, Store},
     reserve,
     segment::{self, Segments},
     shadow::{Shadow, Shared},
-    string,
     tracking::Tracking,
 };
 use alloc::vec::Vec;
-use hop_types::json::{Object, Value};
+/// Eén segment in de spool; de segmenten liggen er aaneengesloten, op volgorde.
 struct Chunk {
-    offset: u64,
     len: usize,
     hash: [u8; 32],
 }
@@ -100,112 +98,18 @@ impl Capture {
     pub(crate) fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
-    /// Het beeld als record naast de spool, zodat een herstart de upload van een
-    /// snapshot hervat. Alleen snapshots: die hebben geen paginalijst.
-    pub(crate) fn record(&self) -> Result<Value> {
-        if !self.snapshot || !self.pages.is_empty() {
-            return Err(Error::State);
-        }
-        let push = |o: &mut Object, k, v| o.push(k, v).map_err(json_error);
-        let mut o = Object::new();
-        push(&mut o, "size", Value::uint(self.size))?;
-        push(&mut o, "page_size", Value::uint(u64::from(self.page_size)))?;
-        push(&mut o, "revision", Value::uint(self.revision))?;
-        push(&mut o, "counter", Value::uint(u64::from(self.counter)))?;
-        if let Some((page, digest)) = &self.witness {
-            push(&mut o, "witness_page", Value::uint(u64::from(*page)))?;
-            push(&mut o, "witness_hash", Value::String(hex_string(digest)?))?;
-        }
-        let mut chunks = Vec::new();
-        reserve(&mut chunks, self.chunks.len())?;
-        for chunk in &self.chunks {
-            let mut c = Object::new();
-            push(&mut c, "offset", Value::uint(chunk.offset))?;
-            push(&mut c, "len", Value::uint(chunk.len as u64))?;
-            push(&mut c, "sha256", Value::String(hex_string(&chunk.hash)?))?;
-            chunks.push(Value::Object(c));
-        }
-        push(&mut o, "chunks", Value::Array(chunks))?;
-        Ok(Value::Object(o))
-    }
-    pub(crate) fn from_record(o: &Object, spool: Name) -> Result<Self> {
-        let array = field(o, "chunks")?.as_array().ok_or(Error::Corrupt)?;
-        if array.is_empty() || array.len() > MAX_PARTS {
-            return Err(Error::Corrupt);
-        }
-        let mut chunks = Vec::new();
-        reserve(&mut chunks, array.len())?;
-        let mut end = 0_u64;
-        for v in array {
-            let c = v.as_object().ok_or(Error::Corrupt)?;
-            let offset = uint(c, "offset")?;
-            let len = usize::try_from(uint(c, "len")?).map_err(|_| Error::Corrupt)?;
-            if offset != end {
-                return Err(Error::Corrupt);
-            }
-            end = offset.checked_add(len as u64).ok_or(Error::Corrupt)?;
-            chunks.push(Chunk {
-                offset,
-                len,
-                hash: unhex(field(c, "sha256")?.as_str().ok_or(Error::Corrupt)?)?,
-            });
-        }
-        let page_size = u32::try_from(uint(o, "page_size")?).map_err(|_| Error::Corrupt)?;
-        if !segment::valid_page_size(page_size) {
-            return Err(Error::Corrupt);
-        }
-        let witness = match (o.get("witness_page"), o.get("witness_hash")) {
-            (Some(_), Some(h)) => Some((
-                u32::try_from(uint(o, "witness_page")?).map_err(|_| Error::Corrupt)?,
-                unhex(h.as_str().ok_or(Error::Corrupt)?)?,
-            )),
-            _ => None,
-        };
-        Ok(Self {
-            spool,
-            chunks,
-            size: uint(o, "size")?,
-            page_size,
-            revision: uint(o, "revision")?,
-            snapshot: true,
-            counter: u32::try_from(uint(o, "counter")?).map_err(|_| Error::Corrupt)?,
-            witness,
-            pages: Vec::new(),
-            stats: Stats::default(),
-        })
-    }
-    /// Waar de spool eindigt; een hervatting eist dat het bestand zo groot is.
-    pub(crate) fn spool_end(&self) -> u64 {
-        self.chunks
-            .last()
-            .map_or(0, |c| c.offset.saturating_add(c.len as u64))
-    }
     pub(crate) fn spool(&self) -> &Name {
         &self.spool
     }
-    /// Een hervatting na een herstart telt alles wat sindsdien dirty werd als
-    /// ná dit beeld geschreven; de revisie is dan de huidige.
-    pub(crate) fn resumed_at(&mut self, revision: u64) {
-        self.revision = revision;
-    }
-    /// Uploadt naar een verse `.../data/<poging>/`-prefix, manifest komt later.
-    /// Het geheugen houdt hoogstens één segment, niet een tweede hele database.
-    pub fn upload<B: replica_sqlite::Storage, S: Store>(
-        &self,
-        b: &mut B,
-        store: &mut S,
-        prefix: &str,
-    ) -> Result<Vec<Part>> {
+    /// De delen van dit beeld onder `prefix`, zoals het manifest ze noemt:
+    /// sleutel, grootte en hash liggen na de capture vast, vóór er één byte
+    /// naar de store gaat. Geen I/O.
+    pub fn parts(&self, prefix: &str) -> Result<Vec<Part>> {
         if !prefix.ends_with('/') || prefix.contains("..") {
             return Err(Error::State);
         }
         let mut parts = Vec::new();
         reserve(&mut parts, self.chunks.len())?;
-        // Wat een eerdere, onderbroken poging al onder deze prefix zette, blijft
-        // staan: zelfde sleutel en grootte is hetzelfde deel (de hash komt uit de
-        // spool die sindsdien niet veranderde).
-        let mut present = store.list(prefix, MAX_PARTS)?;
-        present.sort_unstable_by(|a, c| a.key.cmp(&c.key));
         for (i, chunk) in self.chunks.iter().enumerate() {
             let mut name = *b"000000.seg";
             let mut n = i + 1;
@@ -213,34 +117,54 @@ impl Capture {
                 *b = b'0' + (n % 10) as u8;
                 n /= 10;
             }
-            let key = object::key(
-                prefix,
-                core::str::from_utf8(&name).map_err(|_| Error::State)?,
-            )?;
-            let uploaded = present
-                .binary_search_by(|o| o.key.as_str().cmp(key.as_str()))
-                .is_ok_and(|at| present[at].size == Some(chunk.len as u64));
-            if !uploaded {
-                let mut bytes = Vec::new();
-                reserve(&mut bytes, chunk.len)?;
-                bytes.resize(chunk.len, 0);
-                let mut source = File::open(b, &self.spool, false)?;
-                source.read(chunk.offset, &mut bytes)?;
-                source.close()?;
-                // encode valideerde het segment; de hash bewijst dat de spool gelijk bleef.
-                if hash(&bytes) != chunk.hash {
-                    return Err(Error::Corrupt);
-                }
-                store.put(&key, &bytes)?;
-            }
             parts.push(Part {
-                key,
+                key: object::key(
+                    prefix,
+                    core::str::from_utf8(&name).map_err(|_| Error::State)?,
+                )?,
                 size: chunk.len as u64,
                 hash: chunk.hash,
             });
         }
         Ok(parts)
     }
+}
+/// Stuurt de delen `parts` uit de spool naar de store, vanaf deel `sent`:
+/// de delen liggen aaneengesloten in de spool, in deze volgorde. `sent` telt
+/// wat de store bevestigde, zodat een herkansing in hetzelfde leven verdergaat
+/// waar de vorige ophield; een listing van wat er al staat is er niet (S3
+/// geeft geen groottes, en na een herstart begint een snapshot opnieuw).
+/// `check` loopt vlak vóór elke PUT (het schrijfrecht). Het geheugen houdt
+/// hoogstens één segment.
+pub fn send_parts<B: replica_sqlite::Storage, S: Store>(
+    b: &mut B,
+    store: &mut S,
+    spool: &Name,
+    parts: &[Part],
+    sent: &core::cell::Cell<usize>,
+    check: &mut dyn FnMut(&mut B) -> Result,
+) -> Result {
+    let mut offset = 0_u64;
+    for (i, part) in parts.iter().enumerate() {
+        let len = usize::try_from(part.size).map_err(|_| Error::Limit)?;
+        if i >= sent.get() {
+            let mut bytes = Vec::new();
+            reserve(&mut bytes, len)?;
+            bytes.resize(len, 0);
+            let mut source = File::open(b, spool, false)?;
+            source.read(offset, &mut bytes)?;
+            source.close()?;
+            // De hash bewijst dat de spool sinds de capture gelijk bleef.
+            if hash(&bytes) != part.hash {
+                return Err(Error::Corrupt);
+            }
+            check(b)?;
+            store.put(&part.key, &bytes)?;
+            sent.set(i + 1);
+        }
+        offset = offset.checked_add(part.size).ok_or(Error::Limit)?;
+    }
+    Ok(())
 }
 /// Een capture in stappen: de kop, de broncontrole en de paginalijst op de
 /// eigenaar (SQLite dicht), het lezen van de segmenten waar dan ook, met de
@@ -483,7 +407,6 @@ impl Plan {
         self.stats.write_ms = self.stats.write_ms.saturating_add(t3.saturating_sub(t2));
         self.stats.bytes = self.stats.bytes.saturating_add(len as u64);
         self.chunks.push(Chunk {
-            offset: self.offset,
             len,
             hash: checksum,
         });
@@ -522,7 +445,4 @@ impl Plan {
             stats: self.stats,
         })
     }
-}
-fn hex_string(hash: &[u8; 32]) -> Result<alloc::string::String> {
-    string(core::str::from_utf8(&hex(hash)).map_err(|_| Error::Corrupt)?)
 }

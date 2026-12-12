@@ -71,7 +71,7 @@ fn parallel_restore_is_identical_and_stays_within_its_budget() {
             let mut engine = unsafe { Engine::initialize(&mut heap, &mut vfs) }.unwrap();
             engine.open(c"db").unwrap().execute(sql).unwrap();
         }
-        let synced = r.sync(&mut fs, &mut bucket, at(1 + n as i64)).unwrap();
+        let synced = support::sync(&mut r, &mut fs, &mut bucket, at(1 + n as i64)).unwrap();
         assert!(synced.published);
     }
     let original = database(&fs);

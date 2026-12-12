@@ -1,110 +1,36 @@
 //! Het store-werk van een eigenaar op eigen stacks: de banen.
 //!
-//! Een S3-call parkeert de stack die hem doet. Een host die zijn verzoeken
-//! op dezelfde stack bedient als zijn eigenaar (één verzoek tegelijk), houdt
-//! dan elk verzoek op zolang een publicatie, een onderhoudsbeurt of een
-//! leasevernieuwing op S3 wacht: tot de time-out van een hangende verbinding
-//! (een host-app op de M4, 20-11-2026: "na ~30 verzoeken staat alles 30 tot 60 s
-//! stil"). Met banen houdt de eigenaar alleen wat rust vraagt en lokaal is
-//! (de capture naar de spool, het manifest en de marker na een gelande
-//! upload); de uploads, de PUT van het manifest, het onderhoud en de lease
-//! gaan naar de banen, die het op hun eigen stack doen.
+//! Een S3-call parkeert de stack die hem doet. De eigenaar bedient zijn
+//! verzoeken op zijn eigen stack en roept de store daarom nooit aan: hij doet
+//! alleen wat rust vraagt en lokaal is (het beeld naar de spool, de intentie,
+//! de bevestiging). Alles wat de store raakt, loopt op een baan:
 //!
-//! - [`Lane::Lease`]: de schrijverlease, één kleine voorwaardelijke call per
-//!   paar seconden, nooit achter een upload (een hangende segment-PUT liet
-//!   de lease anders verlopen).
-//! - [`Lane::Data`]: de uploads van de gecapturede pagina's, daarna hun
-//!   manifest, en het onderhoud (listings, manifesten, compactie).
+//! - **De leasebaan** is de leasetaak: zij bezit de [`crate::writer::Lease`]
+//!   en vernieuwt hem op haar eigen timer, elke zesde termijn, nooit achter
+//!   een upload. Er gaat geen job naartoe; de host geeft haar de lease na de
+//!   claim (op HopOS `replica_hopos::lanes::Lanes::keep`).
+//! - **De databaan** is de pomp: de delen en het manifest van elke
+//!   publicatie, en het onderhoud (listings, manifesten, compactie). De groep
+//!   zet er [`Job`]s op via [`Offload`].
 //!
-//! De host levert alleen de stacks: [`Offload`] is zijn haak ("draai dit op
-//! baan X"), `replica_hopos::lanes` doet dat op HopOS met twee
-//! `applib::stacktask`s per eigenaarslot. Wat er loopt, is een [`Job`] van de
-//! groep, ondoorzichtig voor de host: hij geeft hem de [`LaneSide`] van zijn
-//! baan (de lokale opslag en de store van die stack) met [`Job::run`]. Zo kan
-//! de groep later anders uploaden (bijvoorbeeld async) zonder dat een host
-//! verandert.
-//! Wat een job met de eigenaar deelt, zijn `Rc<RefCell<..>>`'s die nooit over
-//! een store- of opslagcall heen geleend worden (het rustprotocol van
-//! [`crate::owner`]). Alleen [`crate::group::Group`] maakt jobs; een host
-//! geeft hem zijn haak met `Group::with_offload`.
-//!
-//! **De lease tijdens één lange call van de eigenaar** ([`KeepLease`]). De
-//! eigenaar zet een vernieuwing op de leasebaan alleen als hij zelf loopt:
-//! vóór elke store- en opslagcall van een herstel, uit de progresscallback
-//! van een statement. Eén call die langer wacht dan de marge van de lease
-//! (een segment-GET die zijn budget vol maakt en opnieuw gaat) liet de lease
-//! dan verlopen zonder dat iets het zei (een host-app, 23-11-2026: een GET van
-//! 39 s bij een lease van 30 s, daarna `LeaseLost` bij de prepare van het
-//! volgende bestand). De store van de eigenaar wacht daarom met een waiter
-//! die tijdens het wachten [`KeepLease::keep`] aanroept (op HopOS
-//! `replica_hopos::keep::Keeping`), en de groep hangt zich eraan met
-//! `Group::with_keep_lease`.
+//! De host levert alleen de stacks: `replica_hopos::lanes` doet dat op HopOS
+//! met twee `applib::stacktask`s per eigenaarslot. Een [`Job`] is
+//! ondoorzichtig voor de host: hij geeft hem de [`LaneSide`] van de databaan
+//! (de lokale opslag en de store van die stack) met [`Job::run`]. Een toets
+//! gebruikt een `Offload` die de jobs bewaart en ze op commando draait.
 use crate::Result;
 use crate::group::Bucket;
 use crate::object::{Object, Parallel, Replies, Store, StoreError};
 use crate::writer::{Backend, LeaseState, discovery};
-use alloc::{boxed::Box, rc::Weak, string::String, vec::Vec};
-use core::cell::{Cell, RefCell};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::ffi::CStr;
 use replica_sqlite::{FileId, OpenFlags, Storage};
-/// Een lease die bijgehouden wordt terwijl de eigenaar op zijn store wacht
-/// (zie [`KeepLease`]); een `Group` is er een.
-pub trait Keep {
-    /// Zet een vernieuwing op de leasebaan als die aan de beurt is (en neemt
-    /// een vernieuwing terug die de baan afmaakte), zonder de store van de
-    /// eigenaar: die wacht nu. Goedkoop als er niets te doen is.
-    fn keep(&self);
-}
-/// De haak tussen de store van een eigenaar en de groep die nu op die store
-/// loopt: de waiter van de store roept [`KeepLease::keep`] aan, ongeveer eens
-/// per seconde terwijl één call wacht, op de stack van de eigenaar, tussen
-/// twee wachtbeurten. Zonder open groep (of zonder banen) doet dat niets.
-///
-/// Eén per store van een eigenaar, gemaakt vóór de store en de groep; de
-/// groep die het laatst `Group::with_keep_lease` kreeg, wordt bijgehouden.
-/// De haak houdt alleen een zwakke verwijzing: een gesloten groep laat niets
-/// achter.
-#[derive(Default)]
-pub struct KeepLease<'k> {
-    /// De open groep.
-    open: RefCell<Option<Weak<dyn Keep + 'k>>>,
-    /// Een `keep` loopt al (een call van de groep die zelf weer wacht).
-    keeping: Cell<bool>,
-}
-impl<'k> KeepLease<'k> {
-    /// Houdt voortaan `keep` bij (in plaats van wat er stond).
-    pub fn hold(&self, keep: Weak<dyn Keep + 'k>) {
-        *self.open.borrow_mut() = Some(keep);
-    }
-    /// Is er een open lease om bij te houden? Een waiter zonder hoeft niet
-    /// tussendoor wakker te worden.
-    pub fn is_active(&self) -> bool {
-        self.open
-            .borrow()
-            .as_ref()
-            .is_some_and(|w| w.strong_count() > 0)
-    }
-    /// Houdt de open lease bij ([`Keep::keep`]); niets zonder open lease, en
-    /// niets als dit al loopt.
-    pub fn keep(&self) {
-        let open = self.open.borrow().as_ref().and_then(Weak::upgrade);
-        let Some(open) = open else {
-            return;
-        };
-        if self.keeping.replace(true) {
-            return;
-        }
-        open.keep();
-        self.keeping.set(false);
-    }
-}
-/// Welke baan een [`Job`] draait: elke baan doet zijn jobs één voor één, op volgorde.
+/// De twee banen van een eigenaar (zie de moduledocs): elk een eigen stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
-    /// De schrijverlease: één kleine voorwaardelijke call per paar seconden,
-    /// nooit in de rij achter een upload.
+    /// De leasetaak: één kleine voorwaardelijke call per zesde termijn.
     Lease,
-    /// De uploads van de gecapturede pagina's en het onderhoud.
+    /// De pomp en het onderhoud: jobs, één voor één, op volgorde.
     Data,
 }
 /// Store-werk van een [`crate::group::Group`] buiten de stack van de eigenaar,
@@ -127,18 +53,15 @@ impl Job {
         (self.0)(side);
     }
 }
-/// Waar het store-werk van een eigenaar loopt terwijl die verzoeken bedient.
+/// De databaan van een eigenaar: waar de pomp en het onderhoud lopen terwijl
+/// hij verzoeken bedient.
 pub trait Offload {
-    /// Zet `job` in de rij van `lane`; hij loopt na de jobs die er al stonden,
-    /// op de stack van die baan.
-    fn push(&self, lane: Lane, job: Job);
-    /// Laat de banen even lopen (de eigenaar geeft één keer voorrang):
-    /// tijdens een lang statement, nadat de lease in de rij ging, zodat de
-    /// vernieuwing begint terwijl het statement doorloopt.
-    fn breathe(&self) {}
+    /// Zet `job` in de rij; hij loopt na de jobs die er al stonden, op de
+    /// stack van de databaan.
+    fn push(&self, job: Job);
     /// Wacht tot elke job die er nu staat gelopen heeft, hoogstens `ms`
     /// milliseconden (de eigenaar parkeert: alleen vóór een sluiting).
-    /// `true`: de banen zijn leeg.
+    /// `true`: de baan is leeg.
     fn settle(&self, ms: u64) -> bool;
 }
 /// De store van een baan: een [`Store`] die ook de lease kan lezen (het

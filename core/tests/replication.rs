@@ -349,30 +349,35 @@ fn bounded_snapshot_segments_and_counter_failure_never_partially_advance_marker(
         v.close(id).unwrap();
     }
     replication::renew(&mut fs, &mut marker, now(0)).unwrap();
-    marker.value.bytes = i64::MAX as u64;
-    assert!(matches!(
-        Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536)
-            .unwrap()
-            .unwrap()
-            .publish(
-                &mut fs,
-                &mut store,
-                NS,
-                &mut marker,
-                &mut tracking,
-                now(1),
-                0
-            ),
-        Err(Error::Limit)
-    ));
-    assert_eq!(marker.value.sequence, 0);
-    assert_eq!(marker.value.uncertain, 0);
-    assert!(
-        !store
-            .data
-            .keys()
-            .any(|k| k.ends_with("snapshot") || k.ends_with("current"))
-    );
+    // The byte counter overflows: refused at the intent, before the marker
+    // and before the store. On a copy of the volume.
+    {
+        let (mut fs, mut store) = (fs.clone(), store.clone());
+        let mut tracking = Tracking::new(Name::new("db").unwrap(), 512).unwrap();
+        let mut marker = LocalMarker::load(&mut fs, Name::new("db").unwrap()).unwrap();
+        marker.value.bytes = i64::MAX as u64;
+        assert!(matches!(
+            Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536)
+                .unwrap()
+                .unwrap()
+                .publish(
+                    &mut fs,
+                    &mut store,
+                    NS,
+                    &mut marker,
+                    &mut tracking,
+                    now(1),
+                    0
+                ),
+            Err(Error::Limit)
+        ));
+        assert_eq!(marker.value.sequence, 0);
+        assert!(!marker.value.complete);
+        assert_eq!(marker.value.uncertain, 0);
+        let stored = LocalMarker::load(&mut fs, Name::new("db").unwrap()).unwrap();
+        assert_eq!((stored.value.sequence, stored.value.uncertain), (0, 0));
+        assert!(store.data.is_empty(), "nothing reached the store");
+    }
     marker.value.bytes = 0;
     store.fail_put_match = Some("/current".into());
     store.get_error = Some(StoreError::Transport);

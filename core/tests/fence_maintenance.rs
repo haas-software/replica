@@ -17,15 +17,13 @@ fn at(n: i64) -> Time {
     Time::unix(1_790_765_296 + n, 0).unwrap()
 }
 fn config() -> Config {
-    let mut config = Config::new(
+    Config::new(
         "replica/test",
         &"1".repeat(64),
         Name::new("db").unwrap(),
         65536,
     )
-    .unwrap();
-    config.background_maintenance = true;
-    config
+    .unwrap()
 }
 /// De bucket; na de eerste DELETE zet hij `lost` aan (de lease is dan weg).
 struct Losing {
@@ -77,10 +75,9 @@ fn ready(heap: &mut [u64]) -> (Replica, Fs, Bucket) {
             .unwrap();
             engine.open(c"db").unwrap().execute(&sql).unwrap();
         }
-        let pending = r.begin(&mut fs, &mut bucket, at(t)).unwrap().unwrap();
-        let uploaded = pending.upload(&mut fs, &mut bucket);
         assert!(
-            r.finish(&mut fs, &mut bucket, pending, uploaded, at(t + 1))
+            support::publish(&mut r, &mut fs, &mut bucket, at(t))
+                .unwrap()
                 .unwrap()
                 .published
         );

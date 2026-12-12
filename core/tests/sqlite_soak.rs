@@ -76,12 +76,12 @@ fn restore_exact(fs: &Fs, store: &mut Bucket, r: &Replica, heap: &mut [u64]) {
     );
 }
 fn catch_up(r: &mut Replica, fs: &mut Fs, store: &mut Bucket, time: i64) {
-    let result = r.sync(fs, store, at(time));
+    let result = support::sync(r, fs, store, at(time));
     if matches!(
         result,
         Err(Error::State | Error::ForeignWrite | Error::Gap | Error::Corrupt)
     ) {
-        r.sync(fs, store, at(time + 1)).unwrap_or_else(|e| {
+        support::sync(r, fs, store, at(time + 1)).unwrap_or_else(|e| {
             panic!(
                 "retry time={time}, first={result:?}, error={e:?}, marker={:?}, status={:?}",
                 r.marker(),
@@ -90,6 +90,11 @@ fn catch_up(r: &mut Replica, fs: &mut Fs, store: &mut Bucket, time: i64) {
         });
     } else {
         result.unwrap();
+    }
+    // An intent of a failed attempt went first, unchanged; what was written
+    // after its capture is the next publication.
+    if r.has_changes() {
+        support::sync(r, fs, store, at(time + 2)).unwrap();
     }
 }
 
@@ -115,14 +120,14 @@ fn sql_and_upload_failures_never_lose_commits_across_restart_and_compaction() {
                 3 => sql(&mut r, &mut fs, &mut heap, c"PRAGMA page_size=512; VACUUM; UPDATE item SET value=randomblob(512)"),
                 _ => sql(&mut r, &mut fs, &mut heap, c"PRAGMA page_size=4096; VACUUM; UPDATE item SET value=randomblob(2048)"),
             }
-            let started = r.begin(&mut fs, &mut store, at(now));
+            let started = r.capture(&mut fs, at(now));
             let pending = match started {
                 Ok(Some(pending)) => pending,
                 Err(Error::State | Error::ForeignWrite | Error::Gap) => {
-                    r.begin(&mut fs, &mut store, at(now + 1)).unwrap().unwrap()
+                    r.capture(&mut fs, at(now + 1)).unwrap().unwrap()
                 }
                 other => panic!(
-                    "cycle={cycle} begin: {}",
+                    "cycle={cycle} capture: {}",
                     if other.is_ok() {
                         "no capture"
                     } else {
@@ -158,8 +163,8 @@ fn sql_and_upload_failures_never_lose_commits_across_restart_and_compaction() {
                 }
                 _ => {}
             }
-            let uploaded = pending.upload(&mut fs, &mut store);
-            let _ = r.finish(&mut fs, &mut store, pending, uploaded, at(now + 2));
+            let sent = pending.send(&mut fs, &mut store);
+            let _ = r.acknowledge(&mut fs, pending, sent, at(now + 2));
             store.fail_put_match = None;
             store.fail_before_put = false;
             store.get_error = None;

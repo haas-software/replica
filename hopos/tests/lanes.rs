@@ -1,7 +1,8 @@
 //! De banen van een slot op echte stacks (`applib::stacktask`, dezelfde code
-//! als op HopOS), gepold door een executor in het klein: jobs lopen per baan
-//! op volgorde, de leasebaan wacht niet op een hangende upload, en `settle`
-//! wacht tot de banen leeg zijn of tot zijn slaap afloopt.
+//! als op HopOS), gepold door een executor in het klein. The data lane runs
+//! its jobs in order and `settle` waits until it is idle or its sleep ends;
+//! the lease task sleeps on its timer and renews the lease it was handed,
+//! until its right is gone.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use applib::stacktask::{Suspender, Task};
 use core::{
@@ -12,14 +13,17 @@ use core::{
     time::Duration,
 };
 use replica_core::{
-    lanes::{Lane, LaneSide, LaneStore, Offload},
+    lanes::{Job, Lane, LaneSide, LaneStore, Offload},
     object::StoreError,
-    writer::Backend,
+    time::Time,
+    writer::{Backend, Lease, LeaseState, MemBackend, Phase, Role, claim, discovery},
 };
 use replica_hopos::lanes::{Lanes, OwnerLanes};
-use replica_sqlite::Storage;
+use replica_sqlite::{Storage, host::Dir};
 
-/// De kant van een baan: elke `files` noteert zijn domein, en een domein
+type Sleeping<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+/// De kant van de databaan: elke `files` noteert zijn domein, en een domein
 /// `hang` parkeert tot de toets `release` zet (S3 die niet antwoordt).
 struct Side<'a> {
     sus: &'a Suspender,
@@ -52,89 +56,332 @@ impl LaneSide for Side<'_> {
         _ttl_ms: u64,
         _f: &mut dyn FnMut(&mut dyn Backend),
     ) -> Result<(), StoreError> {
-        self.trace.borrow_mut().push(format!("lease {key}"));
-        Ok(())
+        panic!("the data lane never touches the lease ({key})");
     }
 }
 
-fn data(domain: &'static str) -> replica_core::lanes::Job {
-    replica_core::lanes::Job::new(move |side: &mut dyn LaneSide| {
+fn data(domain: &'static str) -> Job {
+    Job::new(move |side: &mut dyn LaneSide| {
         side.files(domain, &mut |_, _| {}).unwrap();
-    })
-}
-fn lease(key: &'static str) -> replica_core::lanes::Job {
-    replica_core::lanes::Job::new(move |side: &mut dyn LaneSide| {
-        side.lease(key, 30_000, &mut |_| {}).unwrap();
     })
 }
 
 #[test]
-fn jobs_run_per_lane_in_order_and_settle_waits_for_idle_lanes() {
+fn data_jobs_run_in_order_and_settle_waits_for_an_idle_data_lane() {
     let lanes = Lanes::new();
     let trace = RefCell::new(Vec::new());
     let release = Cell::new(false);
     let settled = RefCell::new(Vec::new());
     let (lanes, trace, release, settled) = (&lanes, &trace, &release, &settled);
-    let lane_task = |lane: Lane| {
-        let run = move |sus: &Suspender| {
-            let mut side = Side {
-                sus,
-                trace,
-                release,
-            };
-            lanes.run(lane, sus, &mut side);
+    let pump = move |sus: &Suspender| {
+        let mut side = Side {
+            sus,
+            trace,
+            release,
         };
-        // SAFETY: De lus van één baan met een kant die alleen parkeert via
-        // `Suspender::wait`; geen verwijzing naar de stack na terugkeer, geen longjmp.
-        unsafe { Task::new(1 << 20, run) }.unwrap()
+        lanes.run(Lane::Data, sus, &mut side);
     };
+    // SAFETY: De lus van één baan met een kant die alleen parkeert via
+    // `Suspender::wait`; geen verwijzing naar de stack na terugkeer, geen longjmp.
+    let mut pump = unsafe { Task::new(1 << 20, pump) }.unwrap();
     let owner = move |sus: &Suspender| {
-        // Nooit af: alleen lege banen eindigen het wachten.
-        let never = |_: Duration| -> Pin<Box<dyn Future<Output = ()>>> { Box::pin(pending()) };
+        // Nooit af: alleen een lege baan eindigt het wachten.
+        let never = |_: Duration| -> Sleeping<'_> { Box::pin(pending()) };
         // Meteen af: de grens van het wachten.
-        let now = |_: Duration| -> Pin<Box<dyn Future<Output = ()>>> { Box::pin(ready(())) };
+        let now = |_: Duration| -> Sleeping<'_> { Box::pin(ready(())) };
         let off = OwnerLanes::new(lanes, sus, &never);
-        off.push(Lane::Data, data("a"));
-        off.push(Lane::Data, data("b"));
-        off.push(Lane::Lease, lease("l1"));
-        off.breathe();
+        // An empty lane is idle at once.
         settled.borrow_mut().push(off.settle(1_000));
-        // Een hangende upload houdt de leasebaan niet op.
-        off.push(Lane::Data, data("hang"));
-        off.push(Lane::Data, data("c"));
-        off.push(Lane::Lease, lease("l2"));
-        for _ in 0..3 {
-            off.breathe();
-        }
+        off.push(data("a"));
+        off.push(data("b"));
+        off.push(data("c"));
+        settled.borrow_mut().push(off.settle(1_000));
+        trace.borrow_mut().push("owner saw abc".into());
+        // A hanging upload: the bounded wait gives up, the lane is not idle.
+        off.push(data("hang"));
+        off.push(data("d"));
         let bounded = OwnerLanes::new(lanes, sus, &now);
         settled.borrow_mut().push(bounded.settle(1_000));
         trace.borrow_mut().push("owner waited".into());
         release.set(true);
         settled.borrow_mut().push(off.settle(1_000));
+        trace.borrow_mut().push("owner done".into());
     };
     // SAFETY: Idem; de eigenaar parkeert alleen via `Suspender::wait`.
     let mut owner = unsafe { Task::new(1 << 20, owner) }.unwrap();
-    let mut tasks = [lane_task(Lane::Lease), lane_task(Lane::Data)];
     let mut cx = Context::from_waker(Waker::noop());
     let mut done = false;
     for _ in 0..10_000 {
-        for t in &mut tasks {
-            let _ = Pin::new(t).poll(&mut cx);
-        }
+        let _ = Pin::new(&mut pump).poll(&mut cx);
         if Pin::new(&mut owner).poll(&mut cx).is_ready() {
             done = true;
             break;
         }
     }
     assert!(done, "de eigenaar kwam niet klaar: {:?}", trace.borrow());
-    assert_eq!(*settled.borrow(), [true, false, true]);
-    let trace = trace.borrow();
-    let pos = |s: &str| trace.iter().position(|l| l == s).unwrap();
-    assert!(pos("data a") < pos("data b"));
-    assert!(pos("lease l1") < pos("data hang"));
-    assert!(pos("lease l2") < pos("owner waited"), "{trace:?}");
-    assert!(pos("owner waited") < pos("data hang"));
-    assert!(pos("data hang") < pos("data c"));
-    // De banen eindigen als de app hun taken dropt.
-    drop(tasks);
+    assert_eq!(*settled.borrow(), [true, true, false, true]);
+    assert_eq!(
+        *trace.borrow(),
+        [
+            "data a",
+            "data b",
+            "data c",
+            "owner saw abc",
+            "owner waited",
+            "data hang",
+            "data d",
+            "owner done"
+        ]
+    );
+    // De baan eindigt als de app haar taak dropt.
+    drop(pump);
+}
+
+/// The lease in the store, counting the calls that reach it.
+#[derive(Default)]
+struct Counting {
+    inner: MemBackend,
+    writes: usize,
+    reads: usize,
+}
+impl Backend for Counting {
+    fn read(&mut self) -> discovery::Result<(LeaseState, String)> {
+        self.reads += 1;
+        self.inner.read()
+    }
+    fn write(&mut self, prev: &str, state: &LeaseState) -> discovery::Result<String> {
+        self.writes += 1;
+        self.inner.write(prev, state)
+    }
+    fn delete(&mut self, handle: &str) -> discovery::Result {
+        self.inner.delete(handle)
+    }
+}
+/// The side of the lease lane: hands the one lease of the store, notes every
+/// time it is asked for, and can be down (a connection that does not open).
+struct LeaseSide<'a> {
+    backend: &'a RefCell<Counting>,
+    asked: &'a RefCell<Vec<(String, u64)>>,
+    down: &'a Cell<bool>,
+}
+impl LaneSide for LeaseSide<'_> {
+    fn files(
+        &mut self,
+        domain: &str,
+        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
+    ) -> replica_core::Result {
+        panic!("the lease task never touches files ({domain})");
+    }
+    fn lease(
+        &mut self,
+        key: &str,
+        ttl_ms: u64,
+        f: &mut dyn FnMut(&mut dyn Backend),
+    ) -> Result<(), StoreError> {
+        self.asked.borrow_mut().push((key.into(), ttl_ms));
+        if self.down.get() {
+            return Err(StoreError::Transport);
+        }
+        f(&mut *self.backend.borrow_mut());
+        Ok(())
+    }
+}
+
+const TTL: u64 = 30_000;
+const T0: i64 = 1_790_765_296_000;
+fn time(ms: i64) -> Time {
+    Time::unix(ms / 1000, (ms % 1000) as u32 * 1_000_000).unwrap()
+}
+fn until(ms: i64) -> u64 {
+    u64::try_from(ms).unwrap() + TTL - TTL / 3
+}
+fn claimed(local: &mut Dir, backend: &RefCell<Counting>, node: &str, at: i64) -> Lease {
+    match claim(local, &mut *backend.borrow_mut(), node, TTL, time(at)).unwrap() {
+        Role::Writer(lease) => lease,
+        Role::Reader { leader } => panic!("reader, leader {leader:?}"),
+    }
+}
+
+#[test]
+fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
+    let root = std::env::temp_dir().join(format!("replica-lanes-{}", std::process::id()));
+    let mut local = Dir::new(&root).unwrap();
+    let lanes = Lanes::new();
+    let backend = RefCell::new(Counting::default());
+    let asked = RefCell::new(Vec::new());
+    let down = Cell::new(false);
+    // The wall clock of the app (`None`: not set yet) and its timer: a sleep
+    // ends when the test lets one timer fire.
+    let clock = Cell::new(Some(T0));
+    let fired = Cell::new(0_u32);
+    let slept = RefCell::new(Vec::new());
+    let (lanes, backend, asked, down) = (&lanes, &backend, &asked, &down);
+    let (clock, fired, slept) = (&clock, &fired, &slept);
+    let task = move |sus: &Suspender| {
+        let sleep = |d: Duration| -> Sleeping<'_> {
+            slept.borrow_mut().push(d);
+            Box::pin(poll_fn(move |_| {
+                if fired.get() == 0 {
+                    return Poll::Pending;
+                }
+                fired.set(fired.get() - 1);
+                Poll::Ready(())
+            }))
+        };
+        let millis = || clock.get();
+        let mut side = LeaseSide {
+            backend,
+            asked,
+            down,
+        };
+        lanes.keep_lease(sus, &mut side, &sleep, &millis);
+    };
+    // SAFETY: De leasetaak parkeert alleen via `Suspender::wait`; geen
+    // verwijzing naar de stack na terugkeer, geen longjmp.
+    let mut task = unsafe { Task::new(1 << 20, task) }.unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut turn = |timers: u32| {
+        fired.set(timers);
+        for _ in 0..50 {
+            assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+        }
+        assert_eq!(fired.get(), 0, "every fired timer was a sleep of the task");
+    };
+    let calls = || (backend.borrow().writes, backend.borrow().reads);
+    let stored = || backend.borrow_mut().inner.read().unwrap().0;
+    let now = || u64::try_from(clock.get().unwrap()).unwrap();
+
+    // Without a lease the task waits: no timer, no store call.
+    turn(0);
+    assert!(slept.borrow().is_empty() && asked.borrow().is_empty());
+
+    let lease = claimed(&mut local, backend, "node", T0);
+    let right = lease.right();
+    let every = Duration::from_millis(lease.every_ms());
+    assert_eq!(every, Duration::from_millis(TTL / 6));
+    assert_eq!(
+        (calls(), right.phase(now())),
+        ((1, 1), Phase::Valid(until(T0)))
+    );
+    lanes.keep("tenant/lease", lease);
+    // First it sleeps: the claim itself was the first confirmation. However
+    // often the executor polls, nothing happens before the timer.
+    turn(0);
+    assert_eq!(*slept.borrow(), [every]);
+    assert!(asked.borrow().is_empty());
+    assert_eq!(calls(), (1, 1));
+
+    // Every timer: one conditional write, and the deadline moves on. Well
+    // past the first term the right is still valid, with the same token.
+    for n in 1..=8_i64 {
+        let at = T0 + n * 5_000;
+        clock.set(Some(at));
+        turn(1);
+        assert_eq!(calls(), (1 + usize::try_from(n).unwrap(), 1));
+        assert_eq!(stored().expires_at, u64::try_from(at).unwrap() + TTL);
+        assert_eq!(right.phase(now()), Phase::Valid(until(at)));
+        assert!(right.allows(now()));
+        assert_eq!(slept.borrow().len(), usize::try_from(n).unwrap() + 1);
+    }
+    assert!(slept.borrow().iter().all(|d| *d == every));
+    assert_eq!(asked.borrow().len(), 8);
+    assert!(
+        asked
+            .borrow()
+            .iter()
+            .all(|(key, ttl)| key == "tenant/lease" && *ttl == TTL)
+    );
+    assert_eq!((stored().generation, right.token()), (1, 1));
+    let confirmed = T0 + 40_000;
+
+    // A wall clock that is not set: no renewal. A side that cannot open its
+    // lease: like a store that does not answer. The right runs out on its
+    // own deadline, and nobody loses it.
+    clock.set(None);
+    turn(1);
+    assert_eq!(calls(), (9, 1));
+    assert_eq!(asked.borrow().len(), 8);
+    down.set(true);
+    for at in [confirmed + 5_000, confirmed + 19_999] {
+        clock.set(Some(at));
+        turn(1);
+        assert_eq!(right.phase(now()), Phase::Valid(until(confirmed)));
+    }
+    clock.set(Some(confirmed + 20_000));
+    turn(1);
+    assert_eq!(right.phase(now()), Phase::Unconfirmed);
+    assert_eq!(calls(), (9, 1));
+    // The task kept trying, and once the store answers the right is back.
+    assert_eq!(asked.borrow().len(), 11);
+    down.set(false);
+    clock.set(Some(confirmed + 26_000));
+    turn(1);
+    assert_eq!(calls(), (10, 1));
+    assert_eq!(right.phase(now()), Phase::Valid(until(confirmed + 26_000)));
+
+    // The owner closes: the right is revoked. The task makes no further
+    // write, drops the lease and waits for the next one; the lease object
+    // stays in the store and expires.
+    let before = (
+        calls(),
+        stored(),
+        asked.borrow().len(),
+        slept.borrow().len(),
+    );
+    right.revoke();
+    clock.set(Some(confirmed + 31_000));
+    turn(1);
+    assert_eq!((calls(), stored()), (before.0, before.1.clone()));
+    for n in 1..=5 {
+        clock.set(Some(confirmed + 31_000 + n * 5_000));
+        turn(0);
+    }
+    assert_eq!(
+        (
+            calls(),
+            stored(),
+            asked.borrow().len(),
+            slept.borrow().len()
+        ),
+        (before.0, before.1, before.2 + 1, before.3),
+        "no store call, no lease asked, no timer after the revoke"
+    );
+    assert!(right.is_lost());
+
+    // The next life of the slot: a new claim over the expired lease, handed
+    // to the same task.
+    let reopened = confirmed + 26_000 + 30_001;
+    clock.set(Some(reopened));
+    let lease = claimed(&mut local, backend, "node", reopened);
+    let next = lease.right();
+    assert_eq!(next.token(), 2);
+    let writes = calls().0;
+    lanes.keep("tenant/lease", lease);
+    turn(0);
+    assert_eq!(calls().0, writes);
+    clock.set(Some(reopened + 5_000));
+    turn(1);
+    assert_eq!(calls().0, writes + 1);
+    assert_eq!(next.phase(now()), Phase::Valid(until(reopened + 5_000)));
+    assert!(right.is_lost(), "the old right stays lost");
+
+    // Another node takes the lease: the task sees it at its next renewal,
+    // the right is lost, and it stops.
+    let (state, handle) = backend.borrow_mut().inner.read().unwrap();
+    let foreign = LeaseState {
+        owner: "other#x".into(),
+        generation: state.generation + 1,
+        ..state
+    };
+    backend.borrow_mut().inner.write(&handle, &foreign).unwrap();
+    clock.set(Some(reopened + 10_000));
+    turn(1);
+    assert!(next.is_lost());
+    let after = calls();
+    turn(0);
+    assert_eq!(calls(), after);
+    assert_eq!(stored(), foreign);
+    // De taak eindigt als de app haar dropt.
+    drop(task);
+    std::fs::remove_dir_all(&root).unwrap();
 }

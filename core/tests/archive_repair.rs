@@ -48,11 +48,11 @@ fn repair_missing_metadata(compacted: bool, current: bool) {
         header[..16].copy_from_slice(b"SQLite format 3\0");
         header[16..18].copy_from_slice(&512u16.to_be_bytes());
         write(&mut r, &mut fs, 0, &header);
-        r.sync(&mut fs, &mut store, at(1)).unwrap();
+        support::sync(&mut r, &mut fs, &mut store, at(1)).unwrap();
         write(&mut r, &mut fs, 512, &[9; 512]);
-        r.sync(&mut fs, &mut store, at(2)).unwrap();
+        support::sync(&mut r, &mut fs, &mut store, at(2)).unwrap();
         if compacted {
-            r.sync(&mut fs, &mut store, at(600)).unwrap();
+            support::sync(&mut r, &mut fs, &mut store, at(600)).unwrap();
             assert!(!store.data.keys().any(|key| key.contains("/L0/")));
         }
         let old = r.marker().generation.clone();
@@ -90,13 +90,13 @@ fn repair_missing_metadata(compacted: bool, current: bool) {
             assert!(!r.marker().complete);
         } else {
             assert!(matches!(
-                r.sync(&mut fs, &mut store, at(720)),
+                support::sync(&mut r, &mut fs, &mut store, at(720)),
                 Err(Error::Gap | Error::Corrupt)
             ));
             assert_eq!(r.status().reason, Reason::Repair);
             assert!(!r.marker().complete);
         }
-        r.sync(&mut fs, &mut store, at(721)).unwrap();
+        support::sync(&mut r, &mut fs, &mut store, at(721)).unwrap();
         assert_ne!(r.marker().generation, old);
         assert!(r.marker().complete && r.marker().clean);
         assert_eq!(
@@ -158,7 +158,7 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
             header[..16].copy_from_slice(b"SQLite format 3\0");
             header[16..18].copy_from_slice(&512u16.to_be_bytes());
             write(&mut r, &mut fs, 0, &header);
-            r.sync(&mut fs, &mut store, at(1)).unwrap();
+            support::sync(&mut r, &mut fs, &mut store, at(1)).unwrap();
             let old = r.marker().generation.clone();
             if damaged {
                 let prefix = replication::generation_prefix(NS, &old).unwrap();
@@ -166,7 +166,7 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
                     .data
                     .insert(format!("{prefix}snapshot"), b"broken".to_vec());
                 assert!(matches!(
-                    r.sync(&mut fs, &mut store, at(121)),
+                    support::sync(&mut r, &mut fs, &mut store, at(121)),
                     Err(Error::Corrupt)
                 ));
             } else {
@@ -177,21 +177,21 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
                 fs.sync(id, 3).unwrap();
                 fs.close(id).unwrap();
                 assert!(matches!(
-                    r.sync(&mut fs, &mut store, at(121)),
+                    support::sync(&mut r, &mut fs, &mut store, at(121)),
                     Err(Error::ForeignWrite)
                 ));
             }
             store.fail_put_match = Some("snapshot".into());
             store.fail_before_put = !accepted;
             store.get_error = Some(replica_core::object::StoreError::Transport);
-            assert!(r.sync(&mut fs, &mut store, at(122)).is_err());
+            assert!(support::sync(&mut r, &mut fs, &mut store, at(122)).is_err());
             assert_eq!(r.marker().uncertain, 1);
             assert!(r.marker().previous.is_empty());
             assert_eq!(store.data[&format!("{NS}/current")], old.as_bytes());
             store.fail_put_match = None;
             store.fail_before_put = false;
             store.get_error = None;
-            r.sync(&mut fs, &mut store, at(123)).unwrap();
+            support::sync(&mut r, &mut fs, &mut store, at(123)).unwrap();
             assert!(r.marker().complete && r.marker().clean);
             assert_eq!(r.marker().uncertain, 0);
             assert_ne!(r.marker().generation, old);

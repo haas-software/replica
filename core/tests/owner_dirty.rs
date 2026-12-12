@@ -50,7 +50,7 @@ fn a_write_during_the_upload_keeps_only_its_own_pages_dirty() {
           WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
           INSERT INTO item(value) SELECT printf('%0500d', i) FROM n",
     );
-    let pending = r.begin(&mut fs, &mut bucket, at(1)).unwrap().unwrap();
+    let pending = r.capture(&mut fs, at(1)).unwrap().unwrap();
     let first = pending.pages();
     assert!(first > 20, "the bulk insert spans many pages: {first}");
     // Tijdens de upload één kleine write.
@@ -60,26 +60,26 @@ fn a_write_during_the_upload_keeps_only_its_own_pages_dirty() {
         &mut heap,
         c"UPDATE item SET value='changed' WHERE id=1",
     );
-    let uploaded = pending.upload(&mut fs, &mut bucket);
+    let sent = pending.send(&mut fs, &mut bucket);
     assert!(
-        r.finish(&mut fs, &mut bucket, pending, uploaded, at(2))
+        r.acknowledge(&mut fs, pending, sent, at(2))
             .unwrap()
             .published
     );
     assert!(!r.marker().clean, "the write during the upload stays dirty");
     // De volgende capture neemt alleen die write mee, niet de eerste capture opnieuw.
-    let pending = r.begin(&mut fs, &mut bucket, at(40)).unwrap().unwrap();
+    let pending = r.capture(&mut fs, at(40)).unwrap().unwrap();
     let second = pending.pages();
     assert!(
         second <= 4,
         "only the pages of the late write: {second} of {first}"
     );
-    let uploaded = pending.upload(&mut fs, &mut bucket);
+    let sent = pending.send(&mut fs, &mut bucket);
     assert!(
-        r.finish(&mut fs, &mut bucket, pending, uploaded, at(41))
+        r.acknowledge(&mut fs, pending, sent, at(41))
             .unwrap()
             .published
     );
     assert!(r.marker().clean);
-    assert!(r.begin(&mut fs, &mut bucket, at(60)).unwrap().is_none());
+    assert!(r.capture(&mut fs, at(60)).unwrap().is_none());
 }

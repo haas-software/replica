@@ -53,11 +53,13 @@ pub(super) unsafe fn run<B: Storage>(b: &mut B, heap: &mut [u64], restored: bool
     config.segment_bytes = 65536;
     // De bucket is RAM en deze node is alleen: de lease ook.
     let mut lease = MemBackend::new();
-    let Role::Writer(writer) = writer::claim(b, &mut lease, "qemu", 30_000, now).map_err(error)?
+    let Role::Writer(lease) = writer::claim(b, &mut lease, "qemu", 30_000, now).map_err(error)?
     else {
         return Err(Error::MISUSE);
     };
-    let mut replica = Replica::prepare(b, &mut bucket, writer, config, now, |backend, name| {
+    // Eén beurt binnen de termijn van de claim: geen leasetaak nodig.
+    let right = lease.right();
+    let mut replica = Replica::prepare(b, &mut bucket, right, config, now, |backend, name| {
         // SAFETY: Deze eigenaar opent de enige C-engine; alle vorige scopes zijn gesloten.
         let mut engine = unsafe { Engine::initialize(heap, backend) }?;
         let mut db = engine.open(name.cstr()?)?;
@@ -76,7 +78,14 @@ pub(super) unsafe fn run<B: Storage>(b: &mut B, heap: &mut [u64], restored: bool
         db.execute(c"CREATE TABLE IF NOT EXISTS replica_probe(v INTEGER);INSERT INTO replica_probe VALUES(7)")?;
         check(&mut db)?;
     }
-    let sync = replica.sync(b, &mut bucket, now).map_err(error)?;
+    // Het ene pad: het beeld en de intentie, versturen, bevestigen.
+    let Some(publication) = replica.capture(b, now).map_err(error)? else {
+        return Err(Error::MISUSE);
+    };
+    let sent = publication.send(b, &mut bucket);
+    let sync = replica
+        .acknowledge(b, publication, sent, now)
+        .map_err(error)?;
     if !sync.published {
         return Err(Error::MISUSE);
     }

@@ -1,27 +1,45 @@
-//! Publicatie van één capture; markerbeslissingen blijven duurzaam vóór onbekende PUTs.
+//! Publicatie van één capture: één pad, de intentie duurzaam vóór de eerste PUT.
+//!
+//! 1. [`Batch::intend`] (lokaal, bij de capture): het manifest ligt vast
+//!    (sleutel en bytes: de delen hebben hun sleutel, grootte en hash al), de
+//!    marker staat duurzaam onzeker op zijn sequence, en van een increment
+//!    staat de intentie naast de spool ([`Intent::save`]).
+//! 2. [`Intent::send`] (alleen spool en store, op welke stack ook): de delen,
+//!    dan het manifest, bij een snapshot `current`. Mislukt er iets, dan gaat
+//!    precies dezelfde sleutel met precies dezelfde bytes opnieuw: een PUT die
+//!    de store alsnog verwerkt nadat wij hem opgaven, schrijft dan hetzelfde
+//!    object en kan een herstel nooit breken (11-12-2026, review van v3.2.9:
+//!    een tweede manifest op dezelfde sequence gaf `Corrupt`).
+//! 3. [`Intent::land`] (lokaal): de marker op de nieuwe sequence, de tracking
+//!    bevestigd, de intentie weg.
+//!
+//! Na een herstart gaat de intentie van een increment opnieuw de deur uit
+//! ([`Intent::load`]); een snapshot begint opnieuw vanaf de lokale database,
+//! en tot hij landt blijft het vorige complete herstelpunt staan.
 use crate::{
     Error, Result,
     capture::Capture,
     local::{self, Name},
-    manifest::{Manifest, Part},
+    manifest::Manifest,
     marker::{self, LocalMarker, Marker},
     object::{self, Store, StoreError},
     reserve, string,
     time::Time,
     tracking::Tracking,
+    writer::Right,
 };
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 use hop_types::json::{self, Object, Value};
 use replica_sqlite::Storage;
-/// Het record van een onderbroken snapshot-upload naast de spool.
+/// De intentie van een increment onderweg, naast de spool.
 const PENDING_SUFFIX: &str = ".replica-pending";
-/// Ruim onder de spoolgrootte; 32768 delen van ~100 bytes.
-const PENDING_BYTES: usize = 4 << 20;
+/// De intentie draagt het manifest van een increment; een groter manifest
+/// (een snapshot) krijgt geen record en begint na een herstart opnieuw.
+const PENDING_BYTES: usize = 1 << 20;
 /// Een capture blijft aan precies één generatie en voorganger gekoppeld.
 pub struct Batch {
     capture: Capture,
-    id: [u8; 16],
     generation: String,
     previous_sequence: u64,
 }
@@ -92,63 +110,18 @@ impl Batch {
         if capture.is_empty() {
             return Ok(None);
         }
-        Self::new(b, capture, &local.value.generation, local.value.sequence).map(Some)
+        Self::new(capture, &local.value.generation, local.value.sequence).map(Some)
     }
-    /// Een batch om een gelezen beeld heen. Een retry kan dezelfde generatie
-    /// en voorganger hebben: eigen entropie bindt staged/uploaded ook dan aan
-    /// precies deze capture.
-    pub fn new<B: Storage>(
-        b: &mut B,
-        capture: Capture,
-        generation: &str,
-        previous_sequence: u64,
-    ) -> Result<Self> {
-        let mut id = [0u8; 16];
-        b.random(&mut id)?;
+    /// Een batch om een gelezen beeld heen, gekoppeld aan zijn generatie en
+    /// voorganger.
+    pub fn new(capture: Capture, generation: &str, previous_sequence: u64) -> Result<Self> {
         Ok(Self {
             capture,
-            id,
             generation: string(generation)?,
             previous_sequence,
         })
     }
-    /// Legt een snapshot-capture met zijn poging-prefix duurzaam naast de spool,
-    /// zodat een herstart de upload hervat waar hij ophield. Een increment is
-    /// goedkoop en begint gewoon opnieuw: dan wordt het record leeg.
-    pub fn save_pending<B: Storage>(&self, b: &mut B, path: Name, staged: &Staged) -> Result {
-        let name = path.suffix(PENDING_SUFFIX)?;
-        if !self.capture.snapshot {
-            return local::write(b, &name, b"");
-        }
-        let push = |o: &mut Object, k, v| o.push(k, v).map_err(crate::manifest::json_error);
-        let mut o = Object::new();
-        push(&mut o, "version", Value::uint(1))?;
-        push(&mut o, "id", Value::String(hex_id(&self.id)?))?;
-        push(
-            &mut o,
-            "generation",
-            Value::String(string(&self.generation)?),
-        )?;
-        push(&mut o, "previous_seq", Value::uint(self.previous_sequence))?;
-        push(
-            &mut o,
-            "namespace",
-            Value::String(string(&staged.namespace)?),
-        )?;
-        push(&mut o, "prefix", Value::String(string(&staged.prefix)?))?;
-        push(
-            &mut o,
-            "data_prefix",
-            Value::String(string(&staged.data_prefix)?),
-        )?;
-        push(&mut o, "capture", self.capture.record()?)?;
-        let text = json::to_string(&Value::Object(o)).map_err(crate::manifest::json_error)?;
-        if text.len() > PENDING_BYTES {
-            return Err(Error::Limit);
-        }
-        local::write(b, &name, text.as_bytes())
-    }
-    /// Geen hervatting meer mogelijk of nodig.
+    /// Geen intentie meer onderweg.
     pub fn clear_pending<B: Storage>(b: &mut B, path: Name) -> Result {
         let name = path.suffix(PENDING_SUFFIX)?;
         if b.exists(name.cstr()?)? {
@@ -156,74 +129,9 @@ impl Batch {
         }
         Ok(())
     }
-    /// Het record van een onderbroken snapshot bij precies deze marker (zelfde
-    /// generatie en voorganger, geen onzekere commit) met een intacte spool;
-    /// anders niets, en dan begint de snapshot opnieuw.
-    pub fn load_pending<B: Storage>(
-        b: &mut B,
-        path: Name,
-        local: &LocalMarker,
-    ) -> Result<Option<(Self, Staged)>> {
-        let name = path.suffix(PENDING_SUFFIX)?;
-        if local.value.complete || !b.exists(name.cstr()?)? {
-            return Ok(None);
-        }
-        let bytes = local::read(b, &name, PENDING_BYTES)?;
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let value = json::parse(&bytes).map_err(crate::manifest::json_error)?;
-        let o = value.as_object().ok_or(Error::Corrupt)?;
-        if crate::manifest::uint(o, "version")? != 1 {
-            return Ok(None);
-        }
-        let text = |k| -> Result<String> {
-            string(
-                crate::manifest::field(o, k)?
-                    .as_str()
-                    .ok_or(Error::Corrupt)?,
-            )
-        };
-        let generation = text("generation")?;
-        let previous_sequence = crate::manifest::uint(o, "previous_seq")?;
-        if generation != local.value.generation
-            || previous_sequence != local.value.sequence
-            || local.value.uncertain != 0
-        {
-            return Ok(None);
-        }
-        let record = crate::manifest::field(o, "capture")?
-            .as_object()
-            .ok_or(Error::Corrupt)?;
-        let capture = Capture::from_record(record, path.suffix(".replica-capture")?)?;
-        let mut spool = local::File::open(b, capture.spool(), false)?;
-        let intact = spool.size()? >= capture.spool_end();
-        spool.close()?;
-        if !intact {
-            return Ok(None);
-        }
-        let id = unhex_id(&text("id")?)?;
-        let batch = Self {
-            capture,
-            id,
-            generation,
-            previous_sequence,
-        };
-        let staged = Staged {
-            batch_id: id,
-            namespace: text("namespace")?,
-            prefix: text("prefix")?,
-            data_prefix: text("data_prefix")?,
-        };
-        Ok(Some((batch, staged)))
-    }
     /// De paginagrootte van het beeld, voor een marker die er nog geen heeft.
     pub fn page_size(&self) -> u32 {
         self.capture.page_size
-    }
-    /// Een hervatte capture na een herstart (zie [`Tracking::resume_capture`]).
-    pub fn resumed_at(&mut self, revision: u64) {
-        self.capture.resumed_at(revision);
     }
     fn check(&self, local: &LocalMarker) -> Result {
         if local.value.generation != self.generation
@@ -234,94 +142,27 @@ impl Batch {
         }
         Ok(())
     }
-    /// Kiest de generatieprefix en een verse attempt-prefix voor de delen; geen netwerk.
-    pub fn stage<B: Storage>(
-        &self,
+    /// Stap 1, lokaal: de intentie van deze capture. Kiest een verse
+    /// pogingprefix voor de delen, legt het manifest vast (sleutel en bytes),
+    /// en zet de marker duurzaam onzeker op zijn sequence vóór er iets naar de
+    /// store gaat: een crash na serveracceptatie mag de sequence nooit
+    /// vrijgeven. `lease` is het fencing-token van de schrijver
+    /// (`writer::Right::token`), zie [`Manifest::lease`]; nul is onbekend.
+    pub fn intend<B: Storage>(
+        self,
         b: &mut B,
         namespace: &str,
-        local: &LocalMarker,
+        local: &mut LocalMarker,
         now: Time,
-    ) -> Result<Staged> {
+        lease: u64,
+    ) -> Result<Intent> {
         self.check(local)?;
-        self.stage_at(b, namespace, now)
-    }
-    /// Als [`Batch::stage`], buiten de eigenaar: de marker is bij het begin van
-    /// de capture gecontroleerd en verandert niet zolang die loopt.
-    pub fn stage_at<B: Storage>(&self, b: &mut B, namespace: &str, now: Time) -> Result<Staged> {
         let prefix = generation_prefix(namespace, &self.generation)?;
         let attempt = marker::new_generation(b, now)?;
         let data_prefix = object::key(
             &object::key(&prefix, "data/")?,
             &object::key(&attempt, "/")?,
         )?;
-        Ok(Staged {
-            batch_id: self.id,
-            namespace: string(namespace)?,
-            prefix,
-            data_prefix,
-        })
-    }
-    /// Uploadt de delen. Dit raakt alleen de spool en de store, dus het mag
-    /// buiten de eigenaar lopen terwijl SQL via de VFS doorschrijft: die
-    /// pagina's blijven dirty tot een volgende capture.
-    pub fn upload<B: Storage, S: Store>(
-        &self,
-        b: &mut B,
-        store: &mut S,
-        staged: &Staged,
-    ) -> Result<Uploaded> {
-        if staged.batch_id != self.id {
-            return Err(Error::State);
-        }
-        Ok(Uploaded {
-            batch_id: self.id,
-            namespace: string(&staged.namespace)?,
-            prefix: string(&staged.prefix)?,
-            parts: self.capture.upload(b, store, &staged.data_prefix)?,
-        })
-    }
-    /// Manifest laatst, met de marker duurzaam vóór die onbekende PUT, en
-    /// daarna de bevestiging van de tracking: [`Batch::manifest`],
-    /// [`Manifesting::put`] en [`Manifesting::land`] na elkaar.
-    /// `lease` is het fencing-token van de schrijver
-    /// (`writer::Writer::generation`), zie [`Manifest::lease`]; nul is onbekend.
-    #[allow(clippy::too_many_arguments)]
-    pub fn finish<B: Storage, S: Store>(
-        self,
-        b: &mut B,
-        store: &mut S,
-        uploaded: Uploaded,
-        local: &mut LocalMarker,
-        tracking: &mut Tracking,
-        now: Time,
-        lease: u64,
-    ) -> Result {
-        let manifesting = self.manifest(b, uploaded, local, now, lease)?;
-        manifesting.put(store)?;
-        manifesting.land(b, local, tracking)
-    }
-    /// Stap 1 van [`Batch::finish`], lokaal: het manifest van de geüploade
-    /// delen, en de marker duurzaam onzeker op zijn sequence vóór de PUT (een
-    /// crash na serveracceptatie mag de sequence nooit vrijgeven). Daarna
-    /// [`Manifesting::put`] (alleen de store) en [`Manifesting::land`].
-    pub fn manifest<B: Storage>(
-        self,
-        b: &mut B,
-        uploaded: Uploaded,
-        local: &mut LocalMarker,
-        now: Time,
-        lease: u64,
-    ) -> Result<Manifesting> {
-        self.check(local)?;
-        if uploaded.batch_id != self.id {
-            return Err(Error::State);
-        }
-        let Uploaded {
-            batch_id: _,
-            namespace,
-            prefix,
-            parts,
-        } = uploaded;
         let seq = self
             .previous_sequence
             .checked_add(1)
@@ -338,7 +179,7 @@ impl Batch {
             level: 0,
             start: Time::ZERO,
             end: Time::ZERO,
-            parts,
+            parts: self.capture.parts(&data_prefix)?,
             lease,
         };
         let key = if self.capture.snapshot {
@@ -346,6 +187,8 @@ impl Batch {
         } else {
             raw_key(&prefix, seq, at)?
         };
+        let encoded = manifest.encode(&prefix)?;
+        // Alles wat kan weigeren, weigert hier: vóór de marker en vóór de store.
         let added = manifest
             .parts
             .iter()
@@ -356,25 +199,35 @@ impl Batch {
             .checked_add(added)
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or(Error::Limit)?;
-        // Vóór de PUT: een crash na serveracceptatie mag de sequence nooit vrijgeven.
-        // Het token gaat mee: alleen een manifest met dit token is na een
-        // herstart het onze (zie `prepare`, "Werk van een ander").
+        let intent = Intent {
+            bytes,
+            spool: *self.capture.spool(),
+            snapshot: self.capture.snapshot,
+            size: self.capture.size,
+            page_size: self.capture.page_size,
+            generation: string(&self.generation)?,
+            namespace: string(namespace)?,
+            prefix,
+            key,
+            manifest,
+            encoded,
+            sent: core::cell::Cell::new(0),
+            tried: core::cell::Cell::new(false),
+            batch: Some(self),
+        };
+        // Eerst het record: zonder onzekere marker telt het niet. Dan de
+        // marker, met het token: alleen een manifest met dit token is na een
+        // herstart het onze.
+        intent.save(b, local.database())?;
         local.value.uncertain = seq;
         local.value.uncertain_lease = lease;
         local.value.clean = false;
         local.save(b)?;
-        Ok(Manifesting {
-            batch: self,
-            namespace,
-            prefix,
-            key,
-            manifest,
-            bytes,
-        })
+        Ok(intent)
     }
-    /// Onderdelen eerst, manifest laatst, in één beurt op de eigenaar: stage,
-    /// upload en finish. SQL mag tussen capture en deze call schrijven; die
-    /// pagina's blijven dirty. `lease` zoals bij [`Batch::finish`].
+    /// De drie stappen achter elkaar, zonder schrijfrecht ertussen: intentie,
+    /// versturen en landen. Voor de formaattoetsen en proefapps; een eigenaar
+    /// doet de stappen los (`owner::Replica`). `lease` zoals bij [`Batch::intend`].
     #[allow(clippy::too_many_arguments)]
     pub fn publish<B: Storage, S: Store>(
         self,
@@ -386,58 +239,229 @@ impl Batch {
         now: Time,
         lease: u64,
     ) -> Result {
-        let staged = self.stage(b, namespace, local, now)?;
-        let uploaded = self.upload(b, store, &staged)?;
-        self.finish(b, store, uploaded, local, tracking, now, lease)
+        let intent = self.intend(b, namespace, local, now, lease)?;
+        intent.send(b, store, None)?;
+        intent.land(b, local, tracking)
     }
 }
-/// De objectsleutels van één publicatiepoging, gekozen vóór de upload van de delen.
-pub struct Staged {
-    batch_id: [u8; 16],
-    namespace: String,
-    prefix: String,
-    data_prefix: String,
-}
-/// De geüploade delen van één capture; het manifest volgt in [`Batch::finish`].
-pub struct Uploaded {
-    batch_id: [u8; 16],
-    namespace: String,
-    prefix: String,
-    parts: Vec<Part>,
-}
-/// Het manifest van één capture tussen [`Batch::manifest`] en
-/// [`Manifesting::land`]: de marker staat duurzaam onzeker op zijn sequence.
-pub struct Manifesting {
-    batch: Batch,
+/// De publicatie van één capture onderweg: het manifest ligt vast en de
+/// marker staat duurzaam onzeker op zijn sequence (zie de moduledocs).
+///
+/// # Invariants
+///
+/// `key` en `encoded` veranderen na [`Batch::intend`] niet meer: elke poging
+/// stuurt dezelfde sleutel en dezelfde bytes.
+pub struct Intent {
+    /// De spool met de delen, aaneengesloten in de volgorde van het manifest.
+    spool: Name,
+    snapshot: bool,
+    /// Databasegrootte en paginamaat van het beeld.
+    size: u64,
+    page_size: u32,
+    generation: String,
     namespace: String,
     prefix: String,
     key: String,
     manifest: Manifest,
+    /// De bytes van het manifest zoals ze de store in gaan.
+    encoded: Vec<u8>,
     /// De bytes van de generatie met deze delen erbij.
     bytes: u64,
+    /// Hoeveel delen de store in dit leven bevestigde.
+    sent: core::cell::Cell<usize>,
+    /// Het manifest is (misschien) de deur uit: vanaf nu kan het landen.
+    tried: core::cell::Cell<bool>,
+    /// Het beeld zelf, voor de bevestiging van de tracking; `None` voor een
+    /// intentie van vóór een herstart ([`Intent::load`]).
+    batch: Option<Batch>,
 }
-impl Manifesting {
-    /// Stap 2 van [`Batch::finish`]: het manifest (en bij een snapshot
-    /// `current`) in de store. Raakt geen marker, tracking of SQLite, dus dit
-    /// mag op een eigen stack naast de eigenaar; de host bewaakt de lease
-    /// vlak ervoor. Een fout laat de marker onzeker: de volgende capture lost
-    /// hem op (`resolve`).
-    pub fn put<S: Store>(&self, store: &mut S) -> Result {
-        object::publish(store, &self.key, &self.manifest, &self.prefix)?;
-        if self.batch.capture.snapshot {
+impl Intent {
+    /// De sequence die dit manifest publiceert.
+    pub fn sequence(&self) -> u64 {
+        self.manifest.sequence
+    }
+    /// De sleutel van het manifest in de store.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+    /// Publiceert dit een volledig snapshot?
+    pub fn is_snapshot(&self) -> bool {
+        self.snapshot
+    }
+    /// Hoeveel pagina's het beeld meeneemt (0 voor een intentie van vóór een herstart).
+    pub fn page_count(&self) -> u64 {
+        self.batch.as_ref().map_or(0, Batch::page_count)
+    }
+    /// Waar de tijd van de capture heen ging.
+    pub fn stats(&self) -> crate::capture::Stats {
+        self.batch
+            .as_ref()
+            .map_or_else(crate::capture::Stats::default, Batch::stats)
+    }
+    /// Is het manifest al eens naar de store gestuurd? Dan kan het daar nog
+    /// landen, wat de uitkomst van die poging ook was: de intentie mag alleen
+    /// nog met dezelfde bytes opnieuw, nooit worden opgegeven.
+    pub fn is_tried(&self) -> bool {
+        self.tried.get()
+    }
+    /// De intentie van een increment duurzaam naast de spool, zodat een
+    /// herstart haar opnieuw kan versturen. Een snapshot krijgt een leeg
+    /// record: die begint na een herstart opnieuw vanaf de lokale database.
+    fn save<B: Storage>(&self, b: &mut B, path: Name) -> Result {
+        let name = path.suffix(PENDING_SUFFIX)?;
+        if self.snapshot || self.encoded.len() > PENDING_BYTES / 2 {
+            return local::write(b, &name, b"");
+        }
+        let push = |o: &mut Object, k, v| o.push(k, v).map_err(crate::manifest::json_error);
+        let text = |s: &str| -> Result<Value> { Ok(Value::String(string(s)?)) };
+        let mut o = Object::new();
+        push(&mut o, "version", Value::uint(2))?;
+        push(&mut o, "generation", text(&self.generation)?)?;
+        push(&mut o, "namespace", text(&self.namespace)?)?;
+        push(&mut o, "prefix", text(&self.prefix)?)?;
+        push(&mut o, "key", text(&self.key)?)?;
+        push(&mut o, "size", Value::uint(self.size))?;
+        push(&mut o, "page_size", Value::uint(u64::from(self.page_size)))?;
+        push(
+            &mut o,
+            "manifest",
+            text(core::str::from_utf8(&self.encoded).map_err(|_| Error::State)?)?,
+        )?;
+        let text = json::to_string(&Value::Object(o)).map_err(crate::manifest::json_error)?;
+        if text.len() > PENDING_BYTES {
+            return Err(Error::Limit);
+        }
+        local::write(b, &name, text.as_bytes())
+    }
+    /// De intentie van vóór een herstart bij precies deze marker (dezelfde
+    /// generatie, de onzekere sequence en het token), met een spool die er
+    /// nog staat. Anders niets: dan is er niets om opnieuw te versturen.
+    pub fn load<B: Storage>(b: &mut B, path: Name, local: &LocalMarker) -> Result<Option<Self>> {
+        let name = path.suffix(PENDING_SUFFIX)?;
+        if local.value.uncertain == 0 || !local.value.complete || !b.exists(name.cstr()?)? {
+            return Ok(None);
+        }
+        let bytes = local::read(b, &name, PENDING_BYTES)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let Ok(value) = json::parse(&bytes) else {
+            return Ok(None);
+        };
+        let Some(o) = value.as_object() else {
+            return Ok(None);
+        };
+        if crate::manifest::uint(o, "version") != Ok(2) {
+            return Ok(None);
+        }
+        let text = |k| -> Result<String> {
+            string(
+                crate::manifest::field(o, k)?
+                    .as_str()
+                    .ok_or(Error::Corrupt)?,
+            )
+        };
+        let (generation, prefix, key) = (text("generation")?, text("prefix")?, text("key")?);
+        let encoded = text("manifest")?.into_bytes();
+        let Ok(manifest) = Manifest::decode(&encoded, &prefix) else {
+            return Ok(None);
+        };
+        if generation != local.value.generation
+            || manifest.sequence != local.value.uncertain
+            || manifest.lease != local.value.uncertain_lease
+            || manifest.level != 0
+        {
+            return Ok(None);
+        }
+        let spool = path.suffix(".replica-capture")?;
+        let needed = manifest
+            .parts
+            .iter()
+            .try_fold(0_u64, |n, p| n.checked_add(p.size).ok_or(Error::Limit))?;
+        if !b.exists(spool.cstr()?)? {
+            return Ok(None);
+        }
+        let mut file = local::File::open(b, &spool, false)?;
+        let intact = file.size()? >= needed;
+        file.close()?;
+        if !intact {
+            return Ok(None);
+        }
+        let bytes = local
+            .value
+            .bytes
+            .checked_add(needed)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or(Error::Limit)?;
+        Ok(Some(Intent {
+            bytes,
+            spool,
+            snapshot: false,
+            size: crate::manifest::uint(o, "size")?,
+            page_size: u32::try_from(crate::manifest::uint(o, "page_size")?)
+                .map_err(|_| Error::Corrupt)?,
+            generation,
+            namespace: text("namespace")?,
+            prefix,
+            key,
+            manifest,
+            encoded,
+            sent: core::cell::Cell::new(0),
+            // Het vorige leven kan het manifest al gestuurd hebben.
+            tried: core::cell::Cell::new(true),
+            batch: None,
+        }))
+    }
+    /// Stap 2: de delen, dan het manifest, bij een snapshot `current`. Raakt
+    /// alleen de spool en de store, nooit SQLite, marker of tracking, dus dit
+    /// mag op een eigen stack naast de eigenaar terwijl SQL doorschrijft.
+    /// Vlak vóór elke PUT wordt `right` getoetst op de klok van `b`
+    /// ([`Error::LeaseLost`] als er niets mag beginnen); `None` alleen voor
+    /// toetsen zonder lease.
+    ///
+    /// Een fout laat de intentie staan: dezelfde call opnieuw stuurt de delen
+    /// die nog ontbraken en dan hetzelfde manifest, op dezelfde sleutel.
+    pub fn send<B: Storage, S: Store>(
+        &self,
+        b: &mut B,
+        store: &mut S,
+        right: Option<&Right>,
+    ) -> Result {
+        let mut check = |b: &mut B| right.map_or(Ok(()), |r| r.check(b));
+        crate::capture::send_parts(
+            b,
+            store,
+            &self.spool,
+            &self.manifest.parts,
+            &self.sent,
+            &mut check,
+        )?;
+        check(b)?;
+        self.tried.set(true);
+        put_manifest(
+            store,
+            &self.key,
+            &self.encoded,
+            &self.manifest,
+            &self.prefix,
+        )?;
+        if self.snapshot {
+            check(b)?;
             let current = object::key(&self.namespace, "/current")?;
-            if let Err(original) = store.put(&current, self.batch.generation.as_bytes()) {
+            if let Err(original) = store.put(&current, self.generation.as_bytes()) {
                 match store.get(&current, 255) {
-                    Ok(found) if found == self.batch.generation.as_bytes() => {}
+                    Ok(found) if found == self.generation.as_bytes() => {}
                     _ => return Err(original.into()),
                 }
             }
         }
         Ok(())
     }
-    /// Stap 3 van [`Batch::finish`], lokaal, na een gelukte [`Manifesting::put`]:
-    /// de marker op de nieuwe sequence en de bevestiging van de tracking.
-    /// Writes van na de capture blijven dirty, ook die tijdens de PUT.
+    /// Stap 3, lokaal, na een gelukte [`Intent::send`]: de marker op de
+    /// nieuwe sequence, de tracking bevestigd en het record weg. Writes van
+    /// na de capture blijven dirty, ook die tijdens het versturen. Een
+    /// intentie van vóór een herstart kent haar beeld niet meer: dan blijft
+    /// de hele dirty set staan (een veilige superset).
     pub fn land<B: Storage>(
         self,
         b: &mut B,
@@ -445,17 +469,16 @@ impl Manifesting {
         tracking: &mut Tracking,
     ) -> Result {
         let seq = self.manifest.sequence;
-        if local.value.generation != self.batch.generation
+        if local.value.generation != self.generation
             || local.value.uncertain != seq
             || local.value.uncertain_lease != self.manifest.lease
         {
             return Err(Error::State);
         }
-        let capture = &self.batch.capture;
         local.value.sequence = seq;
         local.value.at = self.manifest.at;
-        local.value.size = capture.size;
-        local.value.page_size = capture.page_size;
+        local.value.size = self.size;
+        local.value.page_size = self.page_size;
         local.value.bytes = self.bytes;
         local.value.complete = true;
         local.value.uncertain = 0;
@@ -463,14 +486,76 @@ impl Manifesting {
         local.value.lease = self.manifest.lease;
         local.value.previous.clear();
         local.value.repair_from.clear();
+        // Zonder beeld is niet te zeggen welke pagina's schoon werden.
+        local.value.clean = false;
         local.save(b)?;
-        tracking.source_counter = Some(capture.counter);
-        if capture.witness.is_some() {
-            tracking.witness = capture.witness;
+        if let Some(batch) = &self.batch {
+            let capture = &batch.capture;
+            tracking.source_counter = Some(capture.counter);
+            if capture.witness.is_some() {
+                tracking.witness = capture.witness;
+            }
+            let clean = tracking.acknowledge_capture(b, &self.generation, seq, capture)?;
+            local.value.clean = clean;
+            local.save(b)?;
         }
-        let clean = tracking.acknowledge_capture(b, &self.batch.generation, seq, capture)?;
-        local.value.clean = clean;
-        local.save(b)
+        Batch::clear_pending(b, local.database())
+    }
+    /// Geeft een intentie op die niet meer te versturen is (een lokale fout:
+    /// de spool is weg of beschadigd): de sequence komt vrij en de pagina's
+    /// blijven dirty voor de volgende capture.
+    ///
+    /// Dat mag alleen als er daarna nooit een tweede manifest met hetzelfde
+    /// token op deze sequence kan landen: het manifest ging in dit leven nog
+    /// niet de deur uit, of de intentie komt van een vorig leven (het
+    /// volgende manifest draagt dan een hoger token en wint). Anders
+    /// [`Error::State`]; dat pad bestaat niet, want een manifest gaat pas uit
+    /// als alle delen er staan, en daarna leest niets de spool nog.
+    pub fn abandon<B: Storage>(self, b: &mut B, local: &mut LocalMarker) -> Result {
+        if (self.tried.get() && self.batch.is_some())
+            || local.value.uncertain != self.manifest.sequence
+        {
+            return Err(Error::State);
+        }
+        local.value.uncertain = 0;
+        local.value.uncertain_lease = 0;
+        local.value.clean = false;
+        local.save(b)?;
+        Batch::clear_pending(b, local.database())
+    }
+}
+/// Het manifest op zijn sleutel: aanmaken (`put_new`), en staat er al iets,
+/// dan is dat goed als het dezelfde bytes zijn (onze eigen eerdere PUT, die
+/// landde nadat wij hem opgaven). Andere bytes met een hoger token: een
+/// nieuwere schrijver, [`Error::LeaseLost`].
+fn put_manifest<S: Store>(
+    store: &mut S,
+    key: &str,
+    bytes: &[u8],
+    manifest: &Manifest,
+    prefix: &str,
+) -> Result {
+    let original = match store.put_new(key, bytes) {
+        Ok(()) => return Ok(()),
+        Err(StoreError::Exists) => match store.get(key, crate::manifest::MAX_MANIFEST_BYTES) {
+            Ok(found) if found == bytes => return Ok(()),
+            Ok(found) => {
+                let lease = Manifest::decode(&found, prefix).map_or(0, |m| m.lease);
+                if lease > manifest.lease {
+                    return Err(Error::LeaseLost);
+                }
+                match store.put(key, bytes) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                }
+            }
+            Err(e) => return Err(e.into()),
+        },
+        Err(e) => e,
+    };
+    match store.get(key, bytes.len()) {
+        Ok(found) if found == bytes => Ok(()),
+        _ => Err(original.into()),
     }
 }
 /// De raw-sleutel van een commit; tijden vóór de Unix-epoch of voorbij een
@@ -650,26 +735,4 @@ pub fn settle<B: Storage>(b: &mut B, local: &mut LocalMarker, found: &Resolution
     local.value.clean = false;
     local.save(b)?;
     Ok(found.landed.is_some())
-}
-fn hex_id(id: &[u8; 16]) -> Result<String> {
-    let mut out = String::new();
-    for b in id {
-        write!(out, "{b:02x}").map_err(|_| Error::Memory)?;
-    }
-    Ok(out)
-}
-fn unhex_id(s: &str) -> Result<[u8; 16]> {
-    if s.len() != 32 {
-        return Err(Error::Corrupt);
-    }
-    let mut out = [0; 16];
-    for (dst, pair) in out.iter_mut().zip(s.as_bytes().chunks_exact(2)) {
-        let nibble = |b: u8| match b {
-            b'0'..=b'9' => Ok(b - b'0'),
-            b'a'..=b'f' => Ok(b - b'a' + 10),
-            _ => Err(Error::Corrupt),
-        };
-        *dst = nibble(pair[0])? * 16 + nibble(pair[1])?;
-    }
-    Ok(out)
 }

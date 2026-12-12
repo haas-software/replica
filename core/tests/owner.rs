@@ -47,14 +47,18 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
     };
     sql(&mut r,&mut fs,&mut heap,c"CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO item(value) VALUES('first')");
     assert!(
-        r.tick(&mut fs, &mut bucket, at(1))
+        support::tick(&mut r, &mut fs, &mut bucket, at(1))
             .unwrap()
             .unwrap()
             .published
     );
     assert!(r.marker().complete && r.marker().clean);
     let ops = fs.ops;
-    assert!(r.tick(&mut fs, &mut bucket, at(2)).unwrap().is_none());
+    assert!(
+        support::tick(&mut r, &mut fs, &mut bucket, at(2))
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(fs.ops, ops);
     sql(
         &mut r,
@@ -65,18 +69,22 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
     bucket.fail_put_match = Some("/L0/".into());
     bucket.fail_before_put = true;
     assert!(matches!(
-        r.tick(&mut fs, &mut bucket, at(16)),
+        support::tick(&mut r, &mut fs, &mut bucket, at(16)),
         Err(Error::Object(StoreError::Transport))
     ));
     let generation = r.marker().generation.clone();
     assert_eq!(r.marker().uncertain, 2);
     assert_eq!(r.status().attempted, Some(at(16)));
-    assert!(r.tick(&mut fs, &mut bucket, at(17)).unwrap().is_none());
+    assert!(
+        support::tick(&mut r, &mut fs, &mut bucket, at(17))
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(r.marker().generation, generation);
     bucket.fail_put_match = None;
     bucket.fail_before_put = false;
     assert!(
-        r.tick(&mut fs, &mut bucket, at(31))
+        support::tick(&mut r, &mut fs, &mut bucket, at(31))
             .unwrap()
             .unwrap()
             .published
@@ -89,13 +97,13 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
     fs.sync(id, 3).unwrap();
     fs.close(id).unwrap();
     assert!(matches!(
-        r.tick(&mut fs, &mut bucket, at(46)),
+        support::tick(&mut r, &mut fs, &mut bucket, at(46)),
         Err(Error::ForeignWrite)
     ));
     assert_eq!(r.status().reason, Reason::NewSnapshot);
     assert!(!r.marker().complete);
     assert!(
-        r.tick(&mut fs, &mut bucket, at(61))
+        support::tick(&mut r, &mut fs, &mut bucket, at(61))
             .unwrap()
             .unwrap()
             .published
@@ -108,13 +116,13 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
         .data
         .insert(format!("{prefix}snapshot"), b"broken".to_vec());
     assert!(matches!(
-        r.tick(&mut fs, &mut bucket, at(121)),
+        support::tick(&mut r, &mut fs, &mut bucket, at(121)),
         Err(Error::Corrupt)
     ));
     assert_eq!(r.status().reason, Reason::Repair);
     assert_eq!(r.marker().repair_from, damaged);
     assert!(
-        r.tick(&mut fs, &mut bucket, at(136))
+        support::tick(&mut r, &mut fs, &mut bucket, at(136))
             .unwrap()
             .unwrap()
             .published
@@ -123,7 +131,7 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
     let generation = r.marker().generation.clone();
     r.close();
     assert!(r.vfs(&mut fs).is_err());
-    assert!(r.tick(&mut fs, &mut bucket, at(151)).is_err());
+    assert!(support::tick(&mut r, &mut fs, &mut bucket, at(151)).is_err());
     archive::fetch(
         &mut fs,
         &mut bucket,
@@ -209,16 +217,16 @@ fn uncertain_repair_marker_stops_the_owner_before_new_sql() {
         v.sync(id, 3).unwrap();
         v.close(id).unwrap();
     }
-    r.sync(&mut fs, &mut bucket, at(1)).unwrap();
+    support::sync(&mut r, &mut fs, &mut bucket, at(1)).unwrap();
     let id = fs.open(c"db", OpenFlags(2)).unwrap();
     fs.write(id, 24, &42u32.to_be_bytes()).unwrap();
     fs.close(id).unwrap();
     fs.fail = Some((fs.ops + 1, true));
     assert!(matches!(
-        r.sync(&mut fs, &mut bucket, at(16)),
+        support::sync(&mut r, &mut fs, &mut bucket, at(16)),
         Err(Error::Storage(_))
     ));
     fs.fail = None;
     assert!(r.vfs(&mut fs).is_err());
-    assert!(r.tick(&mut fs, &mut bucket, at(31)).is_err());
+    assert!(support::tick(&mut r, &mut fs, &mut bucket, at(31)).is_err());
 }

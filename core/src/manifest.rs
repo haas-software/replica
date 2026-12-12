@@ -275,11 +275,17 @@ impl Layout {
     }
     /// Controleert manifestrollen, dubbele raw-sequences en de snapshotbasis.
     ///
-    /// Twee raw-commits met dezelfde sequence: het hoogste [`Manifest::lease`]
-    /// wint en de andere valt weg. Zo'n tweede commit is de late PUT van een
-    /// schrijver die zijn lease verloor terwijl de nieuwe houder verderging
-    /// (de sleutel bevat `at`, dus `put_new` houdt hem niet tegen). Gelijke
-    /// tokens (ook twee keer onbekend) zijn geen fencing maar schade: `Corrupt`.
+    /// Twee raw-commits met dezelfde sequence zijn geen schade maar één
+    /// winnaar en afval, en nooit `Corrupt`:
+    /// - het hoogste [`Manifest::lease`] wint: de andere is de late PUT van
+    ///   een schrijver die zijn lease verloor terwijl de nieuwe houder
+    ///   verderging (de sleutel bevat `at`, dus `put_new` houdt hem niet tegen);
+    /// - bij gelijke tokens wint het laatste `at`: een schrijver van vóór
+    ///   v4.0.0 gaf een manifest-PUT zonder antwoord op en publiceerde de
+    ///   sequence opnieuw, en ging verder vanaf die tweede; de eerste kon
+    ///   daarna alsnog landen (11-12-2026, review van v3.2.9). Sinds v4.0.0
+    ///   stuurt een schrijver dezelfde sleutel met dezelfde bytes opnieuw en
+    ///   ontstaat zo'n paar niet meer; bestaande archieven blijven leesbaar.
     pub fn new(snapshot: Manifest, mut commits: Vec<Manifest>, prefix: &str) -> Result<Self> {
         snapshot.validate(prefix)?;
         if snapshot.level != 0 || snapshot.first != 1 || snapshot.sequence != 1 {
@@ -288,23 +294,21 @@ impl Layout {
         if commits.len() > MAX_COMMITS {
             return Err(Error::Limit);
         }
-        // Raw per sequence, hoogste token eerst; de rest van zo'n groep valt af.
+        // Raw per sequence: hoogste token eerst, dan het laatste `at`; de rest
+        // van zo'n groep valt af.
         commits.sort_unstable_by(|a, b| {
-            (a.level, a.sequence, b.lease).cmp(&(b.level, b.sequence, a.lease))
+            (a.level, a.sequence, b.lease, b.at).cmp(&(b.level, b.sequence, a.lease, a.at))
         });
-        let mut top: Option<(u64, u64)> = None;
+        let mut top: Option<u64> = None;
         commits.retain(|m| {
             if m.level != 0 {
                 return true;
             }
-            match top {
-                // Een gelijk token blijft staan en geeft hieronder `Corrupt`.
-                Some((sequence, lease)) if sequence == m.sequence => lease == m.lease,
-                _ => {
-                    top = Some((m.sequence, m.lease));
-                    true
-                }
+            if top == Some(m.sequence) {
+                return false;
             }
+            top = Some(m.sequence);
+            true
         });
         let mut raw = Vec::new();
         reserve(&mut raw, commits.len())?;

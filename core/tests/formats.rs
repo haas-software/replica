@@ -395,25 +395,31 @@ fn duplicate_raw_sequence_keeps_the_highest_lease_token() {
     // Een token wint ook van onbekend (een oudere versie).
     let l = Layout::new(snapshot(), vec![token(2, 1, 0), token(2, 2, 3)], PREFIX).unwrap();
     assert_eq!(l.commits()[0].lease, 3);
-    // Gelijke tokens zijn geen fencing maar schade.
+    // Equal tokens are never damage: one writer sent the same sequence twice
+    // (an intent it gave up and its successor), and the latest `at` wins.
     for lease in [0, 2] {
-        assert_eq!(
-            Layout::new(
-                snapshot(),
-                vec![token(2, 1, lease), token(2, 2, lease)],
-                PREFIX
-            )
-            .err(),
-            Some(Error::Corrupt)
-        );
+        for pair in [
+            vec![token(2, 1, lease), token(2, 2, lease)],
+            vec![token(2, 2, lease), token(2, 1, lease)],
+        ] {
+            let l = Layout::new(snapshot(), pair, PREFIX).unwrap();
+            assert_eq!(l.commits().len(), 1);
+            assert_eq!(
+                (l.commits()[0].lease, l.commits()[0].at.seconds()),
+                (lease, start.seconds() + 2)
+            );
+        }
     }
+    // The token decides first, then the time.
+    let l = Layout::new(
+        snapshot(),
+        vec![token(2, 9, 1), token(2, 2, 2), token(2, 3, 2)],
+        PREFIX,
+    )
+    .unwrap();
+    assert_eq!(l.commits().len(), 1);
     assert_eq!(
-        Layout::new(
-            snapshot(),
-            vec![token(2, 1, 1), token(2, 2, 2), token(2, 3, 2)],
-            PREFIX
-        )
-        .err(),
-        Some(Error::Corrupt)
+        (l.commits()[0].lease, l.commits()[0].at.seconds()),
+        (2, start.seconds() + 3)
     );
 }

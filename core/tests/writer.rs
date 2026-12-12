@@ -7,12 +7,12 @@ use replica_core::{
     owner::{Config, Replica},
     time::Time,
     writer::{
-        Backend, LeaseState, MemBackend, ReadOnly, Renewed, Role, Writer, claim,
+        Backend, Lease, LeaseState, MemBackend, Phase, ReadOnly, Role, claim,
         discovery::{self, Error as LeaseError},
-        renew_or_reclaim, renew_shared,
+        take_over,
     },
 };
-use replica_sqlite::Engine;
+use replica_sqlite::{Engine, Storage};
 use support::{Bucket, Fs};
 const TTL: u64 = 30_000;
 /// Eén SQLite-runtime per proces: de SQL-toetsen in dit bestand wachten op elkaar.
@@ -21,11 +21,26 @@ fn at(ms: i64) -> Time {
     let ms = 1_790_765_296_000 + ms;
     Time::unix(ms / 1000, (ms % 1000) as u32 * 1_000_000).unwrap()
 }
-fn writer(role: Role) -> Writer {
+fn writer(role: Role) -> Lease {
     match role {
         Role::Writer(w) => w,
         Role::Reader { leader } => panic!("lezer, leider {leader:?}"),
     }
+}
+/// Unix milliseconds of `at(ms)`.
+fn ms(ms: i64) -> u64 {
+    u64::try_from(1_790_765_296_000 + ms).unwrap()
+}
+/// Another owner writes the lease over the current handle, as a node that
+/// took it over.
+fn foreign(lease: &mut Faulty) {
+    let (state, handle) = lease.inner.read().unwrap();
+    let foreign = LeaseState {
+        owner: "b#x".into(),
+        generation: state.generation + 1,
+        ..state
+    };
+    lease.inner.write(&handle, &foreign).unwrap();
 }
 fn leader(role: Role) -> Option<String> {
     match role {
@@ -41,10 +56,12 @@ struct Faulty {
     reads: usize,
     down: bool,
     lose_reply: bool,
+    /// Only the reads fail (the conditional write still answers).
+    fail_reads: bool,
 }
 impl Backend for Faulty {
     fn read(&mut self) -> discovery::Result<(LeaseState, String)> {
-        if self.down {
+        if self.down || self.fail_reads {
             return Err(LeaseError::Unreachable);
         }
         self.reads += 1;
@@ -69,214 +86,238 @@ impl Backend for Faulty {
 fn second_node_is_reader_until_the_lease_expires() {
     let mut fs = Fs::default();
     let mut lease = MemBackend::new();
-    let mut a = writer(claim(&mut fs, &mut lease, "10.0.0.1:7000", TTL, at(0)).unwrap());
-    assert_eq!(a.generation(), 1);
+    let a = writer(claim(&mut fs, &mut lease, "10.0.0.1:7000", TTL, at(0)).unwrap());
+    assert_eq!((a.generation(), a.previous()), (1, None));
+    assert_eq!((a.ttl_ms(), a.every_ms()), (TTL, TTL / 6));
     assert!(a.owner().starts_with("10.0.0.1:7000#"));
+    let right = a.right();
+    assert_eq!((right.token(), right.owner()), (1, a.owner()));
     let seen = leader(claim(&mut fs, &mut lease, "10.0.0.2:7000", TTL, at(1_000)).unwrap());
     assert_eq!(seen.as_deref(), Some(a.owner()));
     // Dezelfde node na een herstart is een nieuwe eigenaar: ook lezer.
     leader(claim(&mut fs, &mut lease, "10.0.0.1:7000", TTL, at(2_000)).unwrap());
-    a.renew(&mut lease, at(25_000)).unwrap_err();
     // A hield op met vernieuwen: pas na het verlopen neemt B over, met generatie 2.
     leader(claim(&mut fs, &mut lease, "10.0.0.2:7000", TTL, at(30_000)).unwrap());
     let b = writer(claim(&mut fs, &mut lease, "10.0.0.2:7000", TTL, at(30_001)).unwrap());
+    assert_eq!((b.generation(), b.previous()), (2, Some(1)));
+    // A's next renewal finds B in the lease: lost, for good.
+    let mut a = a;
+    assert_eq!(a.renew(&mut lease, at(30_002)), Phase::Lost);
+    assert!(right.is_lost() && !right.allows(ms(30_002)));
+    assert!(b.right().allows(ms(30_002)));
+}
+/// A renewal publishes `Valid(until)`: two thirds of the term after the
+/// confirmed renewal. Everyone else reads the phase on their own clock:
+/// past the deadline it is `Unconfirmed`, without any renewal running.
+#[test]
+fn a_renewal_publishes_the_write_deadline_and_the_right_reads_it() {
+    let mut fs = Fs::default();
+    let mut lease = Faulty::default();
+    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
+    let right = w.right();
+    let shared = right.clone();
+    assert_eq!(right.phase(ms(0)), Phase::Valid(ms(20_000)));
+    assert_eq!(w.renew(&mut lease, at(5_000)), Phase::Valid(ms(25_000)));
+    assert_eq!((lease.writes, lease.reads), (2, 1), "one conditional write");
+    // A clone is the same right.
+    assert_eq!(shared.phase(ms(5_000)), Phase::Valid(ms(25_000)));
+    assert!(right.allows(ms(24_999)));
+    // The storage clock decides for a check.
+    fs.clock.set(24_999);
+    right.check(&mut fs).unwrap();
+    fs.clock.set(25_000);
+    assert_eq!(right.check(&mut fs), Err(Error::LeaseLost));
+    // Past the deadline without a renewal: unconfirmed, not lost.
+    assert_eq!(right.phase(ms(25_000)), Phase::Unconfirmed);
+    assert!(!right.allows(ms(25_000)) && !right.is_lost());
+    assert_eq!((lease.writes, lease.reads), (2, 1), "reading costs no call");
+    // A store that does not answer changes nothing: the right runs out on
+    // its own deadline.
+    lease.down = true;
+    assert_eq!(w.renew(&mut lease, at(11_000)), Phase::Valid(ms(25_000)));
+    assert_eq!(w.renew(&mut lease, at(26_000)), Phase::Unconfirmed);
+    assert!(!right.is_lost());
+    // An earlier `now` never moves the deadline back.
+    lease.down = false;
+    assert_eq!(w.renew(&mut lease, at(12_000)), Phase::Valid(ms(32_000)));
+    assert_eq!(w.renew(&mut lease, at(8_000)), Phase::Valid(ms(32_000)));
+    assert_eq!(right.token(), 1);
+}
+/// The PUT of a renewal landed, the client saw an error. The next renewal
+/// loses on the old handle (412), reads once, recognises its own write and
+/// takes the handle; the one after is a plain conditional write again.
+#[test]
+fn a_renewal_whose_reply_was_lost_is_recognised_by_the_one_read() {
+    let mut fs = Fs::default();
+    let mut lease = Faulty::default();
+    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
+    let right = w.right();
+    let (writes, reads) = (lease.writes, lease.reads);
+    lease.lose_reply = true;
+    // Unconfirmed as far as we know: the deadline stays where it was.
+    assert_eq!(w.renew(&mut lease, at(5_000)), Phase::Valid(ms(20_000)));
+    assert_eq!((lease.writes, lease.reads), (writes + 1, reads));
+    // Our own earlier write counts from its own beginning (5 s), not from now.
+    assert_eq!(w.renew(&mut lease, at(10_000)), Phase::Valid(ms(25_000)));
+    assert_eq!((lease.writes, lease.reads), (writes + 2, reads + 1));
+    assert_eq!(w.renew(&mut lease, at(15_000)), Phase::Valid(ms(35_000)));
+    assert_eq!((lease.writes, lease.reads), (writes + 3, reads + 1));
+    assert_eq!((w.generation(), right.token()), (1, 1));
+    // The read itself unreachable: nothing is decided, nothing is lost.
+    lease.lose_reply = true;
+    w.renew(&mut lease, at(16_000));
+    lease.fail_reads = true;
+    assert_eq!(w.renew(&mut lease, at(17_000)), Phase::Valid(ms(35_000)));
+    lease.fail_reads = false;
+    assert_eq!(w.renew(&mut lease, at(18_000)), Phase::Valid(ms(36_000)));
+    assert_eq!(w.renew(&mut lease, at(19_000)), Phase::Valid(ms(39_000)));
+}
+/// Another owner in the lease: `Lost`, permanent, and no store call afterwards.
+#[test]
+fn another_owner_in_the_lease_is_lost_for_good() {
+    let mut fs = Fs::default();
+    let mut lease = Faulty::default();
+    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
+    let right = w.right();
+    assert_eq!(w.renew(&mut lease, at(5_000)), Phase::Valid(ms(25_000)));
+    foreign(&mut lease);
+    let (writes, reads) = (lease.writes, lease.reads);
+    assert_eq!(w.renew(&mut lease, at(10_000)), Phase::Lost);
+    assert_eq!((lease.writes, lease.reads), (writes + 1, reads + 1));
+    assert!(right.is_lost());
+    assert_eq!(right.phase(ms(10_000)), Phase::Lost);
+    // Also at a moment the old deadline would still have allowed.
+    assert!(!right.allows(ms(10_001)));
+    fs.clock.set(10_001);
+    assert_eq!(right.check(&mut fs), Err(Error::LeaseLost));
+    // Even with the lease back on our name nothing makes it valid again,
+    // and the lease task asks the store nothing more.
+    let stored = lease.inner.read().unwrap().0;
+    for t in [11_000, 40_000, 100_000] {
+        assert_eq!(w.renew(&mut lease, at(t)), Phase::Lost);
+    }
+    assert_eq!((lease.writes, lease.reads), (writes + 1, reads + 1));
+    assert_eq!(lease.inner.read().unwrap().0, stored, "the lease is theirs");
+    assert_eq!(right.phase(ms(100_000)), Phase::Lost);
+}
+/// The store is silent until past the full term and nobody claimed: the
+/// conditional write on our handle proves nobody wrote the lease since, so
+/// the right is valid again, with the same token. One write, no read.
+#[test]
+fn a_renewal_after_the_full_term_is_valid_again_with_the_same_token() {
+    let mut fs = Fs::default();
+    let mut lease = Faulty::default();
+    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
+    let right = w.right();
+    lease.down = true;
+    for t in [5_000, 10_000, 15_000] {
+        assert_eq!(w.renew(&mut lease, at(t)), Phase::Valid(ms(20_000)));
+    }
+    for t in [20_000, 30_000, 45_000] {
+        assert_eq!(w.renew(&mut lease, at(t)), Phase::Unconfirmed);
+        assert_eq!(right.phase(ms(t)), Phase::Unconfirmed);
+    }
+    lease.down = false;
+    let (writes, reads) = (lease.writes, lease.reads);
+    assert_eq!(w.renew(&mut lease, at(60_000)), Phase::Valid(ms(80_000)));
+    assert_eq!((lease.writes, lease.reads), (writes + 1, reads));
+    assert!(right.allows(ms(60_001)) && !right.is_lost());
+    assert_eq!((right.token(), w.generation()), (1, 1));
+    assert_eq!(lease.inner.read().unwrap().0.generation, 1);
+    // Somebody did claim in between: the same renewal loses, for good.
+    let mut other = Fs::default();
+    let b = writer(claim(&mut other, &mut lease, "b", TTL, at(120_000)).unwrap());
     assert_eq!(b.generation(), 2);
-    assert_eq!(a.renew(&mut lease, at(30_002)), Err(Error::LeaseLost));
+    assert_eq!(w.renew(&mut lease, at(121_000)), Phase::Lost);
+    assert!(b.right().allows(ms(121_000)));
 }
+/// The owner closes: the right is gone at once, for every holder of a clone
+/// and for the lease task, which stops renewing. Nothing is released: the
+/// lease object stays in the store and expires.
 #[test]
-fn renews_on_age_and_stops_itself_a_third_before_expiry() {
+fn revoke_is_lost_and_the_lease_task_makes_no_store_call() {
     let mut fs = Fs::default();
     let mut lease = Faulty::default();
     let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
-    assert_eq!(w.deadline(), 1_790_765_296_000 + 20_000);
-    w.renew(&mut lease, at(4_999)).unwrap();
-    assert_eq!(lease.writes, 1);
-    w.renew(&mut lease, at(5_000)).unwrap();
-    assert_eq!(lease.writes, 2);
-    assert_eq!(w.deadline(), 1_790_765_296_000 + 25_000);
-    // Onbereikbaar is transport; de schrijver blijft geldig tot zijn deadline.
-    lease.down = true;
+    let right = w.right();
+    let held = w.right();
+    assert_eq!(w.renew(&mut lease, at(5_000)), Phase::Valid(ms(25_000)));
+    let (writes, reads) = (lease.writes, lease.reads);
+    let stored = lease.inner.read().unwrap();
+    held.revoke();
+    assert!(right.is_lost() && !right.allows(ms(5_001)));
+    assert_eq!(w.renew(&mut lease, at(6_000)), Phase::Lost);
+    assert_eq!(w.renew(&mut lease, at(60_000)), Phase::Lost);
+    assert_eq!((lease.writes, lease.reads), (writes, reads));
     assert_eq!(
-        w.renew(&mut lease, at(11_000)),
-        Err(Error::Object(replica_core::object::StoreError::Transport))
+        lease.inner.read().unwrap(),
+        stored,
+        "the lease is not deleted"
     );
-    w.check(at(24_999)).unwrap();
-    assert_eq!(w.check(at(25_000)), Err(Error::LeaseLost));
-    // Na de deadline helpt een bereikbare store niet meer: verlies is blijvend.
-    lease.down = false;
-    assert_eq!(w.renew(&mut lease, at(25_000)), Err(Error::LeaseLost));
-    assert_eq!(w.renew(&mut lease, at(25_001)), Err(Error::LeaseLost));
-    // Een klok die iets terugspringt is geen verlies: de eigenaar meet `now` aan
-    // het begin van een beurt en een vernieuwing in een capture meet later.
-    // Meer dan een zesde TTL terug is wel een klok die terugspringt.
+    // The next owner waits for the expiry and continues the count.
+    leader(claim(&mut fs, &mut lease, "b", TTL, at(35_000)).unwrap());
+    let b = writer(claim(&mut fs, &mut lease, "b", TTL, at(35_001)).unwrap());
+    assert_eq!(b.generation(), 2);
+}
+/// The fencing token only ever goes up: every claim over an expired lease
+/// is the generation found plus one, whoever claims.
+#[test]
+fn the_generation_never_restarts() {
+    let mut fs = Fs::default();
     let mut lease = MemBackend::new();
-    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
-    w.renew(&mut lease, at(-1)).unwrap();
-    assert_eq!(w.renew(&mut lease, at(-5_001)), Err(Error::LeaseLost));
+    let a = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
+    assert_eq!((a.generation(), a.previous()), (1, None));
+    a.right().revoke();
+    let b = writer(claim(&mut fs, &mut lease, "b", TTL, at(30_001)).unwrap());
+    assert_eq!((b.generation(), b.previous()), (2, Some(1)));
+    b.right().revoke();
+    let c = writer(claim(&mut fs, &mut lease, "c", TTL, at(60_002)).unwrap());
+    assert_eq!((c.generation(), c.previous()), (3, Some(2)));
+    // The same node again is a new owner as well.
+    let d = writer(claim(&mut fs, &mut lease, "a", TTL, at(90_003)).unwrap());
+    assert_eq!((d.generation(), d.previous()), (4, Some(3)));
+    assert_ne!(d.owner(), a.owner());
+    assert_eq!(lease.read().unwrap().0.generation, 4);
 }
+/// The local token of a volume: `take_over` says whether this life follows
+/// the previous life of this volume without another holder in between.
 #[test]
-fn lost_renew_reply_is_adopted_but_a_foreign_write_is_not() {
-    let mut fs = Fs::default();
-    let mut lease = Faulty::default();
-    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
-    lease.lose_reply = true;
-    assert!(w.renew(&mut lease, at(5_000)).is_err());
-    // De PUT landde wel: de volgende renew ziet onze eigen lease en gaat door.
-    w.renew(&mut lease, at(10_000)).unwrap();
-    assert_eq!(w.generation(), 1);
-    // Iemand anders schreef de lease: 412 en geen herkansing.
-    let (state, handle) = lease.read().unwrap();
-    let foreign = LeaseState {
-        owner: "b#x".into(),
-        generation: state.generation + 1,
-        ..state
-    };
-    lease.inner.write(&handle, &foreign).unwrap();
-    assert_eq!(w.renew(&mut lease, at(15_000)), Err(Error::LeaseLost));
-}
-#[test]
-fn renewal_in_steps_keeps_the_store_io_outside_the_writer() {
-    let mut fs = Fs::default();
-    let mut lease = Faulty::default();
-    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
-    assert!(w.renew_request(at(4_999)).unwrap().is_none());
-    let renewal = w.renew_request(at(5_000)).unwrap().unwrap();
-    let written = lease.write(&renewal.prev, &renewal.state);
-    assert_eq!(w.renew_commit(&renewal, written).unwrap(), Renewed::Done);
-    assert_eq!(w.deadline(), 1_790_765_296_000 + 25_000);
-    // Een verloren antwoord is transport; de PUT landde wel, dus de volgende
-    // vernieuwing krijgt 412 en herovert onze eigen lease.
-    let renewal = w.renew_request(at(10_000)).unwrap().unwrap();
-    lease.lose_reply = true;
-    let written = lease.write(&renewal.prev, &renewal.state);
-    assert!(w.renew_commit(&renewal, written).is_err());
-    let renewal = w.renew_request(at(11_000)).unwrap().unwrap();
-    let written = lease.write(&renewal.prev, &renewal.state);
-    assert_eq!(w.renew_commit(&renewal, written).unwrap(), Renewed::Reclaim);
-    let again = w
-        .reclaim_request(lease.read(), renewal.at)
-        .unwrap()
+fn take_over_knows_whether_another_node_held_the_lease_in_between() {
+    let mut volume = Fs::default();
+    let mut lease = MemBackend::new();
+    // An empty volume: nothing local to trust.
+    let first = writer(claim(&mut volume, &mut lease, "a", TTL, at(0)).unwrap());
+    assert!(!take_over(&mut volume, &first).unwrap());
+    // The next claim finds the generation this volume stored: continuous,
+    // also across a cold restart of the volume.
+    let entropy = volume.random_calls;
+    let mut volume = volume.cold();
+    // (The test volume's entropy is a counter: a restart does not repeat it.)
+    volume.random_calls = entropy;
+    let second = writer(claim(&mut volume, &mut lease, "a", TTL, at(30_001)).unwrap());
+    assert_eq!((second.generation(), second.previous()), (2, Some(1)));
+    assert!(take_over(&mut volume, &second).unwrap());
+    let third = writer(claim(&mut volume, &mut lease, "a", TTL, at(60_002)).unwrap());
+    assert!(take_over(&mut volume, &third).unwrap());
+    // Another node holds the lease in between (on its own volume).
+    let mut elsewhere = Fs::default();
+    let other = writer(claim(&mut elsewhere, &mut lease, "b", TTL, at(90_003)).unwrap());
+    assert!(!take_over(&mut elsewhere, &other).unwrap());
+    let fourth = writer(claim(&mut volume, &mut lease, "a", TTL, at(120_004)).unwrap());
+    assert_eq!((fourth.generation(), fourth.previous()), (5, Some(4)));
+    assert!(!take_over(&mut volume, &fourth).unwrap());
+    // From here on it is this volume's lease again.
+    let fifth = writer(claim(&mut volume, &mut lease, "a", TTL, at(150_005)).unwrap());
+    assert!(take_over(&mut volume, &fifth).unwrap());
+    // A token that cannot be read counts as "not ours".
+    let id = volume
+        .open(c"replica-token", replica_sqlite::OpenFlags(2))
         .unwrap();
-    let written = lease.write(&again.prev, &again.state);
-    w.reclaim_commit(&again, written).unwrap();
-    assert_eq!(w.deadline(), 1_790_765_296_000 + 31_000);
-    // Een vreemde lease bij de herovering is blijvend verlies.
-    let renewal = w.renew_request(at(16_000)).unwrap().unwrap();
-    let (state, handle) = lease.read().unwrap();
-    let foreign = LeaseState {
-        owner: "b#x".into(),
-        generation: state.generation + 1,
-        ..state
-    };
-    lease.inner.write(&handle, &foreign).unwrap();
-    let written = lease.write(&renewal.prev, &renewal.state);
-    assert_eq!(w.renew_commit(&renewal, written).unwrap(), Renewed::Reclaim);
-    assert_eq!(
-        w.reclaim_request(lease.read(), renewal.at),
-        Err(Error::LeaseLost)
-    );
-    assert_eq!(w.check(at(16_001)), Err(Error::LeaseLost));
-}
-#[test]
-fn shared_renewal_reclaims_after_a_lost_reply_and_after_the_deadline() {
-    let mut fs = Fs::default();
-    let mut lease = Faulty::default();
-    let w = std::cell::RefCell::new(writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap()));
-    lease.lose_reply = true;
-    assert!(renew_shared(&w, &mut lease, at(5_000)).is_err());
-    // De PUT landde: de volgende vernieuwing krijgt 412 en herovert onze
-    // eigen lease. Dit was altijd `Busy` (de lening van `renew_commit` leefde
-    // door in de `match`).
-    renew_shared(&w, &mut lease, at(10_000)).unwrap();
-    assert_eq!(w.borrow().deadline(), 1_790_765_296_000 + 30_000);
-    // De store antwoordt niet tot voorbij de schrijfdeadline: niemand nam de
-    // lease over, dus herovering met dezelfde generatie.
-    lease.down = true;
-    assert_eq!(
-        renew_or_reclaim(&w, &mut lease, at(16_000)),
-        Err(Error::Object(replica_core::object::StoreError::Transport))
-    );
-    lease.down = false;
-    assert_eq!(w.borrow().check(at(31_000)), Err(Error::LeaseLost));
-    renew_or_reclaim(&w, &mut lease, at(31_000)).unwrap();
-    w.borrow().check(at(31_001)).unwrap();
-    assert_eq!(w.borrow().generation(), 1);
-    assert!(!w.borrow().is_lost());
-    // Een andere eigenaar in de lease: blijvend verlies.
-    let (state, handle) = lease.read().unwrap();
-    let foreign = LeaseState {
-        owner: "b#x".into(),
-        generation: state.generation + 1,
-        ..state
-    };
-    lease.inner.write(&handle, &foreign).unwrap();
-    assert_eq!(
-        renew_or_reclaim(&w, &mut lease, at(37_000)),
-        Err(Error::LeaseLost)
-    );
-    assert!(w.borrow().is_lost());
-    assert_eq!(
-        renew_or_reclaim(&w, &mut lease, at(38_000)),
-        Err(Error::LeaseLost)
-    );
-}
-/// Voorbij de schrijfdeadline, met de lease nog op onze handle: één
-/// voorwaardelijke schrijf, geen lees (10-12-2026: een trage store kostte
-/// anders twee calls in de laatste derde van de lease). Ook na het verlopen.
-#[test]
-fn a_renewal_past_the_deadline_is_one_conditional_write() {
-    let mut fs = Fs::default();
-    let mut lease = Faulty::default();
-    let w = std::cell::RefCell::new(writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap()));
-    let (reads, writes) = (lease.reads, lease.writes);
-    assert_eq!(w.borrow().check(at(21_000)), Err(Error::LeaseLost));
-    renew_or_reclaim(&w, &mut lease, at(21_000)).unwrap();
-    assert_eq!((lease.reads, lease.writes), (reads, writes + 1));
-    w.borrow().check(at(21_001)).unwrap();
-    assert_eq!(w.borrow().generation(), 1);
-    // Voorbij het eind van de termijn, niemand nam hem: ook één schrijf.
-    renew_or_reclaim(&w, &mut lease, at(60_000)).unwrap();
-    assert_eq!((lease.reads, lease.writes), (reads, writes + 2));
-    assert_eq!(w.borrow().generation(), 1);
-    // Een ander nam hem ertussen: de schrijf verliest, dan lezen: verloren.
-    let (state, handle) = lease.read().unwrap();
-    let foreign = LeaseState {
-        owner: "b#x".into(),
-        generation: state.generation + 1,
-        ..state
-    };
-    lease.inner.write(&handle, &foreign).unwrap();
-    assert_eq!(
-        renew_or_reclaim(&w, &mut lease, at(81_000)),
-        Err(Error::LeaseLost)
-    );
-    assert!(w.borrow().is_lost());
-}
-/// Een claim weet welke lease hij opvolgde: eigenaar en generatie zoals hij
-/// ze las (de host neemt een nieuwe lease na de eigen verlopen lease zo in
-/// gebruik zonder de bestanden opnieuw voor te bereiden).
-#[test]
-fn a_claim_knows_the_lease_it_succeeds() {
-    let mut fs = Fs::default();
-    let mut lease = MemBackend::new();
-    let a = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
-    assert_eq!(a.succeeds(), None);
-    let b = writer(claim(&mut fs, &mut lease, "a", TTL, at(31_000)).unwrap());
-    assert_eq!(b.succeeds(), Some((a.owner(), a.generation())));
-    assert_eq!(b.generation(), a.generation() + 1);
-    let c = writer(claim(&mut fs, &mut lease, "x", TTL, at(62_000)).unwrap());
-    assert_eq!(c.succeeds(), Some((b.owner(), b.generation())));
-    assert_ne!(c.succeeds(), Some((a.owner(), a.generation())));
-}
-#[test]
-fn release_lets_a_reader_take_over_at_once() {
-    let mut fs = Fs::default();
-    let mut lease = MemBackend::new();
-    let a = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
-    leader(claim(&mut fs, &mut lease, "b", TTL, at(1_000)).unwrap());
-    a.release(&mut lease).unwrap();
-    let b = writer(claim(&mut fs, &mut lease, "b", TTL, at(1_001)).unwrap());
-    assert_eq!(b.generation(), 1);
+    volume.truncate(id, 0).unwrap();
+    volume.write(id, 0, b"junk").unwrap();
+    volume.close(id).unwrap();
+    let sixth = writer(claim(&mut volume, &mut lease, "a", TTL, at(180_006)).unwrap());
+    assert!(!take_over(&mut volume, &sixth).unwrap());
 }
 #[test]
 fn rejects_short_leases_and_bad_names() {
@@ -307,14 +348,23 @@ fn owner_refuses_sql_and_publication_after_the_deadline() {
     let _sqlite = SQLITE.lock().unwrap();
     let mut fs = Fs::default();
     let mut bucket = Bucket::default();
-    let mut lease = MemBackend::new();
+    let mut lease = Faulty::default();
     let mut heap = vec![0u64; 512 * 1024];
-    let w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
-    let mut r = Replica::prepare(&mut fs, &mut bucket, w, config(), at(0), |_, _| {
+    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
+    let mut r = Replica::prepare(&mut fs, &mut bucket, w.right(), config(), at(0), |_, _| {
         panic!("leeg: geen restore")
     })
     .unwrap();
     let clock = fs.clock.clone();
+    let insert = |fs: &mut Fs, r: &Replica, heap: &mut [u64], sql: &std::ffi::CStr| {
+        // Een VFS maken is geen write: lezen mag altijd, ook zonder lease.
+        let mut vfs = r.vfs(fs).unwrap();
+        // SAFETY: Eén engine tegelijk in deze toets; hij sluit aan het eind van de scope.
+        let mut engine = unsafe { Engine::initialize(heap, &mut vfs) }.unwrap();
+        let mut db = engine.open(c"db").unwrap();
+        db.execute(sql).map_err(|e| e.code & 0xff)
+    };
+    let readonly = Err(replica_sqlite::Error::READONLY.code);
     {
         let mut vfs = r.vfs(&mut fs).unwrap();
         // SAFETY: Eén engine tegelijk in deze toets; hij sluit aan het eind van de scope.
@@ -327,21 +377,66 @@ fn owner_refuses_sql_and_publication_after_the_deadline() {
         let e = db.execute(c"INSERT INTO item VALUES(2)").unwrap_err();
         assert_eq!(e.code & 0xff, replica_sqlite::Error::READONLY.code);
     }
-    // Een VFS maken is geen write: lezen mag altijd.
-    assert!(r.vfs(&mut fs).is_ok());
     assert_eq!(
-        r.sync(&mut fs, &mut bucket, at(20_000)).err(),
+        support::sync(&mut r, &mut fs, &mut bucket, at(20_000)).err(),
         Some(Error::LeaseLost)
     );
     assert!(bucket.data.is_empty(), "niets gepubliceerd na de deadline");
-    // Op tijd vernieuwd blijft de eigenaar gewoon werken.
-    clock.set(0);
-    r.renew(&mut lease, at(5_000)).unwrap();
-    r.sync(&mut fs, &mut bucket, at(5_000)).unwrap();
-    assert!(!bucket.data.is_empty());
-    // Verlies is blijvend: de eigenaar gaat dicht.
-    assert_eq!(r.renew(&mut lease, at(30_000)), Err(Error::LeaseLost));
-    assert_eq!(r.vfs(&mut fs).err(), Some(Error::State));
+    // Unconfirmed is not lost: the lease task confirms (late) and the owner
+    // simply works again, with the same token.
+    clock.set(21_000);
+    assert_eq!(w.renew(&mut lease, at(21_000)), Phase::Valid(ms(41_000)));
+    assert_eq!(
+        insert(&mut fs, &r, &mut heap, c"INSERT INTO item VALUES(2)"),
+        Ok(())
+    );
+    // A capture while valid; the deadline passes before the pump sends it:
+    // no PUT begins, and the same publication goes once the right is back.
+    let publication = r.capture(&mut fs, at(21_000)).unwrap().unwrap();
+    let key = publication.key().to_string();
+    clock.set(41_000);
+    let sent = publication.send(&mut fs, &mut bucket);
+    assert_eq!(sent, Err(Error::LeaseLost));
+    assert!(bucket.data.is_empty() && bucket.puts.is_empty());
+    assert_eq!(
+        r.acknowledge(&mut fs, publication, sent, at(41_000)),
+        Err(Error::LeaseLost)
+    );
+    assert!(r.has_outstanding());
+    assert_eq!(r.capture(&mut fs, at(41_001)).err(), Some(Error::LeaseLost));
+    assert!(r.has_outstanding());
+    assert_eq!(w.renew(&mut lease, at(41_500)), Phase::Valid(ms(61_500)));
+    let publication = r.capture(&mut fs, at(42_000)).unwrap().unwrap();
+    assert_eq!(publication.key(), key);
+    let sent = publication.send(&mut fs, &mut bucket);
+    assert!(
+        r.acknowledge(&mut fs, publication, sent, at(42_000))
+            .unwrap()
+            .published
+    );
+    assert_eq!(r.marker().lease, 1);
+    // Another owner in the lease: lost for good. No transaction begins, no
+    // capture, no PUT; the store is untouched from here on.
+    foreign(&mut lease);
+    assert_eq!(w.renew(&mut lease, at(43_000)), Phase::Lost);
+    clock.set(43_000);
+    let objects = bucket.data.clone();
+    let puts = bucket.puts.len();
+    assert_eq!(
+        insert(&mut fs, &r, &mut heap, c"INSERT INTO item VALUES(3)"),
+        readonly
+    );
+    assert_eq!(
+        support::sync(&mut r, &mut fs, &mut bucket, at(43_000)).err(),
+        Some(Error::LeaseLost)
+    );
+    assert_eq!(
+        r.maintenance_begin(&mut fs, at(44_000)).err(),
+        Some(Error::LeaseLost)
+    );
+    assert_eq!((&bucket.data, bucket.puts.len()), (&objects, puts));
+    // The VFS itself never fails on the lease: reading stays possible.
+    assert!(r.vfs(&mut fs).is_ok());
 }
 /// De lease wordt alleen aan het begin van een transactie getoetst: een
 /// transactie die vóór de deadline begon, commit erna, en SQLite kan een
@@ -355,7 +450,7 @@ fn a_transaction_in_flight_finishes_after_the_deadline() {
     let mut lease = MemBackend::new();
     let mut heap = vec![0u64; 512 * 1024];
     let w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
-    let r = Replica::prepare(&mut fs, &mut bucket, w, config(), at(0), |_, _| {
+    let r = Replica::prepare(&mut fs, &mut bucket, w.right(), config(), at(0), |_, _| {
         panic!("leeg: geen restore")
     })
     .unwrap();

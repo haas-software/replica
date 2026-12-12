@@ -32,7 +32,6 @@ fn at(ms: i64) -> Time {
 }
 fn config() -> Config {
     let mut config = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
-    config.background_maintenance = true;
     config.interval = 1;
     config
 }
@@ -56,7 +55,11 @@ impl Late {
     /// The server commits the PUT the client gave up on.
     fn land(&mut self) {
         let (key, bytes) = self.flying.take().unwrap();
-        assert!(!self.inner.data.contains_key(&key));
+        // v4: the writer sent the same key again after the timeout, so the object
+        // may be there already; the late PUT then carries the very same bytes.
+        if let Some(there) = self.inner.data.get(&key) {
+            assert_eq!(there, &bytes, "one key, two different manifests");
+        }
         self.inner.data.insert(key, bytes);
     }
 }
@@ -122,23 +125,42 @@ fn a_manifest_put_that_lands_after_the_timeout_keeps_the_archive_restorable() {
     ] {
         sql(&ra, &mut fa, heap, insert);
         fa.clock.set(t);
-        assert!(ra.sync(&mut fa, &mut store, at(t)).unwrap().published);
+        assert!(support::sync(&mut ra, &mut fa, &mut store, at(t)).unwrap().published);
     }
     // The manifest PUT of sequence 3 times out; the server still has it in hand.
     sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a3')");
     store.armed = true;
     fa.clock.set(3_000);
     assert_eq!(
-        ra.sync(&mut fa, &mut store, at(3_000)).err(),
+        support::sync(&mut ra, &mut fa, &mut store, at(3_000)).err(),
         Some(Error::Object(StoreError::Transport))
     );
     assert_eq!(ra.marker().uncertain, 3);
-    // The next round: the listing shows nothing, so sequence 3 goes out again.
+    // The next round: the same intent goes out again, same key, same bytes (v4).
+    let first = store.flying.as_ref().unwrap().clone();
     fa.clock.set(5_000);
-    assert!(ra.sync(&mut fa, &mut store, at(5_000)).unwrap().published);
+    assert!(
+        support::sync(&mut ra, &mut fa, &mut store, at(5_000))
+            .unwrap()
+            .published
+    );
     assert_eq!((ra.marker().sequence, ra.marker().uncertain), (3, 0));
+    assert_eq!(
+        store.inner.data.get(&first.0),
+        Some(&first.1),
+        "the retry wrote another manifest than the first attempt"
+    );
+    let raw = |s: &Late| {
+        s.inner
+            .data
+            .keys()
+            .filter(|k| k.contains("/L0/000000000003-"))
+            .count()
+    };
+    assert_eq!(raw(&store), 1, "one manifest on sequence 3");
     // Now the server commits the first PUT.
     store.land();
+    assert_eq!(raw(&store), 1, "the late PUT is the same object");
     // Another node (no local files) opens the database.
     let mut fb = Fs::default();
     fb.clock.set(6_000);

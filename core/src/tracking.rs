@@ -313,6 +313,34 @@ impl Tracking {
         }
         Ok(())
     }
+    /// Hoeveel pagina's het dirty log bij deze marker noemt, zonder het log
+    /// te herschrijven: wat lokaal nog niet gepubliceerd is. [`Error::Corrupt`]
+    /// als het log niet te lezen is of een write zonder paginanummer draagt
+    /// (dan is het de hele database).
+    pub fn peek<B: Storage>(&self, b: &mut B, generation: &str, sequence: u64) -> Result<u64> {
+        let mut read = |name: &Name| -> Result<Option<Vec<u8>>> {
+            if b.exists(name.cstr()?)? {
+                Ok(Some(local::read(b, name, dirty::MAX_BYTES)?))
+            } else {
+                Ok(None)
+            }
+        };
+        let a = read(&self.journal.names[0])?;
+        let c = read(&self.journal.names[1])?;
+        let log = dirty::select(a.as_deref(), c.as_deref(), generation, sequence)?;
+        let mut pages = Pages::new(self.dirty.limit());
+        let mut count = 0_u64;
+        for page in log.pages() {
+            if page == 0 {
+                return Err(Error::Corrupt);
+            }
+            if !pages.contains(page) {
+                pages.add(page)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
     /// Start met logherstel na een bewezen lokale marker; corrupte logs vallen niet stil weg.
     pub fn recover<B: Storage>(
         &mut self,

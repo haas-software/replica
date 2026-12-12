@@ -15,15 +15,13 @@ fn at(n: i64) -> Time {
     Time::unix(1_790_765_296 + n, 0).unwrap()
 }
 fn config() -> Config {
-    let mut config = Config::new(
+    Config::new(
         "replica/test",
         &"1".repeat(64),
         Name::new("db").unwrap(),
         65536,
     )
-    .unwrap();
-    config.background_maintenance = true;
-    config
+    .unwrap()
 }
 #[test]
 fn maintenance_runs_beside_the_owner_and_the_archive_stays_exact() {
@@ -46,11 +44,11 @@ fn maintenance_runs_beside_the_owner_and_the_archive_stays_exact() {
         engine.open(c"db").unwrap().execute(sql).unwrap();
     };
     let sync = |r: &mut Replica, fs: &mut Fs, bucket: &mut Bucket, t: i64| {
-        let pending = r.begin(fs, bucket, at(t)).unwrap().expect("a capture");
-        let uploaded = pending.upload(fs, bucket);
-        let synced = r.finish(fs, bucket, pending, uploaded, at(t + 1)).unwrap();
+        let publication = r.capture(fs, at(t)).unwrap().expect("a capture");
+        let sent = publication.send(fs, bucket);
+        let synced = r.acknowledge(fs, publication, sent, at(t + 1)).unwrap();
         assert!(synced.published);
-        // Met background_maintenance doet de afronding geen onderhoud.
+        // The acknowledgement never does maintenance: that is its own task.
         assert_eq!(synced.maintenance.merged + synced.maintenance.pruned, 0);
     };
     sql(
@@ -67,17 +65,13 @@ fn maintenance_runs_beside_the_owner_and_the_archive_stays_exact() {
         sql(&mut r, &mut fs, &mut heap, &insert);
         sync(&mut r, &mut fs, &mut bucket, t);
     }
-    // Er staat geen inline onderhoud meer achter begin.
-    assert!(r.begin(&mut fs, &mut bucket, at(3100)).unwrap().is_none());
-    // Ook niet achter een sync zonder wijzigingen (een flush): de vensters
-    // blijven voor de taak.
-    let synced = r.sync(&mut fs, &mut bucket, at(3200)).unwrap();
-    assert!(!synced.published);
-    assert_eq!(
-        synced.maintenance.merged + synced.maintenance.pruned + synced.expired_objects,
-        0,
-        "{synced:?}"
-    );
+    // Nothing changed: no capture, and no store call (the windows stay for
+    // the maintenance task).
+    let calls = bucket.rounds.len() + bucket.deleted.len();
+    let objects = bucket.data.len();
+    assert!(r.capture(&mut fs, at(3100)).unwrap().is_none());
+    assert_eq!(bucket.rounds.len() + bucket.deleted.len(), calls);
+    assert_eq!(bucket.data.len(), objects);
     let job = r
         .maintenance_begin(&mut fs, at(5000))
         .unwrap()
@@ -91,7 +85,7 @@ fn maintenance_runs_beside_the_owner_and_the_archive_stays_exact() {
         &mut heap,
         c"INSERT INTO item(value) VALUES('during')",
     );
-    assert!(r.begin(&mut fs, &mut bucket, at(5020)).unwrap().is_none());
+    assert!(r.capture(&mut fs, at(5020)).unwrap().is_none());
     // De taak raakt alleen de store; hier draait hij gewoon in de test.
     let result = job.run(&mut fs, &mut bucket, support::lease_of(&r));
     let synced = r.maintenance_finish(&mut fs, result).unwrap();

@@ -11,7 +11,7 @@ use replica_core::{
     owner::{Config, Replica},
     prepare::Reason,
     time::Time,
-    writer::{self, Role, Writer},
+    writer::{self, Right, Role},
 };
 use replica_sqlite::compress::{self, Compressed, Format, Policy};
 use replica_sqlite::{Connection, Engine, Storage, Value, host::Dir};
@@ -28,11 +28,17 @@ fn scratch() -> PathBuf {
         .as_nanos();
     std::env::temp_dir().join(format!("replica-compressed-{}-{nanos}", std::process::id()))
 }
+mod support;
+thread_local! {
+    /// Seconds ahead of the wall clock: every node that stops moves the test
+    /// one lease term on, so the next node claims the expired lease.
+    static AHEAD: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
 fn now() -> Time {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
-    Time::unix(d.as_secs() as i64, d.subsec_nanos()).unwrap()
+    Time::unix(d.as_secs() as i64 + AHEAD.get(), d.subsec_nanos()).unwrap()
 }
 fn config(compress: bool) -> Config {
     let mut c = Config::new(NS, &"3".repeat(64), Name::new("main.db").unwrap(), 1 << 20).unwrap();
@@ -68,12 +74,12 @@ fn insert<B: Storage>(db: &mut Connection<'_, '_, B>, from: i64, n: i64, tag: &s
     );
     db.execute(&std::ffi::CString::new(sql).unwrap()).unwrap();
 }
-fn claim(local: &mut impl Storage, bucket: &Bucket, node: &str) -> (Writer, DirLease) {
+fn claim(local: &mut impl Storage, bucket: &Bucket, node: &str) -> Right {
     let mut lease = DirLease::new(bucket, "app/test/lease").unwrap();
     let Role::Writer(w) = writer::claim(local, &mut lease, node, 30_000, now()).unwrap() else {
-        panic!("a free lease makes a writer");
+        panic!("a free or expired lease makes a writer");
     };
-    (w, lease)
+    w.right()
 }
 /// Alle segmenten in de store: (aantal SPINSEG1, aantal SPINSEG2, bytes).
 fn segments(bucket: &Path) -> (usize, usize, u64) {
@@ -118,7 +124,7 @@ impl Node<'_> {
         work: impl FnOnce(&mut Connection<'_, '_, replica_core::owner::Vfs<'_, Compressed<Dir>>>),
     ) -> (i64, u64) {
         let mut sync = self.dir();
-        let (w, mut lease) = claim(&mut sync, bucket, self.name);
+        let w = claim(&mut sync, bucket, self.name);
         let r = Replica::prepare(
             &mut sync,
             bucket,
@@ -147,11 +153,16 @@ impl Node<'_> {
             out = digest(&mut db);
             // Gepubliceerd terwijl de verbinding openstaat (in rust).
             if r.has_changes() {
-                assert!(r.sync(&mut sync, bucket, now()).unwrap().published);
+                assert!(
+                    support::sync(&mut r, &mut sync, bucket, now())
+                        .unwrap()
+                        .published
+                );
             }
         }
-        r.renew(&mut lease, now()).unwrap();
-        r.release(&mut lease).unwrap();
+        // The writer stops: no release, its lease expires a term later.
+        r.right().revoke();
+        AHEAD.set(AHEAD.get() + 31);
         out
     }
     fn format(&self) -> Format {

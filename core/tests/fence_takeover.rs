@@ -17,7 +17,7 @@ use replica_core::{
     owner::{Config, Replica},
     replication,
     time::Time,
-    writer::{MemBackend, Role, Writer, claim},
+    writer::{Lease, MemBackend, Role, claim},
 };
 use replica_sqlite::{Engine, Storage, Value};
 use std::{cell::RefCell, ffi::CStr, rc::Rc};
@@ -30,11 +30,10 @@ fn at(ms: i64) -> Time {
 }
 fn config() -> Config {
     let mut config = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
-    config.background_maintenance = true;
     config.interval = 1;
     config
 }
-fn writer(role: Role) -> Writer {
+fn writer(role: Role) -> Lease {
     match role {
         Role::Writer(w) => w,
         Role::Reader { leader } => panic!("lezer, leider {leader:?}"),
@@ -109,7 +108,7 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
         bucket: Bucket::default(),
         late: None,
     };
-    let mut ra = Replica::prepare(&mut fa, &mut store, a, config(), at(0), |_, _| {
+    let mut ra = Replica::prepare(&mut fa, &mut store, a.right(), config(), at(0), |_, _| {
         panic!("lege bootstrap")
     })
     .unwrap();
@@ -119,7 +118,7 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
     ] {
         sql(&ra, &mut fa, &mut heap.borrow_mut(), insert);
         fa.clock.set(t);
-        assert!(ra.sync(&mut fa, &mut store, at(t)).unwrap().published);
+        assert!(support::sync(&mut ra, &mut fa, &mut store, at(t)).unwrap().published);
     }
     let generation = ra.marker().generation.clone();
     sql(
@@ -129,8 +128,7 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
         c"INSERT INTO item(value) VALUES('a3')",
     );
     fa.clock.set(3_000);
-    let pending = ra.begin(&mut fa, &mut store, at(3_000)).unwrap().unwrap();
-    let uploaded = pending.upload(&mut fa, &mut store);
+    let pending = ra.capture(&mut fa, at(3_000)).unwrap().unwrap();
     // A haalt zijn deadline (20 s) ruim; zijn manifest-PUT blijft onderweg
     // terwijl B na het verlopen (30 s) overneemt, herstelt en sequence 3 publiceert.
     let node_b: Rc<RefCell<Option<(Replica, Fs)>>> = Rc::default();
@@ -150,9 +148,14 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
                 .unwrap(),
             );
             assert_eq!(b.generation(), 2);
-            let mut rb = Replica::prepare(&mut fb, bucket, b, config(), at(31_000), |b, name| {
-                integrity(&mut heap.borrow_mut(), b, name)
-            })
+            let mut rb = Replica::prepare(
+                &mut fb,
+                bucket,
+                b.right(),
+                config(),
+                at(31_000),
+                |b, name| integrity(&mut heap.borrow_mut(), b, name),
+            )
             .unwrap();
             sql(
                 &rb,
@@ -161,14 +164,19 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
                 c"INSERT INTO item(value) VALUES('b3')",
             );
             fb.clock.set(32_000);
-            assert!(rb.sync(&mut fb, bucket, at(32_000)).unwrap().published);
+            assert!(
+                support::sync(&mut rb, &mut fb, bucket, at(32_000))
+                    .unwrap()
+                    .published
+            );
             assert_eq!(rb.marker().sequence, 3);
             *node_b.borrow_mut() = Some((rb, fb));
         })
     });
     fa.clock.set(4_000);
     // Wat A hierna ziet, doet er niet toe; wat in de bucket staat wel.
-    let _ = ra.finish(&mut fa, &mut store, pending, uploaded, at(4_000));
+    let sent = pending.send(&mut fa, &mut store);
+    let _ = ra.acknowledge(&mut fa, pending, sent, at(4_000));
     assert!(store.late.is_none(), "de PUT van A liep");
     let mut bucket = store.bucket;
     let prefix = replication::generation_prefix(NS, &generation).unwrap();
@@ -194,7 +202,11 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
         c"INSERT INTO item(value) VALUES('b4')",
     );
     fb.clock.set(33_000);
-    assert!(rb.sync(&mut fb, &mut bucket, at(33_000)).unwrap().published);
+    assert!(
+        support::sync(&mut rb, &mut fb, &mut bucket, at(33_000))
+            .unwrap()
+            .published
+    );
     // De layout laadt (B's sequence 3 wint) en een derde node herstelt B's data.
     let layout = object::layout(&mut bucket, &prefix).unwrap();
     let plan: Vec<(u64, u64)> = layout

@@ -314,22 +314,29 @@ pub fn destination(endpoint: &str, bucket: &str, prefix: &str, domain: &str) -> 
 pub struct LocalMarker {
     /// De waarheid in geheugen; een fout bij opslaan zet clean altijd terug naar false.
     pub value: Marker,
-    path: Name,
+    /// De `.replica` naast de database.
+    sidecar: Name,
+    database: Name,
 }
 impl LocalMarker {
     /// Koppelt aan de `.replica` naast de database.
     pub fn new(database: Name, value: Marker) -> Result<Self> {
         Ok(Self {
             value,
-            path: database.suffix(".replica")?,
+            sidecar: database.suffix(".replica")?,
+            database,
         })
+    }
+    /// Het pad van de database waar deze marker bij hoort.
+    pub fn database(&self) -> Name {
+        self.database
     }
     /// Bewaart een beslissing; onzekere schrijfbevestiging wordt niet als clean behandeld.
     pub fn save<B: Storage>(&mut self, b: &mut B) -> Result {
         let result = self
             .value
             .encode()
-            .and_then(|bytes| local::write(b, &self.path, &bytes));
+            .and_then(|bytes| local::write(b, &self.sidecar, &bytes));
         if result.is_err() {
             self.value.clean = false;
         }
@@ -337,9 +344,13 @@ impl LocalMarker {
     }
     /// Herlaadt uitsluitend een geldige marker; geen stil vers begin na corruptie.
     pub fn load<B: Storage>(b: &mut B, database: Name) -> Result<Self> {
-        let path = database.suffix(".replica")?;
-        let value = Marker::decode(&local::read(b, &path, 65536)?)?;
-        Ok(Self { value, path })
+        let sidecar = database.suffix(".replica")?;
+        let value = Marker::decode(&local::read(b, &sidecar, 65536)?)?;
+        Ok(Self {
+            value,
+            sidecar,
+            database,
+        })
     }
 }
 impl<B: Storage> CleanMarker<B> for LocalMarker {

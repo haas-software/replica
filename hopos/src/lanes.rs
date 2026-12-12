@@ -1,25 +1,24 @@
 //! De banen van een eigenaarslot op HopOS ([`replica_core::lanes`]): het
 //! S3-werk van de replica op twee eigen stacks naast die van de eigenaar.
 //!
-//! Een S3-call parkeert de stack die hem doet. Op de stack van een eigenaar
-//! die één verzoek tegelijk bedient, hield elke publicatie, onderhoudsbeurt en
-//! leasevernieuwing alle verzoeken op zolang S3 erover deed (een host-app op de
-//! M4, 20-11-2026). Met banen:
+//! Een S3-call parkeert de stack die hem doet. De eigenaar roept de store
+//! daarom nooit aan; alles wat S3 raakt, loopt hier:
 //!
-//! - **Leasebaan**: de schrijverlease, één kleine voorwaardelijke call per
-//!   paar seconden; nooit in de rij achter een upload.
-//! - **Databaan**: de uploads van de gecapturede pagina's en het onderhoud,
-//!   elk met een eigen lokaal handvat en de S3-verbindingen van deze baan.
-//! - **De eigenaar** neemt alleen de rustmomenten voor wat rust vraagt (zie
-//!   [`replica_core::group::Group::rest`]).
+//! - **Leasebaan**: de leasetaak. Zij bezit de [`Lease`] van het open domein
+//!   ([`Lanes::keep`]) en vernieuwt hem op haar eigen timer, elke zesde
+//!   termijn (`EXEC.after`, door `Suspender::wait`: de stack slaapt, de
+//!   executor wekt hem). Niets anders loopt op deze stack, dus een hangende
+//!   upload houdt een vernieuwing nooit op.
+//! - **Databaan**: de pomp (de delen en het manifest van elke publicatie) en
+//!   het onderhoud, als jobs, met een eigen lokaal handvat en de
+//!   S3-verbindingen van deze baan.
 //!
-//! [`Lanes::spawn`] maakt de twee `applib::stacktask`s van een slot en laat
-//! op elk [`Lanes::run`] lopen; de host geeft alleen de stackmaten
-//! ([`Stacks`]) en opent op de stack van een baan zijn [`LaneSide`]: zijn
-//! lokale opslag en zijn store, met eigen verbindingen, die op die stack
-//! parkeren. De eigenaar ziet de banen als [`OwnerLanes`] ([`Lanes::owner`]),
-//! een [`Offload`]. De banen van een slot leven zo lang als de app; de
-//! domeinen (tenants) van het slot komen en gaan.
+//! [`Lanes::spawn`] maakt de twee `applib::stacktask`s van een slot; de host
+//! geeft alleen de stackmaten ([`Stacks`]) en opent op de stack van een baan
+//! zijn [`LaneSide`]: zijn lokale opslag en zijn store, met eigen
+//! verbindingen, die op die stack parkeren. De eigenaar ziet de databaan als
+//! [`OwnerLanes`] ([`Lanes::owner`]), een [`Offload`]. De banen van een slot
+//! leven zo lang als de app; de domeinen (tenants) van het slot komen en gaan.
 use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec::Vec};
 use applib::{
     EXEC,
@@ -33,7 +32,9 @@ use core::{
     time::Duration,
 };
 use hopsync::{Either, select};
+use replica_core::group::time_at;
 use replica_core::lanes::{Job, Lane, LaneSide, Offload};
+use replica_core::writer::Lease;
 /// Eén baan: zijn rij, één job tegelijk op zijn stack.
 struct Queue {
     jobs: RefCell<VecDeque<Job>>,
@@ -82,9 +83,28 @@ impl Queue {
         }
     }
 }
-/// De twee banen van één slot.
+/// De lease die de eigenaar aan de leasetaak gaf: een postvak van één.
+struct Handed {
+    next: RefCell<Option<(String, Lease)>>,
+    /// De leasestack, wachtend op een lease.
+    worker: RefCell<Option<Waker>>,
+}
+impl Handed {
+    /// Klaar zodra er een lease in het postvak ligt.
+    fn arrives(&self) -> impl Future<Output = ()> + '_ {
+        poll_fn(|cx| {
+            if self.next.borrow().is_some() {
+                Poll::Ready(())
+            } else {
+                *self.worker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+    }
+}
+/// De twee banen van één eigenaarslot.
 pub struct Lanes {
-    lease: Queue,
+    lease: Handed,
     data: Queue,
 }
 impl Default for Lanes {
@@ -93,21 +113,72 @@ impl Default for Lanes {
     }
 }
 impl Lanes {
-    /// Twee lege banen; de host laat ze lopen met [`Lanes::run`].
+    /// Banen zonder stacks; [`Lanes::spawn`] maakt ze met.
     pub const fn new() -> Self {
         Lanes {
-            lease: Queue::new(),
+            lease: Handed {
+                next: RefCell::new(None),
+                worker: RefCell::new(None),
+            },
             data: Queue::new(),
         }
     }
-    fn queue(&self, lane: Lane) -> &Queue {
-        match lane {
-            Lane::Lease => &self.lease,
-            Lane::Data => &self.data,
+    /// Geeft `lease` (de lease op `key`, net geclaimd) aan de leasetaak: zij
+    /// vernieuwt hem vanaf nu elke [`Lease::every_ms`], tot zijn recht weg is
+    /// (een andere houder, of de eigenaar sloot). Een lease die er nog lag of
+    /// liep, wordt vervangen: per slot is er één domein open.
+    pub fn keep(&self, key: &str, lease: Lease) {
+        *self.lease.next.borrow_mut() = Some((String::from(key), lease));
+        if let Some(w) = self.lease.worker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+    /// De leasetaak, op de stack van de leasebaan: wacht op een lease
+    /// ([`Lanes::keep`]) en vernieuwt hem elke zesde termijn met de lease van
+    /// `side`, tot zijn recht weg is. `sleep` is de timer (op HopOS het
+    /// timerwiel van de executor), `millis` de wandklok (Unix-ms, `None`
+    /// zolang die niet gezet is: dan geen vernieuwing, en het recht loopt af
+    /// op zijn eigen deadline). Keert terug als de taak gestopt wordt.
+    pub fn keep_lease(
+        &self,
+        sus: &Suspender,
+        side: &mut dyn LaneSide,
+        sleep: Sleep<'_>,
+        millis: &dyn Fn() -> Option<i64>,
+    ) {
+        let mut kept: Option<(String, Lease)> = None;
+        loop {
+            if let Some(next) = self.lease.next.borrow_mut().take() {
+                kept = Some(next);
+            }
+            let Some((key, lease)) = kept.as_mut() else {
+                if sus.wait(self.lease.arrives()).is_err() {
+                    return;
+                }
+                continue;
+            };
+            // Eerst slapen: de claim was zelf de eerste bevestiging.
+            let every = Duration::from_millis(lease.every_ms());
+            match sus.wait(select(self.lease.arrives(), sleep(every))) {
+                Err(_) => return,
+                Ok(Either::Left(())) => continue,
+                Ok(Either::Right(())) => {}
+            }
+            if let Some(now) = millis().and_then(|ms| time_at(ms).ok()) {
+                let ttl = lease.ttl_ms();
+                // Een kant die zijn lease niet kan openen: als een store die
+                // niet antwoordt.
+                let _ = side.lease(key, ttl, &mut |backend| {
+                    lease.renew(backend, now);
+                });
+            }
+            if lease.right().is_lost() {
+                kept = None;
+            }
         }
     }
     fn is_idle(&self) -> bool {
-        self.lease.is_idle() && self.data.is_idle()
+        self.data.is_idle()
     }
     /// Twee banen op eigen stacks (`applib::stacktask`), elk op de executor
     /// van de app, voor zo lang als de app leeft. Op de stack van een baan
@@ -162,17 +233,28 @@ impl Lanes {
     pub fn owner<'s>(&'s self, sus: &'s Suspender) -> OwnerLanes<'s> {
         OwnerLanes::new(self, sus, &app_sleep)
     }
-    /// De lus van baan `lane` op de stack van `sus`: elke job één voor één,
-    /// met `side`. Keert terug als de app de taak dropt (de wacht op de
-    /// volgende job eindigt met `Cancelled`).
+    /// De lus van baan `lane` op de stack van `sus`, met `side`: de
+    /// leasetaak ([`Lanes::keep_lease`], op de timer en de wandklok van de
+    /// app), of de jobs van de databaan één voor één. Keert terug als de app
+    /// de taak dropt (het wachten eindigt met `Cancelled`).
     pub fn run(&self, lane: Lane, sus: &Suspender, side: &mut dyn LaneSide) {
-        let queue = self.queue(lane);
-        while let Ok(job) = sus.wait(queue.next()) {
-            queue.running.set(true);
-            job.run(side);
-            queue.done();
+        match lane {
+            Lane::Lease => self.keep_lease(sus, side, &app_sleep, &app_millis),
+            Lane::Data => {
+                while let Ok(job) = sus.wait(self.data.next()) {
+                    self.data.running.set(true);
+                    job.run(side);
+                    self.data.done();
+                }
+            }
         }
     }
+}
+/// De wandklok van de app in Unix-milliseconden; `None` zolang de kern hem
+/// niet synct.
+fn app_millis() -> Option<i64> {
+    let ns = applib::app().and_then(applib::App::wall_ns)?;
+    i64::try_from(ns / 1_000_000).ok()
 }
 /// De stackmaten van de banen van een slot, in bytes (64 KiB tot 16 MiB,
 /// zoals `applib::stacktask`).
@@ -231,11 +313,8 @@ impl<'s> OwnerLanes<'s> {
     }
 }
 impl Offload for OwnerLanes<'_> {
-    fn push(&self, lane: Lane, job: Job) {
-        self.lanes.queue(lane).push(job);
-    }
-    fn breathe(&self) {
-        let _ = self.sus.wait(hopsync::yield_now());
+    fn push(&self, job: Job) {
+        self.lanes.data.push(job);
     }
     fn settle(&self, ms: u64) -> bool {
         let lanes = self.lanes;
@@ -243,11 +322,9 @@ impl Offload for OwnerLanes<'_> {
             if lanes.is_idle() {
                 return Poll::Ready(());
             }
-            for q in [&lanes.lease, &lanes.data] {
-                let mut idle = q.idle.borrow_mut();
-                if !q.is_idle() && !idle.iter().any(|w| w.will_wake(cx.waker())) {
-                    idle.push(cx.waker().clone());
-                }
+            let mut idle = lanes.data.idle.borrow_mut();
+            if !idle.iter().any(|w| w.will_wake(cx.waker())) {
+                idle.push(cx.waker().clone());
             }
             Poll::Pending
         });

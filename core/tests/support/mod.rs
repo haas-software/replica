@@ -2,7 +2,7 @@
 use replica_core::{
     object::{Object, Parallel, Replies, Store, StoreError},
     time::Time,
-    writer::{LeaseState, MemBackend, Role, Writer, claim},
+    writer::{LeaseState, MemBackend, Right, Role, claim},
 };
 use replica_sqlite::{Error, FileId, OpenFlags, Result, Storage};
 use std::{collections::BTreeMap, ffi::CStr};
@@ -38,6 +38,8 @@ pub(crate) struct Bucket {
     pub rounds: Vec<Vec<(String, usize)>>,
     /// Hoe vaak [`Store::rest`] kwam.
     pub rests: usize,
+    /// The key of every PUT that reached the store (also one whose reply was lost).
+    pub puts: Vec<String>,
 }
 impl Store for Bucket {
     fn parallel(&self) -> Parallel {
@@ -65,6 +67,7 @@ impl Store for Bucket {
             return Err(StoreError::Transport);
         }
         self.data.insert(key.into(), bytes.to_vec());
+        self.puts.push(key.into());
         if fail {
             Err(StoreError::Transport)
         } else {
@@ -295,19 +298,79 @@ pub(crate) fn lease_of<S>(
     r: &replica_core::owner::Replica,
 ) -> impl FnMut(&mut S) -> replica_core::writer::discovery::Result<(LeaseState, String)> + use<S> {
     let state = LeaseState {
-        generation: r.writer().generation(),
+        generation: r.right().token(),
         expires_at: u64::MAX,
-        owner: r.writer().owner().to_string(),
+        owner: r.right().owner().to_string(),
     };
     move |_| Ok((state.clone(), "etag".to_string()))
 }
-/// Een schrijver met een lease die de hele toets geldt; eigen entropie, zodat
-/// de generatienamen van de toets niet verschuiven.
-pub(crate) fn writer() -> Writer {
+/// Het schrijfrecht van een lease die de hele toets geldt; eigen entropie,
+/// zodat de generatienamen van de toets niet verschuiven.
+pub(crate) fn writer() -> Right {
     let now = Time::unix(1_790_765_296, 0).unwrap();
     let ttl = 10 * 365 * 86_400_000;
     match claim(&mut Fs::default(), &mut MemBackend::new(), "test", ttl, now).unwrap() {
-        Role::Writer(w) => w,
+        Role::Writer(lease) => lease.right(),
         Role::Reader { .. } => unreachable!("een lege lease geeft een schrijver"),
     }
+}
+/// Eén beurt van een eigenaar zonder banen, zoals de pomp en het onderhoud
+/// haar samen doen: het beeld en de intentie ([`Replica::capture`]),
+/// versturen ([`Publication::send`]), bevestigen ([`Replica::acknowledge`]),
+/// en daarna een onderhoudsbeurt als die aan de beurt is. Een intentie
+/// waarvan de vorige poging mislukte, gaat hier ongewijzigd opnieuw.
+///
+/// [`Replica::capture`]: replica_core::owner::Replica::capture
+/// [`Publication::send`]: replica_core::owner::Publication::send
+/// [`Replica::acknowledge`]: replica_core::owner::Replica::acknowledge
+pub(crate) fn sync<B: Storage, S: Store>(
+    r: &mut replica_core::owner::Replica,
+    b: &mut B,
+    store: &mut S,
+    now: Time,
+) -> replica_core::Result<replica_core::owner::Synced> {
+    let mut out = match r.capture(b, now)? {
+        Some(publication) => {
+            let sent = publication.send(b, store);
+            r.acknowledge(b, publication, sent, now)?
+        }
+        None => replica_core::owner::Synced::default(),
+    };
+    if let Some(round) = r.maintenance_begin(b, now)? {
+        let lease = lease_of::<S>(r);
+        let ran = round.run(b, store, lease);
+        let ran = r.maintenance_finish(b, ran)?;
+        out.maintenance = ran.maintenance;
+        out.expired_objects = ran.expired_objects;
+    }
+    Ok(out)
+}
+/// The cadence of a host: a turn ([`sync`]) only when the interval since the
+/// last attempt has passed ([`Replica::is_due`]), `None` otherwise.
+///
+/// [`Replica::is_due`]: replica_core::owner::Replica::is_due
+pub(crate) fn tick<B: Storage, S: Store>(
+    r: &mut replica_core::owner::Replica,
+    b: &mut B,
+    store: &mut S,
+    now: Time,
+) -> replica_core::Result<Option<replica_core::owner::Synced>> {
+    if !r.is_due(now) {
+        return Ok(None);
+    }
+    sync(r, b, store, now).map(Some)
+}
+/// One publication without maintenance: capture, send, acknowledge. `None`
+/// when nothing changed.
+pub(crate) fn publish<B: Storage, S: Store>(
+    r: &mut replica_core::owner::Replica,
+    b: &mut B,
+    store: &mut S,
+    now: Time,
+) -> replica_core::Result<Option<replica_core::owner::Synced>> {
+    let Some(publication) = r.capture(b, now)? else {
+        return Ok(None);
+    };
+    let sent = publication.send(b, store);
+    r.acknowledge(b, publication, sent, now).map(Some)
 }

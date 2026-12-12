@@ -29,7 +29,6 @@ fn at(ms: i64) -> Time {
 }
 fn config() -> Config {
     let mut config = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
-    config.background_maintenance = true;
     config.interval = 1;
     config
 }
@@ -68,7 +67,7 @@ fn an_empty_local_file_is_restored_when_another_writer_published_the_database() 
     fa.sync(id, 3).unwrap();
     fa.close(id).unwrap();
     fa.clock.set(1_000);
-    let synced = ra.sync(&mut fa, &mut bucket, at(1_000)).unwrap();
+    let synced = support::sync(&mut ra, &mut fa, &mut bucket, at(1_000)).unwrap();
     assert!(!synced.published, "nothing to publish");
     assert!(!ra.has_changes());
     assert!(bucket.data.is_empty());
@@ -92,7 +91,11 @@ fn an_empty_local_file_is_restored_when_another_writer_published_the_database() 
         c"CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO item(value) VALUES('b1')",
     );
     fb.clock.set(41_000);
-    assert!(rb.sync(&mut fb, &mut bucket, at(41_000)).unwrap().published);
+    assert!(
+        support::sync(&mut rb, &mut fb, &mut bucket, at(41_000))
+            .unwrap()
+            .published
+    );
     drop(rb);
     // Back on A's volume: the empty file and its bootstrap marker.
     let mut fa = fa.cold();

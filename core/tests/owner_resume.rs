@@ -1,6 +1,7 @@
-//! Een onderbroken snapshot-upload gaat na een herstart verder waar hij
-//! ophield: de delen die al in de store staan blijven, en wat intussen
-//! geschreven werd, komt met het volgende increment mee.
+//! There is no snapshot-upload resume across a restart: an interrupted
+//! snapshot starts fresh from the local database and completes. Within one
+//! life a retry of the same publication sends only the parts the store has
+//! not confirmed yet (one SQLite test per binary).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
@@ -31,11 +32,13 @@ fn sql(r: &mut Replica, fs: &mut Fs, heap: &mut [u64], sql: &std::ffi::CStr) {
     let mut engine = unsafe { Engine::initialize(heap, &mut vfs) }.unwrap();
     engine.open(c"db").unwrap().execute(sql).unwrap();
 }
-fn segments(bucket: &Bucket) -> usize {
-    bucket.data.keys().filter(|k| k.ends_with(".seg")).count()
+/// The segment PUTs that reached the store.
+fn segment_puts(bucket: &Bucket) -> Vec<String> {
+    let seg = |k: &&String| k.ends_with(".seg");
+    bucket.puts.iter().filter(seg).cloned().collect()
 }
 #[test]
-fn an_interrupted_snapshot_upload_resumes_after_a_restart() {
+fn a_retry_sends_only_the_missing_parts_and_a_restart_starts_the_snapshot_fresh() {
     let mut fs = Fs::default();
     let mut bucket = Bucket::default();
     let mut heap = vec![0u64; 512 * 1024];
@@ -56,23 +59,77 @@ fn an_interrupted_snapshot_upload_resumes_after_a_restart() {
           WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
           INSERT INTO item(value) SELECT printf('%0500d', i) FROM n",
     );
-    // De eerste snapshot breekt bij het tiende deel: negen delen staan er.
+    // The first snapshot breaks at its tenth part: nine parts are in the store.
     bucket.fail_put_match = Some("000010.seg".into());
     bucket.fail_before_put = true;
-    let pending = r.begin(&mut fs, &mut bucket, at(1)).unwrap().unwrap();
-    assert_eq!((pending.capture(), r.begun(), r.confirmed()), (1, 1, 0));
-    let total = pending.pages().div_ceil(16) as usize;
+    let publication = r.capture(&mut fs, at(1)).unwrap().unwrap();
+    assert_eq!((publication.capture(), r.begun(), r.confirmed()), (1, 1, 0));
+    let key = publication.key().to_string();
+    let total = publication.pages().div_ceil(16) as usize;
     assert!(total > 12, "enough segments to interrupt: {total}");
-    let uploaded = pending.upload(&mut fs, &mut bucket);
-    assert!(uploaded.is_err());
-    assert!(
-        r.finish(&mut fs, &mut bucket, pending, uploaded, at(2))
-            .is_err()
+    let sent = publication.send(&mut fs, &mut bucket);
+    assert!(sent.is_err());
+    assert!(r.acknowledge(&mut fs, publication, sent, at(2)).is_err());
+    assert_eq!(segment_puts(&bucket).len(), 9);
+    assert!(r.has_outstanding() && !r.marker().complete);
+
+    // Within this life: the same publication again, and only the parts the
+    // store did not confirm go out. A second failure (part 12) counts the same.
+    bucket.fail_put_match = Some("000012.seg".into());
+    let publication = r.capture(&mut fs, at(20)).unwrap().unwrap();
+    assert_eq!((publication.capture(), r.begun()), (1, 1));
+    assert_eq!(publication.key(), key);
+    let sent = publication.send(&mut fs, &mut bucket);
+    assert!(sent.is_err());
+    assert!(r.acknowledge(&mut fs, publication, sent, at(21)).is_err());
+    assert_eq!(segment_puts(&bucket).len(), 11);
+    bucket.fail_put_match = None;
+    bucket.fail_before_put = false;
+    let publication = r.capture(&mut fs, at(40)).unwrap().unwrap();
+    assert_eq!(publication.key(), key);
+    let sent = publication.send(&mut fs, &mut bucket);
+    let synced = r.acknowledge(&mut fs, publication, sent, at(41)).unwrap();
+    assert_eq!(
+        (synced.published, synced.capture, r.confirmed()),
+        (true, 1, 1)
     );
-    assert_eq!(segments(&bucket), 9);
-    assert!(!r.marker().complete);
-    let generation = r.marker().generation.clone();
-    // Een write na de capture, vóór de herstart.
+    let first = segment_puts(&bucket);
+    assert_eq!(first.len(), total, "every part went out exactly once");
+    let mut unique = first.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), total);
+    assert!(r.marker().complete && r.marker().clean && !r.has_outstanding());
+    r.close();
+
+    // A second volume: the snapshot is interrupted, and then the app restarts.
+    let mut fs = Fs::default();
+    let mut bucket = Bucket::default();
+    let mut r = Replica::prepare(
+        &mut fs,
+        &mut bucket,
+        support::writer(),
+        config(),
+        at(100),
+        |_, _| panic!("empty bootstrap needs no restore"),
+    )
+    .unwrap();
+    sql(
+        &mut r,
+        &mut fs,
+        &mut heap,
+        c"CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT);
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
+          INSERT INTO item(value) SELECT printf('%0500d', i) FROM n",
+    );
+    bucket.fail_put_match = Some("000010.seg".into());
+    bucket.fail_before_put = true;
+    let publication = r.capture(&mut fs, at(101)).unwrap().unwrap();
+    let sent = publication.send(&mut fs, &mut bucket);
+    assert!(r.acknowledge(&mut fs, publication, sent, at(102)).is_err());
+    let interrupted = segment_puts(&bucket);
+    assert_eq!(interrupted.len(), 9);
+    // A write after the capture, before the restart.
     sql(
         &mut r,
         &mut fs,
@@ -82,47 +139,40 @@ fn an_interrupted_snapshot_upload_resumes_after_a_restart() {
     r.close();
     bucket.fail_put_match = None;
     bucket.fail_before_put = false;
+    bucket.puts.clear();
     let mut r = Replica::prepare(
         &mut fs,
         &mut bucket,
         support::writer(),
         config(),
-        at(30),
-        |_, _| panic!("a resumable snapshot needs no restore"),
+        at(130),
+        |_, _| panic!("the local database is the primary copy: no restore"),
     )
     .unwrap();
-    assert!(r.resumes(), "the record and spool survive the restart");
-    // De hervatte upload is de eerste capture van dit leven: een write van
-    // na de herstart wacht op een nummer erboven.
-    assert_eq!((r.begun(), r.confirmed()), (1, 0));
-    assert_eq!(r.marker().generation, generation);
-    let pending = r.begin(&mut fs, &mut bucket, at(31)).unwrap().unwrap();
-    assert_eq!(pending.capture(), 1);
-    let uploaded = pending.upload(&mut fs, &mut bucket);
-    assert!(uploaded.is_ok());
-    assert_eq!(segments(&bucket), total, "only the missing parts were sent");
-    let synced = r
-        .finish(&mut fs, &mut bucket, pending, uploaded, at(32))
-        .unwrap();
-    assert_eq!((synced.capture, r.confirmed()), (1, 1));
-    assert!(r.marker().complete);
-    assert_eq!(r.marker().generation, generation);
-    assert!(!r.resumes());
-    // Het increment erna draagt de write van vóór de herstart. Welke pagina's
-    // na de capture zijn geschreven, is na een herstart niet meer per pagina
-    // bekend: alles wat dirty was blijft dirty, een veilige superset.
-    let pending = r.begin(&mut fs, &mut bucket, at(50)).unwrap().unwrap();
-    assert_eq!((pending.capture(), r.begun()), (2, 2));
+    // Nothing is resumed: no intent waits, and the snapshot is a new capture
+    // of the database as it is now, the later write included.
+    assert!(!r.has_outstanding() && !r.marker().complete);
+    assert_eq!((r.begun(), r.confirmed()), (0, 0));
+    let publication = r.capture(&mut fs, at(131)).unwrap().unwrap();
+    assert_eq!(publication.capture(), 1);
+    let fresh_total = publication.pages().div_ceil(16) as usize;
+    assert!(fresh_total >= total);
+    let sent = publication.send(&mut fs, &mut bucket);
+    assert!(sent.is_ok());
+    let fresh = segment_puts(&bucket);
+    assert_eq!(fresh.len(), fresh_total, "every part is sent again");
     assert!(
-        pending.pages() >= 1 && pending.pages() <= 503,
-        "{} pages",
-        pending.pages()
+        fresh.iter().all(|k| !interrupted.contains(k)),
+        "under keys of its own attempt"
     );
-    let uploaded = pending.upload(&mut fs, &mut bucket);
-    let synced = r
-        .finish(&mut fs, &mut bucket, pending, uploaded, at(51))
-        .unwrap();
-    assert_eq!((synced.capture, r.confirmed()), (2, 2));
+    let synced = r.acknowledge(&mut fs, publication, sent, at(132)).unwrap();
+    assert_eq!(
+        (synced.published, synced.capture, r.confirmed()),
+        (true, 1, 1)
+    );
+    assert!(r.marker().complete && r.marker().clean);
+    assert!(r.capture(&mut fs, at(150)).unwrap().is_none());
+    let generation = r.marker().generation.clone();
     r.close();
     archive::fetch(
         &mut fs,
@@ -139,6 +189,11 @@ fn an_interrupted_snapshot_upload_resumes_after_a_restart() {
             // SAFETY: Alle engines hierboven zijn gedropt; dezelfde boot-eigenaar.
             let mut engine = unsafe { Engine::initialize(&mut heap, b) }?;
             let mut db = engine.open(name.cstr()?)?;
+            {
+                let mut q = db.prepare(c"PRAGMA integrity_check")?;
+                assert!(q.step()?);
+                assert_eq!(q.column(0)?, Value::Text("ok"));
+            }
             let mut q = db.prepare(c"SELECT count(*) FROM item WHERE value='later'")?;
             assert!(q.step()?);
             assert_eq!(q.column(0)?, Value::Integer(1));
@@ -146,4 +201,8 @@ fn an_interrupted_snapshot_upload_resumes_after_a_restart() {
         },
     )
     .unwrap();
+    assert_eq!(
+        fs.cold().data("restored").unwrap(),
+        fs.cold().data("db").unwrap()
+    );
 }

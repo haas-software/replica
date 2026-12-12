@@ -9,7 +9,7 @@ use replica_core::{
     owner::{Config, Replica},
     prepare::Reason,
     time::Time,
-    writer::{self, Role},
+    writer::{self, Phase, Role},
 };
 use replica_sqlite::{Engine, Storage, Value, host::Dir};
 use std::path::PathBuf;
@@ -21,6 +21,7 @@ fn scratch() -> PathBuf {
         .as_nanos();
     std::env::temp_dir().join(format!("replica-hoststore-{}-{nanos}", std::process::id()))
 }
+mod support;
 fn now() -> Time {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -77,7 +78,7 @@ fn a_second_node_restores_from_the_directory_store() {
     let engine = unsafe { Engine::initialize(&mut heap, &mut engine_dir) }.unwrap();
     let lease_key = "scoot/test/tenant/lease";
 
-    // Node A: claim, prepare, SQL, sync, release.
+    // Node A: claim, prepare, SQL, sync, stop.
     let mut local_a = Dir::new(root.join("a")).unwrap();
     let mut lease = DirLease::new(&bucket, lease_key).unwrap();
     let Role::Writer(w) = writer::claim(&mut local_a, &mut lease, "node-a", 30_000, now()).unwrap()
@@ -95,9 +96,14 @@ fn a_second_node_restores_from_the_directory_store() {
     )
     .unwrap();
     assert!(matches!(role, Role::Reader { leader: Some(ref l) } if l.starts_with("node-a#")));
-    let mut r = Replica::prepare(&mut local_a, &mut bucket, w, config(), now(), |_, _| {
-        panic!("an empty bucket needs no restore")
-    })
+    let mut r = Replica::prepare(
+        &mut local_a,
+        &mut bucket,
+        w.right(),
+        config(),
+        now(),
+        |_, _| panic!("an empty bucket needs no restore"),
+    )
     .unwrap();
     assert_eq!(r.status().reason, Reason::Bootstrap);
     {
@@ -111,29 +117,47 @@ fn a_second_node_restores_from_the_directory_store() {
             INSERT INTO item(v) SELECT printf('%0100d', i) FROM n",
         )
         .unwrap();
-        let synced = r.sync(&mut local_a, &mut bucket, now()).unwrap();
+        let synced = support::sync(&mut r, &mut local_a, &mut bucket, now()).unwrap();
         assert!(synced.published);
         assert_eq!(count(&mut db), 2500);
     }
-    r.renew(&mut lease, now()).unwrap();
-    r.release(&mut lease).unwrap();
+    // A renews once and stops: nothing is released, the lease expires.
+    let mut w = w;
+    assert!(matches!(w.renew(&mut lease, now()), Phase::Valid(_)));
+    w.right().revoke();
+    assert_eq!(w.renew(&mut lease, now()), Phase::Lost);
+    let generation = w.generation();
 
     // Node B: een lege lokale map, dezelfde store: restore, geverifieerd.
+    // B claims the expired lease one term later; the generation goes up.
     let mut local_b = Dir::new(root.join("b")).unwrap();
+    let later = Time::unix(now().seconds() + 31, 0).unwrap();
+    assert!(matches!(
+        writer::claim(&mut local_b, &mut lease_b, "node-b", 30_000, now()).unwrap(),
+        Role::Reader { .. }
+    ));
     let Role::Writer(w) =
-        writer::claim(&mut local_b, &mut lease_b, "node-b", 30_000, now()).unwrap()
+        writer::claim(&mut local_b, &mut lease_b, "node-b", 30_000, later).unwrap()
     else {
-        panic!("a released lease makes a writer");
+        panic!("an expired lease makes a writer");
     };
+    assert_eq!(w.generation(), generation + 1);
     let mut verified = false;
-    let r = Replica::prepare(&mut local_b, &mut bucket, w, config(), now(), |b, name| {
-        let mut db = engine.open_with(name.cstr()?, b)?;
-        let mut s = db.prepare(c"PRAGMA integrity_check")?;
-        assert!(s.step()?);
-        assert_eq!(s.column(0)?, Value::Text("ok"));
-        verified = true;
-        Ok(())
-    })
+    let r = Replica::prepare(
+        &mut local_b,
+        &mut bucket,
+        w.right(),
+        config(),
+        later,
+        |b, name| {
+            let mut db = engine.open_with(name.cstr()?, b)?;
+            let mut s = db.prepare(c"PRAGMA integrity_check")?;
+            assert!(s.step()?);
+            assert_eq!(s.column(0)?, Value::Text("ok"));
+            verified = true;
+            Ok(())
+        },
+    )
     .unwrap();
     assert!(verified);
     assert_eq!(r.status().reason, Reason::Restored);
@@ -144,7 +168,7 @@ fn a_second_node_restores_from_the_directory_store() {
         let mut db = engine.open_with(c"db.sqlite", &mut vfs).unwrap();
         assert_eq!(count(&mut db), 2500);
     }
-    r.release(&mut lease_b).unwrap();
+    drop(r);
     drop(engine);
     std::fs::remove_dir_all(&root).unwrap();
 }

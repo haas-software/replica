@@ -1,6 +1,6 @@
 //! De eigenaar los van de VFS: één verbinding blijft de hele toets open, en
-//! tussen haar statements door lopen `begin`, de capture buiten de eigenaar,
-//! de upload, `finish`, het onderhoud en `renew`. Aan het eind is het archief
+//! tussen haar statements door lopen `capture`, het versturen, `acknowledge`
+//! en het onderhoud. Aan het eind is het archief
 //! gelijk aan de levende database: geen pagina verloren (één SQLite-test per
 //! binary, de C-runtime is procesglobaal).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -9,9 +9,8 @@ use replica_core::{
     Error,
     archive::{self, Fetch},
     local::Name,
-    owner::{Begun, Config, Replica},
+    owner::{Config, Replica},
     time::Time,
-    writer::MemBackend,
 };
 use replica_sqlite::{Connection, Engine, FileId, OpenFlags, Storage, Value};
 use std::{cell::RefCell, collections::BTreeMap, ffi::CStr, rc::Rc};
@@ -29,9 +28,11 @@ fn config() -> Config {
     )
     .unwrap();
     config.segment_bytes = 65536;
-    config.background_maintenance = true;
     config
 }
+
+/// What a test runs in the middle of a write.
+type Probe = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
 
 /// Eén volume met twee (of meer) opslag-eigenaars erop, zoals de SQL-taak en
 /// de Sync-taak elk hun eigen `Files` op dezelfde map hebben: elk handvat
@@ -41,6 +42,9 @@ struct Shared {
     volume: Rc<RefCell<BTreeMap<String, Vec<u8>>>>,
     open: Vec<Option<String>>,
     random: u8,
+    /// Runs once, inside the next write through this handle: the moment a
+    /// VFS callback has the shared state borrowed.
+    inside_write: Probe,
 }
 impl Shared {
     fn handle(&self) -> Self {
@@ -48,6 +52,7 @@ impl Shared {
             volume: Rc::clone(&self.volume),
             open: Vec::new(),
             random: self.random.wrapping_add(101),
+            inside_write: Rc::default(),
         }
     }
     fn name(&self, f: FileId) -> replica_sqlite::Result<String> {
@@ -89,6 +94,10 @@ impl Storage for Shared {
     }
     fn write(&mut self, f: FileId, o: u64, b: &[u8]) -> replica_sqlite::Result {
         let name = self.name(f)?;
+        let probe = self.inside_write.borrow_mut().take();
+        if let Some(probe) = probe {
+            probe();
+        }
         let mut volume = self.volume.borrow_mut();
         let data = volume.get_mut(&name).ok_or(replica_sqlite::Error::IO)?;
         let end = o as usize + b.len();
@@ -188,6 +197,7 @@ fn sync_runs_between_statements_while_the_vfs_stays_open() {
     .unwrap();
     // De SQL-kant krijgt alleen de tracker; de eigenaar blijft vrij.
     let tracker = r.tracker().unwrap();
+    let probe = Rc::clone(&sql_side.inside_write);
     let live;
     let generation;
     {
@@ -202,43 +212,23 @@ fn sync_runs_between_statements_while_the_vfs_stays_open() {
             let t = n * 30;
             round(&mut db, n);
             // In rust (tussen twee statements): de capture naar de spool.
-            if n % 3 == 0 {
-                // Het beeld buiten de eigenaar: SQL schrijft tussen de segmenten.
-                let begun = r.begin_capture(&mut sync_side, &mut bucket, at(t)).unwrap();
-                let pending = match begun {
-                    Some(Begun::Capture(mut capturing)) => {
-                        while capturing.step(&mut sync_side).unwrap() {
-                            round(&mut db, n * 100);
-                        }
-                        capturing.run(&mut sync_side).unwrap()
-                    }
-                    Some(Begun::Upload(pending)) => pending,
-                    None => panic!("round {n}: a capture"),
-                };
-                round(&mut db, n * 1000);
-                let uploaded = pending.upload(&mut sync_side, &mut bucket);
-                round(&mut db, n * 10_000);
-                r.finish(&mut sync_side, &mut bucket, pending, uploaded, at(t + 1))
-                    .unwrap();
-            } else {
-                let pending = r
-                    .begin(&mut sync_side, &mut bucket, at(t))
-                    .unwrap()
-                    .expect("a capture");
-                assert!(pending.pages() > 0);
-                // Zonder rust: SQL loopt door terwijl de delen uploaden.
-                round(&mut db, n * 1000);
-                let uploaded = pending.upload(&mut sync_side, &mut bucket);
-                round(&mut db, n * 10_000);
-                // Weer in rust: manifest, marker, bevestiging.
-                let synced = r
-                    .finish(&mut sync_side, &mut bucket, pending, uploaded, at(t + 1))
-                    .unwrap();
-                assert!(synced.published);
-            }
+            let publication = r
+                .capture(&mut sync_side, at(t))
+                .unwrap()
+                .expect("a capture");
+            assert!(publication.pages() > 0);
+            // Tijdens een publicatie geen tweede.
+            assert_eq!(r.capture(&mut sync_side, at(t)).err(), Some(Error::State));
+            // Zonder rust: SQL loopt door terwijl de delen uploaden.
+            round(&mut db, n * 1000);
+            let sent = publication.send(&mut sync_side, &mut bucket);
+            round(&mut db, n * 10_000);
+            // Weer in rust: marker en bevestiging.
+            let synced = r
+                .acknowledge(&mut sync_side, publication, sent, at(t + 1))
+                .unwrap();
+            assert!(synced.published);
             published += 1;
-            // De lease vernieuwen mag altijd, ook terwijl de VFS openstaat.
-            r.renew(&mut MemBackend::new(), at(t + 2)).unwrap();
             // Het onderhoud als losse taak, met SQL ertussen.
             if let Some(job) = r.maintenance_begin(&mut sync_side, at(t + 3)).unwrap() {
                 round(&mut db, n * 100_000);
@@ -257,24 +247,44 @@ fn sync_runs_between_statements_while_the_vfs_stays_open() {
             assert_eq!(error.code & 255, 5);
             drop(marker);
         }
+        // The other way round: a step of the owner in the middle of a VFS
+        // callback (not at rest) is `Error::Busy`, without any change, and
+        // the statement itself is unharmed.
+        let lent = Rc::new(RefCell::new(Some(r)));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        {
+            let (lent, seen) = (Rc::clone(&lent), Rc::clone(&seen));
+            let mut side = shared.handle();
+            *probe.borrow_mut() = Some(Box::new(move || {
+                let mut owner = lent.borrow_mut();
+                let r = owner.as_mut().unwrap();
+                let mut seen = seen.borrow_mut();
+                seen.push(r.capture(&mut side, at(900)).err());
+                seen.push(r.maintenance_begin(&mut side, at(900)).err());
+                seen.push(r.try_marker().err());
+                // A borrowed state counts as "there may be changes".
+                assert!(r.has_changes());
+            }));
+        }
+        db.execute(c"INSERT INTO item(value) VALUES('not at rest')")
+            .unwrap();
+        assert_eq!(*seen.borrow(), [Some(Error::Busy); 3]);
+        r = lent.borrow_mut().take().unwrap();
+        assert_eq!(r.status().attempted, Some(at(240)), "nothing changed");
         round(&mut db, 99);
         assert!(r.has_changes());
         // De laatste wijzigingen, in rust, en daarna niets meer te doen.
-        let pending = r
-            .begin(&mut sync_side, &mut bucket, at(1000))
+        let publication = r
+            .capture(&mut sync_side, at(1000))
             .unwrap()
             .expect("the last writes");
-        let uploaded = pending.upload(&mut sync_side, &mut bucket);
-        r.finish(&mut sync_side, &mut bucket, pending, uploaded, at(1001))
+        let sent = publication.send(&mut sync_side, &mut bucket);
+        r.acknowledge(&mut sync_side, publication, sent, at(1001))
             .unwrap();
         // Een host die vóór de rust eerst `has_changes` vraagt, slaat de
         // handdruk nu over.
         assert!(!r.has_changes());
-        assert!(
-            r.begin(&mut sync_side, &mut bucket, at(1100))
-                .unwrap()
-                .is_none()
-        );
+        assert!(r.capture(&mut sync_side, at(1100)).unwrap().is_none());
         live = digest(&mut db);
         let mut check = db.prepare(c"PRAGMA integrity_check").unwrap();
         assert!(check.step().unwrap());
@@ -288,10 +298,12 @@ fn sync_runs_between_statements_while_the_vfs_stays_open() {
         let back = vfs.into_storage();
         assert!(tracker.vfs(back).is_ok());
     }
-    // De verbinding en de VFS zijn dicht; de eigenaar sluit en de lease gaat vrij.
+    // De verbinding en de VFS zijn dicht; de eigenaar sluit. The lease is not
+    // released: the host revokes the right and the lease expires.
     r.close();
     assert_eq!(r.vfs(&mut sql_side).err(), Some(Error::State));
-    r.release(&mut MemBackend::new()).unwrap();
+    r.right().revoke();
+    assert!(r.right().is_lost());
     // Het archief herstelt exact de levende database.
     let mut restored = (0, 0);
     archive::fetch(

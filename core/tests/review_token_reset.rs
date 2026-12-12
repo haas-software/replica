@@ -13,9 +13,9 @@
 //! (lease deleted). B opens again: token 1. B publishes 3 and stops. A comes
 //! back on its old volume.
 //!
-//! Expected: `Error::ForeignAhead` (A has work of its own, the store has
-//! someone else's sequence 3). Actual: `Reason::NewSnapshot`, and after A's
-//! next sync B's row is gone.
+//! v3.2.9 expected `Error::ForeignAhead` and got `Reason::NewSnapshot`, after
+//! which B's row was gone. v4: the token never restarts (no release), and the
+//! store wins: A is restored to a1,a2,b3 and loses its own unpublished a3.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
@@ -27,7 +27,7 @@ use replica_core::{
     prepare::Reason,
     replication,
     time::Time,
-    writer::{MemBackend, Role, Writer, claim},
+    writer::{MemBackend, Right, Role, claim},
 };
 use replica_sqlite::{Engine, Storage, Value};
 use std::ffi::CStr;
@@ -40,13 +40,12 @@ fn at(ms: i64) -> Time {
 }
 fn config() -> Config {
     let mut config = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
-    config.background_maintenance = true;
     config.interval = 1;
     config
 }
-fn writer(lease: &mut MemBackend, node: &str, t: i64) -> Writer {
+fn writer(lease: &mut MemBackend, node: &str, t: i64) -> Right {
     match claim(&mut Fs::default(), lease, node, TTL, at(t)).unwrap() {
-        Role::Writer(w) => w,
+        Role::Writer(w) => w.right(),
         Role::Reader { leader } => panic!("reader, leader {leader:?}"),
     }
 }
@@ -81,7 +80,7 @@ fn a_reused_token_lets_an_old_volume_replace_another_writers_commit() {
     // A: sequence 1 and 2 under token 1.
     let mut fa = Fs::default();
     let wa = writer(&mut lease, "a", 0);
-    assert_eq!(wa.generation(), 1);
+    assert_eq!(wa.token(), 1);
     let mut ra = Replica::prepare(&mut fa, &mut bucket, wa, config(), at(0), |_, _| {
         panic!("empty bootstrap")
     })
@@ -95,7 +94,7 @@ fn a_reused_token_lets_an_old_volume_replace_another_writers_commit() {
     ] {
         sql(&ra, &mut fa, heap, insert);
         fa.clock.set(t);
-        assert!(ra.sync(&mut fa, &mut bucket, at(t)).unwrap().published);
+        assert!(support::sync(&mut ra, &mut fa, &mut bucket, at(t)).unwrap().published);
     }
     // A's manifest for 3 never reaches the store; A dies with its lease.
     sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a3')");
@@ -103,7 +102,7 @@ fn a_reused_token_lets_an_old_volume_replace_another_writers_commit() {
     bucket.fail_before_put = true;
     fa.clock.set(3_000);
     assert_eq!(
-        ra.sync(&mut fa, &mut bucket, at(3_000)).err(),
+        support::sync(&mut ra, &mut fa, &mut bucket, at(3_000)).err(),
         Some(Error::Object(StoreError::Transport))
     );
     bucket.fail_put_match = None;
@@ -121,49 +120,64 @@ fn a_reused_token_lets_an_old_volume_replace_another_writers_commit() {
     );
     assert_eq!(tip(&mut bucket).1, 2, "A's 3 is not in the store");
     // B takes over after the lease ran out (token 2), restores, writes
-    // nothing to this file and stops cleanly: the lease object is deleted.
+    // nothing to this file and stops cleanly. v4: a stop releases nothing, the
+    // lease object stays and runs out.
     let mut fb = Fs::default();
     fb.clock.set(40_000);
     let wb = writer(&mut lease, "b", 40_000);
-    assert_eq!(wb.generation(), 2);
+    assert_eq!(wb.token(), 2);
     let rb = Replica::prepare(&mut fb, &mut bucket, wb, config(), at(40_000), |b, name| {
         verify(heap, b, name)
     })
     .unwrap();
     assert_eq!(rb.status().reason, Reason::Restored);
-    rb.release(&mut lease).unwrap();
-    // B opens again: the token starts over at 1, A's token.
+    drop(rb);
+    // B opens again: v4, the token goes on (it used to start over at 1, A's token).
     let mut fb = fb.cold();
     fb.clock.set(80_000);
     let wb = writer(&mut lease, "b", 80_000);
-    assert_eq!(
-        wb.generation(),
-        1,
-        "the fencing token restarts after a release"
-    );
+    assert_eq!(wb.token(), 3, "the fencing token never restarts");
     let mut rb = Replica::prepare(&mut fb, &mut bucket, wb, config(), at(80_000), |_, _| {
         panic!("B's own volume")
     })
     .unwrap();
     sql(&rb, &mut fb, heap, c"INSERT INTO item(value) VALUES('b3')");
     fb.clock.set(81_000);
-    assert!(rb.sync(&mut fb, &mut bucket, at(81_000)).unwrap().published);
+    assert!(
+        support::sync(&mut rb, &mut fb, &mut bucket, at(81_000))
+            .unwrap()
+            .published
+    );
     assert_eq!(rb.marker().sequence, 3);
-    rb.release(&mut lease).unwrap();
+    drop(rb);
     let before = tip(&mut bucket);
     assert_eq!(before.1, 3);
     // A returns on its old volume, with a3 that never reached the store.
     fa.clock.set(120_000);
     let wa = writer(&mut lease, "a", 120_000);
-    let result = Replica::prepare(&mut fa, &mut bucket, wa, config(), at(120_000), |_, _| {
-        panic!("no restore over A's own work")
-    });
-    match result {
-        Err(e) => assert_eq!(e, Error::ForeignAhead),
-        Ok(r) => panic!(
-            "A opened with {:?} over B's confirmed sequence 3: its next snapshot replaces `current` and B's row is gone",
-            r.status().reason
-        ),
-    }
+    // v4 (Derek, 12 Dec 2026): there is no `ForeignAhead` any more. The store
+    // wins: A's volume is restored from B's state and A's own unpublished row
+    // is dropped (loss of the latest writes is accepted). What must hold is
+    // that B's confirmed commit is never replaced by A's old volume.
+    assert_eq!(wa.token(), 4);
+    let ra = Replica::prepare(
+        &mut fa,
+        &mut bucket,
+        wa,
+        config(),
+        at(120_000),
+        |b, name| verify(heap, b, name),
+    )
+    .unwrap();
+    assert_eq!(ra.status().reason, Reason::Restored);
     assert_eq!(tip(&mut bucket), before, "B's sequence 3 stays current");
+    let mut vfs = ra.vfs(&mut fa).unwrap();
+    // SAFETY: one SQLite test in this binary; every engine closes before the next.
+    let mut engine = unsafe { Engine::initialize(heap, &mut vfs) }.unwrap();
+    let mut db = engine.open(c"db").unwrap();
+    let mut q = db
+        .prepare(c"SELECT group_concat(value, ',') FROM (SELECT value FROM item ORDER BY id)")
+        .unwrap();
+    assert!(q.step().unwrap());
+    assert_eq!(q.column(0).unwrap(), Value::Text("a1,a2,b3"));
 }

@@ -22,7 +22,7 @@ use replica_core::{
     prepare::Reason,
     replication,
     time::Time,
-    writer::{MemBackend, Role, Writer, claim},
+    writer::{MemBackend, Right, Role, claim},
 };
 use replica_sqlite::{Engine, Storage, Value};
 use std::ffi::CStr;
@@ -35,13 +35,12 @@ fn at(ms: i64) -> Time {
 }
 fn config() -> Config {
     let mut config = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
-    config.background_maintenance = true;
     config.interval = 1;
     config
 }
-fn writer(lease: &mut MemBackend, node: &str, t: i64) -> Writer {
+fn writer(lease: &mut MemBackend, node: &str, t: i64) -> Right {
     match claim(&mut Fs::default(), lease, node, TTL, at(t)).unwrap() {
-        Role::Writer(w) => w,
+        Role::Writer(w) => w.right(),
         Role::Reader { leader } => panic!("lezer, leider {leader:?}"),
     }
 }
@@ -99,7 +98,7 @@ fn a_publishes(heap: &mut [u64], bucket: &mut Bucket, lease: &mut MemBackend) ->
     ] {
         sql(&ra, &mut fa, heap, insert);
         fa.clock.set(t);
-        assert!(ra.sync(&mut fa, bucket, at(t)).unwrap().published);
+        assert!(support::sync(&mut ra, &mut fa, bucket, at(t)).unwrap().published);
     }
     assert_eq!(ra.marker().sequence, 2);
     assert_eq!(ra.marker().lease, 1);
@@ -119,8 +118,9 @@ fn a_then_b(
         sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a3')");
         drop(ra);
     } else {
-        // Een nette stop: alles gepubliceerd, de lease vrij.
-        ra.release(lease).unwrap();
+        // Een nette stop: alles gepubliceerd; the right revoked, the lease
+        // left to expire.
+        ra.right().revoke();
     }
     let mut fb = Fs::default();
     fb.clock.set(40_000);
@@ -136,9 +136,14 @@ fn a_then_b(
     assert_eq!(rb.status().reason, Reason::Restored);
     sql(&rb, &mut fb, heap, c"INSERT INTO item(value) VALUES('b3')");
     fb.clock.set(41_000);
-    assert!(rb.sync(&mut fb, bucket, at(41_000)).unwrap().published);
+    assert!(
+        support::sync(&mut rb, &mut fb, bucket, at(41_000))
+            .unwrap()
+            .published
+    );
     assert_eq!(rb.marker().sequence, 3);
-    rb.release(lease).unwrap();
+    // B stops; its lease (claimed at 40 s) expires at 70 s.
+    rb.right().revoke();
     fa.cold()
 }
 #[test]
@@ -154,13 +159,13 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
         let mut fa = a_then_b(heap, &mut bucket, &mut lease, false);
         let before = tip(&mut bucket);
         assert_eq!(before.1, 3);
-        fa.clock.set(50_000);
+        fa.clock.set(80_000);
         let ra = Replica::prepare(
             &mut fa,
             &mut bucket,
-            writer(&mut lease, "a", 50_000),
+            writer(&mut lease, "a", 80_000),
             config(),
-            at(50_000),
+            at(80_000),
             |b, name| verify(heap, b, name),
         )
         .unwrap();
@@ -181,13 +186,13 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
         let before = tip(&mut bucket);
         let files = fa.stable.clone();
         let objects = bucket.data.clone();
-        fa.clock.set(70_000);
+        fa.clock.set(80_000);
         let result = Replica::prepare(
             &mut fa,
             &mut bucket,
-            writer(&mut lease, "a", 70_000),
+            writer(&mut lease, "a", 80_000),
             config(),
-            at(70_000),
+            at(80_000),
             |_, _| panic!("geen herstel over eigen werk heen"),
         );
         match result {
@@ -207,7 +212,7 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
         let mut bucket = Bucket::default();
         let mut lease = MemBackend::new();
         let (ra, fa) = a_publishes(heap, &mut bucket, &mut lease);
-        ra.release(&mut lease).unwrap();
+        ra.right().revoke();
         let before = tip(&mut bucket);
         let mut fa = fa.cold();
         fa.clock.set(50_000);
@@ -224,9 +229,13 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
         assert_eq!(tip(&mut bucket), before);
         sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a3')");
         fa.clock.set(51_000);
-        assert!(ra.sync(&mut fa, &mut bucket, at(51_000)).unwrap().published);
+        assert!(
+            support::sync(&mut ra, &mut fa, &mut bucket, at(51_000))
+                .unwrap()
+                .published
+        );
         assert_eq!(tip(&mut bucket), (before.0, 3));
-        assert_eq!(ra.marker().lease, ra.writer().generation());
+        assert_eq!(ra.marker().lease, ra.right().token());
     });
     // Een crash midden in een publicatie: het manifest van a3 landde, het
     // antwoord niet. De marker blijft onzeker met ons token; na de herstart
@@ -241,7 +250,7 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
         // Ook de controle-GET na de PUT faalt: de uitkomst blijft onbekend.
         bucket.get_error = Some(StoreError::Transport);
         assert_eq!(
-            ra.sync(&mut fa, &mut bucket, at(3_000)).err(),
+            support::sync(&mut ra, &mut fa, &mut bucket, at(3_000)).err(),
             Some(Error::Object(StoreError::Transport))
         );
         bucket.get_error = None;
@@ -266,7 +275,11 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
         .unwrap();
         assert_eq!(ra.status().reason, Reason::NewSnapshot);
         fa.clock.set(71_000);
-        assert!(ra.sync(&mut fa, &mut bucket, at(71_000)).unwrap().published);
+        assert!(
+            support::sync(&mut ra, &mut fa, &mut bucket, at(71_000))
+                .unwrap()
+                .published
+        );
         let (current, _) = tip(&mut bucket);
         assert_eq!(current, ra.marker().generation);
         assert_eq!(

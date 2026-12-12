@@ -26,7 +26,6 @@ fn at(ms: i64) -> Time {
 }
 fn config() -> Config {
     let mut config = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
-    config.background_maintenance = true;
     config.interval = 1;
     config
 }
@@ -108,7 +107,11 @@ fn a_crash_between_restore_and_marker_does_not_close_the_database_for_good() {
         c"CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO item(value) VALUES('a1')",
     );
     fa.clock.set(1_000);
-    assert!(ra.sync(&mut fa, &mut bucket, at(1_000)).unwrap().published);
+    assert!(
+        support::sync(&mut ra, &mut fa, &mut bucket, at(1_000))
+            .unwrap()
+            .published
+    );
     drop(ra);
     // B restores it; power fails after the copy, before the marker.
     let mut fb = Fs::default();

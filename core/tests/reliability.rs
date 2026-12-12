@@ -131,9 +131,7 @@ fn every_local_and_remote_publication_fault_preserves_committed_sql() {
     // Snapshot, increment en generatievernieuwing krijgen dezelfde foutmatrix.
     for phase in 0..3 {
         if phase != 0 {
-            owner
-                .sync(&mut source, &mut bucket, at(phase * 10))
-                .unwrap();
+            support::sync(&mut owner, &mut source, &mut bucket, at(phase * 10)).unwrap();
             sql(
                 &mut owner,
                 &mut source,
@@ -147,9 +145,13 @@ fn every_local_and_remote_publication_fault_preserves_committed_sql() {
         let mut baseline = prepare(&mut baseline_fs, &mut baseline_store, &mut heap, clock);
         let local_start = baseline_fs.ops;
         let remote_start = baseline_store.calls.len();
-        baseline
-            .sync(&mut baseline_fs, &mut baseline_store, at(clock + 1))
-            .unwrap();
+        support::sync(
+            &mut baseline,
+            &mut baseline_fs,
+            &mut baseline_store,
+            at(clock + 1),
+        )
+        .unwrap();
         let local_steps = baseline_fs.ops - local_start;
         let remote_steps = baseline_store.calls.len() - remote_start;
         assert!(
@@ -174,7 +176,7 @@ fn every_local_and_remote_publication_fault_preserves_committed_sql() {
                         } else {
                             fs.fail = Some((fs.ops + step, after));
                         }
-                        let _ = r.sync(&mut fs, &mut store, at(clock + 1));
+                        let _ = support::sync(&mut r, &mut fs, &mut store, at(clock + 1));
                         fs.fail = None;
                         store.fault = None;
                         if restart {
@@ -183,12 +185,12 @@ fn every_local_and_remote_publication_fault_preserves_committed_sql() {
                         }
                         // Een fout kan een nieuwe snapshot plannen. Hoogstens
                         // één volgende beurt voor de expliciete herstelbeslissing.
-                        let retry = r.sync(&mut fs, &mut store, at(clock + 3));
+                        let retry = support::sync(&mut r, &mut fs, &mut store, at(clock + 3));
                         if matches!(
                             retry,
                             Err(Error::State | Error::ForeignWrite | Error::Gap | Error::Corrupt)
                         ) {
-                            r.sync(&mut fs, &mut store, at(clock + 4)).unwrap();
+                            support::sync(&mut r, &mut fs, &mut store, at(clock + 4)).unwrap();
                         } else {
                             retry.unwrap_or_else(|e| panic!("phase={phase} remote={remote} step={step} after={after} restart={restart}: {e:?}"));
                         }
