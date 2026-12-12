@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "3.2.7"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.7#b7b92cf418cfaa8daf82c3bb71801ccf1129e9c0"
+version = "3.3.2"
+source = "git+https://github.com/hop-os/HopOS.git?tag=v3.3.2#668e1ad3e5a4981145a2b59ca3da847e48ad1634"
 dependencies = [
  "bounded",
  "dev",
@@ -14,8 +14,8 @@ dependencies = [
 
 [[package]]
 name = "applib"
-version = "3.2.7"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.7#b7b92cf418cfaa8daf82c3bb71801ccf1129e9c0"
+version = "3.3.2"
+source = "git+https://github.com/hop-os/HopOS.git?tag=v3.3.2#668e1ad3e5a4981145a2b59ca3da847e48ad1634"
 dependencies = [
  "abi",
  "bounded",
@@ -30,13 +30,13 @@ dependencies = [
 
 [[package]]
 name = "bounded"
-version = "3.2.7"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.7#b7b92cf418cfaa8daf82c3bb71801ccf1129e9c0"
+version = "3.3.2"
+source = "git+https://github.com/hop-os/HopOS.git?tag=v3.3.2#668e1ad3e5a4981145a2b59ca3da847e48ad1634"
 
 [[package]]
 name = "dev"
-version = "3.2.7"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.7#b7b92cf418cfaa8daf82c3bb71801ccf1129e9c0"
+version = "3.3.2"
+source = "git+https://github.com/hop-os/HopOS.git?tag=v3.3.2#668e1ad3e5a4981145a2b59ca3da847e48ad1634"
 
 [[package]]
 name = "discovery"
@@ -48,8 +48,8 @@ dependencies = [
 
 [[package]]
 name = "executor"
-version = "3.2.7"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.7#b7b92cf418cfaa8daf82c3bb71801ccf1129e9c0"
+version = "3.3.2"
+source = "git+https://github.com/hop-os/HopOS.git?tag=v3.3.2#668e1ad3e5a4981145a2b59ca3da847e48ad1634"
 dependencies = [
  "dev",
  "sync",
@@ -57,8 +57,8 @@ dependencies = [
 
 [[package]]
 name = "heap"
-version = "3.2.7"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.7#b7b92cf418cfaa8daf82c3bb71801ccf1129e9c0"
+version = "3.3.2"
+source = "git+https://github.com/hop-os/HopOS.git?tag=v3.3.2#668e1ad3e5a4981145a2b59ca3da847e48ad1634"
 
 [[package]]
 name = "leancrypto"
@@ -111,15 +111,15 @@ dependencies = [
 
 [[package]]
 name = "netdev"
-version = "3.2.7"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.7#b7b92cf418cfaa8daf82c3bb71801ccf1129e9c0"
+version = "3.3.2"
+source = "git+https://github.com/hop-os/HopOS.git?tag=v3.3.2#668e1ad3e5a4981145a2b59ca3da847e48ad1634"
 dependencies = [
  "sync",
 ]
 
 [[package]]
 name = "replica-core"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "discovery",
  "leancrypto",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "replica-hopos"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "applib",
  "leanhttp",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "replica-s3"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "leans3",
  "replica-core",
@@ -155,14 +155,14 @@ dependencies = [
 
 [[package]]
 name = "replica-sqlite"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "replica-sqlite",
 ]
 
 [[package]]
 name = "replica-sqlite-bench"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "applib",
  "replica-hopos",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "replica-sqlite-persist"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "applib",
  "replica-core",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "replica-sqlite-smoke"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "applib",
  "replica-sqlite",
@@ -189,8 +189,8 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "3.2.7"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.7#b7b92cf418cfaa8daf82c3bb71801ccf1129e9c0"
+version = "3.3.2"
+source = "git+https://github.com/hop-os/HopOS.git?tag=v3.3.2#668e1ad3e5a4981145a2b59ca3da847e48ad1634"
 dependencies = [
  "bounded",
 ]

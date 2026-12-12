@@ -278,7 +278,7 @@ replica, by explicit configuration (the server's seeder, Spin).
   are not counted.
 - **The install is a rename, not a copy.** `Storage::rename(from, to)`
   replaces `to` in one step and is durable on return (host: `rename(2)` and
-  an `fsync` of the directory; HopFS: `OP_RENAME` and a sync, HopOS 3.2.7).
+  an `fsync` of the directory; HopFS: `OP_RENAME` and a sync, HopOS 3.3.1 and later).
   It protects guarantee 2 on the local side: a restore never leaves half a
   database, and a 32 GB tenant is written once, not twice. The intent stays
   for what lies beside the file: the old marker and journal go before the
@@ -428,8 +428,8 @@ What v4 removed, one line each:
 
 ## Pending in code
 
-Nothing. `Storage::rename` on HopOS uses HopOS v3.2.7 (`OP_RENAME`); a node
-runs a kernel with `OP_RENAME` (3.2.7 or 3.3.1 and later) before this replica.
+Nothing. `Storage::rename` on HopOS uses HopOS v3.3.2 (`OP_RENAME`); a node
+runs a kernel with `OP_RENAME` (HopOS 3.3.1 and later) before this replica.
 
 The code on `lean-v4-fix2` (12-12-2026, after the second
 review) is the scope above. What the two review rounds landed:
