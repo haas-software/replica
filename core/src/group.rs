@@ -481,6 +481,10 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
         let valid = self.phase() != Phase::Unconfirmed;
         let mut files = self.files.borrow_mut();
         for f in files.iter_mut() {
+            if self.publications.is_held(&f.name) {
+                // Een toets houdt hem tegen: niets ervan bereikt de store.
+                continue;
+            }
             match f.flight.as_ref().map(|s| s.borrow_mut().take()) {
                 // Onderweg.
                 Some(None) => continue,

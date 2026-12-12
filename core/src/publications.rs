@@ -20,6 +20,10 @@
 //! laatst gepubliceerde capture. Een wachter onthoudt [`Publications::begun`]
 //! en wacht tot `count` er voorbij is; zelf tellen hoeft (en kan) niemand.
 //! De host deelt dit (een `Rc`) met wie wacht, op dezelfde stack.
+//!
+//! Een toets kan databases tegenhouden ([`Publications::hold`]): de groep
+//! publiceert er dan niets van, ook niet bij het sluiten, alsof het proces
+//! ervoor stopte.
 use alloc::{string::String, vec::Vec};
 use core::cell::RefCell;
 /// De publicaties van de databases van één eigenaar.
@@ -27,6 +31,7 @@ use core::cell::RefCell;
 pub struct Publications {
     /// Per database: begonnen captures en het nummer van de laatst gepubliceerde.
     counts: RefCell<Vec<(String, Counts)>>,
+    held: RefCell<Vec<String>>,
 }
 /// De captures van één database.
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,6 +82,18 @@ impl Publications {
             c.published = c.published.max(confirmed);
         });
     }
+    /// Houdt `file` tegen (`*`: elke database) of laat hem weer gaan.
+    pub fn hold(&self, file: &str, on: bool) {
+        let mut held = self.held.borrow_mut();
+        held.retain(|f| f != file);
+        if on {
+            held.push(String::from(file));
+        }
+    }
+    /// Wordt `file` tegengehouden?
+    pub fn is_held(&self, file: &str) -> bool {
+        self.held.borrow().iter().any(|f| f == file || f == "*")
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -90,5 +107,17 @@ mod tests {
         p.record("main.db", 1, 0);
         assert_eq!((p.begun("main.db"), p.count("main.db")), (2, 1));
         assert_eq!(p.count("2026.db"), 0);
+    }
+    #[test]
+    fn held_files_and_the_wildcard() {
+        let p = Publications::new();
+        assert!(!p.is_held("main.db"));
+        p.hold("main.db", true);
+        assert!(p.is_held("main.db") && !p.is_held("2026.db"));
+        p.hold("*", true);
+        assert!(p.is_held("2026.db"));
+        p.hold("*", false);
+        p.hold("main.db", false);
+        assert!(!p.is_held("main.db"));
     }
 }
