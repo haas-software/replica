@@ -252,7 +252,7 @@ The five rules of `prepare::reconcile`, in an open job or a year job:
 3. the tip is our pending manifest: acknowledge and continue;
 4. the store is empty, damaged, or behind us in our own generation: a new
    snapshot from local;
-5. otherwise the store wins: restore, and report the dropped local pages.
+5. otherwise the store wins: restore, and say that the local copy goes.
 
 One restore, one mode: `restore::Restore` (begin, step, finish) always
 writes a scratch file; `verify`, then `install` copies it over the
