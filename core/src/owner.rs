@@ -379,17 +379,20 @@ pub struct Tracker {
     closed: Rc<Cell<bool>>,
 }
 impl Tracker {
-    /// De getrackte VFS over `b`, met dezelfde controles als [`Replica::vfs`].
+    /// De getrackte VFS over `b`. Lezen mag altijd; het schrijfrecht wordt
+    /// aan het begin van elke transactie getoetst (zie [`Vfs`]).
     pub fn vfs<'a, B: Storage>(&self, b: &'a mut B) -> Result<Vfs<'a, B>> {
         if self.closed.get() {
             return Err(Error::State);
         }
-        let deadline = fence(&self.writer, b)?;
         Ok(Vfs {
+            journal_name: self.path.suffix("-journal")?,
             tracker: self.clone(),
             storage: b,
             main: None,
-            deadline,
+            journal: None,
+            writing: false,
+            deadline: i64::MIN,
         })
     }
     /// Het canonieke pad van de database in deze opslag.
@@ -457,13 +460,35 @@ impl<B: Storage, S> Fence<B, S> for Leased<'_, S> {
 /// SQLITE_BUSY: de gedeelde staat is geleend (zie het rustprotocol).
 const BUSY: replica_sqlite::Error = replica_sqlite::Error { code: 5 };
 /// De getrackte VFS van één verbinding. Leent de eigenaar niet: per callback
-/// leent hij de gedeelde staat (zie het rustprotocol), en de deadline van de
-/// lease leest hij telkens opnieuw, zodat een vernieuwing ook een verbinding
-/// die al uren openstaat laat doorschrijven.
+/// leent hij de gedeelde staat (zie het rustprotocol).
+///
+/// # Het schrijfrecht: alleen aan het begin van een transactie
+///
+/// De lease wordt getoetst bij de eerste journal-write van een transactie
+/// (de journalheader, vóór SQLite één databasepagina schrijft), nooit
+/// middenin. Is de eigenaar dan dicht, de lease verloren of de
+/// schrijfdeadline voorbij, dan is die write `SQLITE_READONLY` en is er niets
+/// veranderd. Een transactie die loopt, maakt altijd af of rolt lokaal terug:
+/// een weigering halverwege liet SQLite met een half geschreven database en
+/// een journal dat hij niet meer mocht afmaken (11-12-2026, review van
+/// v3.2.9). Het lokale bestand is de primaire kopie; wat na de deadline nog
+/// lokaal gecommit wordt, publiceert alleen wie de lease dan houdt.
+///
+/// Het einde van een transactie is de genulde journalheader (EXCLUSIVE), een
+/// journal van nul bytes (TRUNCATE) of een gesloten of verwijderd journal
+/// (DELETE). Een databasewrite zonder open journal (een journalmodus zonder
+/// bestand) telt zelf als begin. Het terugspelen van een heet journal bij het
+/// openen is geen begin: dat is de lokale rollback van een transactie die al
+/// liep.
 pub struct Vfs<'a, B: Storage> {
     tracker: Tracker,
     storage: &'a mut B,
     main: Option<FileId>,
+    /// `<pad>-journal`: het rollbackjournal van de database.
+    journal_name: Name,
+    journal: Option<FileId>,
+    /// Een transactie loopt: haar begin is getoetst, de rest gaat door.
+    writing: bool,
     /// De laatst gelezen deadline: geldt ook als de leasetaak de lease net
     /// vernieuwt (en dus leent); een vernieuwing schuift hem alleen op.
     deadline: i64,
@@ -477,8 +502,9 @@ impl<'a, B: Storage> Vfs<'a, B> {
     }
 }
 impl<B: Storage> Vfs<'_, B> {
-    /// Dicht of verloren: geen write meer. Anders de actuele deadline.
-    fn deadline(&mut self) -> replica_sqlite::Result<i64> {
+    /// Mag er nu een transactie beginnen? Dicht, verloren of voorbij de
+    /// schrijfdeadline: `SQLITE_READONLY`.
+    fn gate(&mut self) -> replica_sqlite::Result {
         if self.tracker.closed.get() {
             return Err(replica_sqlite::Error::READONLY);
         }
@@ -488,7 +514,30 @@ impl<B: Storage> Vfs<'_, B> {
             }
             self.deadline = i64::try_from(w.deadline()).unwrap_or(i64::MAX);
         }
-        Ok(self.deadline)
+        if self.storage.unix_millis()? >= self.deadline {
+            return Err(replica_sqlite::Error::READONLY);
+        }
+        Ok(())
+    }
+    /// Een write of truncate van `file`: het begin van een transactie wordt
+    /// getoetst, haar einde genoteerd (zie de typedocs). `ends`: deze call
+    /// maakt het journal leeg.
+    fn change(&mut self, file: FileId, ends: bool) -> replica_sqlite::Result {
+        if self.journal == Some(file) {
+            if ends {
+                self.writing = false;
+                return Ok(());
+            }
+        } else if self.main != Some(file) || self.journal.is_some() {
+            // Een tijdelijk bestand, of de database onder een open journal:
+            // binnen een transactie, of de rollback van een heet journal.
+            return Ok(());
+        }
+        if !self.writing {
+            self.gate()?;
+            self.writing = true;
+        }
+        Ok(())
     }
     /// Eén callback via de tracking-VFS, met de staat geleend voor precies
     /// deze callback.
@@ -496,14 +545,10 @@ impl<B: Storage> Vfs<'_, B> {
         &mut self,
         f: impl FnOnce(&mut Tracked<'_, B, LocalMarker>) -> replica_sqlite::Result<R>,
     ) -> replica_sqlite::Result<R> {
-        let deadline = self.deadline()?;
         let state = Rc::clone(&self.tracker.state);
         let mut guard = state.try_borrow_mut().map_err(|_| BUSY)?;
         let st = &mut *guard;
-        let mut tracked = st
-            .tracking
-            .wrap(&mut *self.storage, &mut st.marker)
-            .until(deadline);
+        let mut tracked = st.tracking.wrap(&mut *self.storage, &mut st.marker);
         tracked.main = self.main;
         let result = f(&mut tracked);
         self.main = tracked.main;
@@ -517,7 +562,11 @@ impl<B: Storage> Storage for Vfs<'_, B> {
     fn open(&mut self, name: &CStr, flags: OpenFlags) -> replica_sqlite::Result<FileId> {
         let main = name == self.tracker.path.cstr().map_err(sqlite_error)?;
         if !main {
-            return self.storage.open(name, flags);
+            let id = self.storage.open(name, flags)?;
+            if name == self.journal_name.cstr().map_err(sqlite_error)? {
+                self.journal = Some(id);
+            }
+            return Ok(id);
         }
         self.tracked(|t| t.open(name, flags))
     }
@@ -525,15 +574,23 @@ impl<B: Storage> Storage for Vfs<'_, B> {
         if self.main == Some(file) {
             self.main = None;
         }
+        if self.journal == Some(file) {
+            self.journal = None;
+            self.writing = false;
+        }
         self.storage.close(file)
     }
     fn read(&mut self, file: FileId, offset: u64, dst: &mut [u8]) -> replica_sqlite::Result<usize> {
         self.storage.read(file, offset, dst)
     }
     fn write(&mut self, file: FileId, offset: u64, src: &[u8]) -> replica_sqlite::Result {
+        // De genulde header op offset 0 sluit een transactie af; een echte
+        // header begint met de magic van het journal, nooit met nul.
+        self.change(file, offset == 0 && src.first() == Some(&0))?;
         self.tracked(|t| t.write(file, offset, src))
     }
     fn truncate(&mut self, file: FileId, size: u64) -> replica_sqlite::Result {
+        self.change(file, size == 0)?;
         self.tracked(|t| t.truncate(file, size))
     }
     fn sync(&mut self, file: FileId, flags: i32) -> replica_sqlite::Result {
@@ -543,6 +600,9 @@ impl<B: Storage> Storage for Vfs<'_, B> {
         self.storage.size(file)
     }
     fn remove(&mut self, name: &CStr, dir: bool) -> replica_sqlite::Result {
+        if name == self.journal_name.cstr().map_err(sqlite_error)? {
+            self.writing = false;
+        }
         self.tracked(|t| t.remove(name, dir))
     }
     fn exists(&mut self, name: &CStr) -> replica_sqlite::Result<bool> {

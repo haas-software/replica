@@ -327,7 +327,8 @@ fn owner_refuses_sql_and_publication_after_the_deadline() {
         let e = db.execute(c"INSERT INTO item VALUES(2)").unwrap_err();
         assert_eq!(e.code & 0xff, replica_sqlite::Error::READONLY.code);
     }
-    assert_eq!(r.vfs(&mut fs).err(), Some(Error::LeaseLost));
+    // Een VFS maken is geen write: lezen mag altijd.
+    assert!(r.vfs(&mut fs).is_ok());
     assert_eq!(
         r.sync(&mut fs, &mut bucket, at(20_000)).err(),
         Some(Error::LeaseLost)
@@ -341,6 +342,56 @@ fn owner_refuses_sql_and_publication_after_the_deadline() {
     // Verlies is blijvend: de eigenaar gaat dicht.
     assert_eq!(r.renew(&mut lease, at(30_000)), Err(Error::LeaseLost));
     assert_eq!(r.vfs(&mut fs).err(), Some(Error::State));
+}
+/// De lease wordt alleen aan het begin van een transactie getoetst: een
+/// transactie die vóór de deadline begon, commit erna, en SQLite kan een
+/// transactie die loopt altijd terugrollen. Pas de volgende wordt geweigerd,
+/// bij haar eerste journal-write, vóór er iets veranderde.
+#[test]
+fn a_transaction_in_flight_finishes_after_the_deadline() {
+    let _sqlite = SQLITE.lock().unwrap();
+    let mut fs = Fs::default();
+    let mut bucket = Bucket::default();
+    let mut lease = MemBackend::new();
+    let mut heap = vec![0u64; 512 * 1024];
+    let w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0)).unwrap());
+    let r = Replica::prepare(&mut fs, &mut bucket, w, config(), at(0), |_, _| {
+        panic!("leeg: geen restore")
+    })
+    .unwrap();
+    let clock = fs.clock.clone();
+    let mut vfs = r.vfs(&mut fs).unwrap();
+    // SAFETY: Eén engine tegelijk in deze toets; hij sluit aan het eind van de scope.
+    let mut engine = unsafe { Engine::initialize(&mut heap, &mut vfs) }.unwrap();
+    let mut db = engine.open(c"db").unwrap();
+    db.execute(c"PRAGMA locking_mode=EXCLUSIVE; CREATE TABLE item(v INTEGER)")
+        .unwrap();
+    let count = |db: &mut replica_sqlite::Connection<'_, '_, _>| {
+        let mut s = db.prepare(c"SELECT count(*) FROM item").unwrap();
+        assert!(s.step().unwrap());
+        match s.column(0).unwrap() {
+            replica_sqlite::Value::Integer(n) => n,
+            other => panic!("{other:?}"),
+        }
+    };
+    // Begonnen vóór de deadline, gecommit erna: de commit slaagt.
+    db.execute(c"BEGIN; INSERT INTO item VALUES(1)").unwrap();
+    clock.set(20_000);
+    db.execute(c"INSERT INTO item VALUES(2); COMMIT").unwrap();
+    assert_eq!(count(&mut db), 2);
+    // De volgende transactie begint na de deadline: geweigerd, niets veranderd.
+    let e = db.execute(c"INSERT INTO item VALUES(3)").unwrap_err();
+    assert_eq!(e.code & 0xff, replica_sqlite::Error::READONLY.code);
+    assert_eq!(count(&mut db), 2);
+    // Een transactie die loopt als de deadline verstrijkt, rolt ook terug.
+    clock.set(0);
+    db.execute(c"BEGIN; INSERT INTO item VALUES(4)").unwrap();
+    clock.set(20_000);
+    db.execute(c"ROLLBACK").unwrap();
+    assert_eq!(count(&mut db), 2);
+    let mut s = db.prepare(c"PRAGMA integrity_check").unwrap();
+    assert!(s.step().unwrap());
+    assert_eq!(s.column(0).unwrap(), replica_sqlite::Value::Text("ok"));
 }
 #[test]
 fn reader_storage_refuses_every_write() {

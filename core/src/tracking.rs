@@ -399,7 +399,6 @@ impl Tracking {
             storage: b,
             marker,
             main: None,
-            deadline: None,
         }
     }
     fn learn(&mut self, bytes: &[u8]) -> Result {
@@ -437,6 +436,10 @@ impl Tracking {
     }
 }
 /// Geleende VFS-adapter. SQLite's journal gaat gewoon door de onderliggende VFS.
+///
+/// De adapter weigert zelf niets om de lease: wie er een schrijfrecht boven
+/// legt, toetst dat aan het begin van een transactie (`owner::Vfs`). Een
+/// transactie die loopt, maakt hier altijd af of rolt terug.
 pub struct Tracked<'a, B: Storage, M: CleanMarker<B>> {
     tracking: &'a mut Tracking,
     storage: &'a mut B,
@@ -444,7 +447,6 @@ pub struct Tracked<'a, B: Storage, M: CleanMarker<B>> {
     /// Het handvat van de database zelf; `owner::Vfs` bewaart het tussen
     /// twee callbacks, omdat zij per callback een nieuwe lening maakt.
     pub(crate) main: Option<FileId>,
-    deadline: Option<i64>,
 }
 pub(crate) fn sqlite_error(e: Error) -> replica_sqlite::Error {
     match e {
@@ -458,21 +460,6 @@ pub(crate) fn sqlite_error(e: Error) -> replica_sqlite::Error {
     }
 }
 impl<B: Storage, M: CleanMarker<B>> Tracked<'_, B, M> {
-    /// Vanaf `deadline` (Unix-milliseconden op de klok van de opslag) weigert
-    /// deze VFS iedere write met `SQLITE_READONLY`: de schrijverlease is dan
-    /// niet meer bevestigd.
-    pub fn until(mut self, deadline: i64) -> Self {
-        self.deadline = Some(deadline);
-        self
-    }
-    fn fenced(&mut self) -> replica_sqlite::Result {
-        match self.deadline {
-            Some(deadline) if self.storage.unix_millis()? >= deadline => {
-                Err(replica_sqlite::Error::READONLY)
-            }
-            _ => Ok(()),
-        }
-    }
     fn unclean(&mut self) -> Result {
         if self.tracking.clean {
             self.marker.invalidate(self.storage)?;
@@ -523,7 +510,6 @@ impl<B: Storage, M: CleanMarker<B>> Storage for Tracked<'_, B, M> {
         self.storage.read(file, offset, dst)
     }
     fn write(&mut self, file: FileId, offset: u64, src: &[u8]) -> replica_sqlite::Result {
-        self.fenced()?;
         if self.main == Some(file) && !src.is_empty() {
             self.unclean().map_err(sqlite_error)?;
             if offset == 0 {
@@ -540,7 +526,6 @@ impl<B: Storage, M: CleanMarker<B>> Storage for Tracked<'_, B, M> {
         self.storage.write(file, offset, src)
     }
     fn truncate(&mut self, file: FileId, size: u64) -> replica_sqlite::Result {
-        self.fenced()?;
         if self.main == Some(file) {
             self.unclean().map_err(sqlite_error)?;
             self.tracking.dirty.add(1).map_err(sqlite_error)?;
@@ -553,7 +538,6 @@ impl<B: Storage, M: CleanMarker<B>> Storage for Tracked<'_, B, M> {
         self.storage.truncate(file, size)
     }
     fn sync(&mut self, file: FileId, flags: i32) -> replica_sqlite::Result {
-        self.fenced()?;
         if self.main == Some(file) {
             self.tracking
                 .journal
@@ -566,7 +550,6 @@ impl<B: Storage, M: CleanMarker<B>> Storage for Tracked<'_, B, M> {
         self.storage.size(file)
     }
     fn remove(&mut self, name: &CStr, dir: bool) -> replica_sqlite::Result {
-        self.fenced()?;
         // Een database verwijderen vereist eerst de volledige eigenaar stoppen.
         // SQLite verwijdert hier alleen journals en tijdelijke bestanden.
         if name == self.tracking.path.cstr().map_err(sqlite_error)? {
