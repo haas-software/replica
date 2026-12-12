@@ -40,7 +40,7 @@
 //! # Het lokale token
 //!
 //! Een volume onthoudt de generatie van zijn laatste schrijversleven
-//! ([`take_over`]). Is de generatie die een nieuwe claim in de store aantrof
+//! ([`take_over`], [`settled`]). Is de generatie die een nieuwe claim in de store aantrof
 //! gelijk aan dat token, dan heeft niemand anders de lease gehad: alle lokale
 //! bestanden zijn de waarheid, en openen vraagt de store niets.
 use crate::{Error, Result, local, local::Name, object::StoreError, string};
@@ -323,14 +323,20 @@ impl Lease {
 }
 /// Het bestand met het lokale token van een volume (naast de databases).
 const TOKEN: &str = "replica-token";
-/// Neemt het volume in gebruik onder `lease`: zegt of dit leven aansluit op
-/// het vorige leven van dit volume (de generatie die de claim aantrof is het
-/// lokale token: niemand anders had de lease ertussen), en legt het nieuwe
-/// token duurzaam vast. Roep dit na [`claim`], vóór de eerste write.
+/// Zegt of dit leven aansluit op het vorige leven van dit volume: de
+/// generatie die de claim aantrof is het lokale token, dus niemand anders had
+/// de lease ertussen. Roep dit na [`claim`], vóór de eerste write.
 ///
-/// `true`: elk lokaal bestand is de waarheid, openen vraagt de store niets.
+/// `true`: elk lokaal bestand is de waarheid, openen vraagt de store niets;
+/// het nieuwe token staat meteen duurzaam vast.
+///
 /// `false` (een ander had de lease, een leeg volume, of een token dat niet
-/// te lezen is): elk bestand wordt eerst met de store vergeleken.
+/// te lezen is): elk lokaal bestand wordt eerst met de store vergeleken, en
+/// het token blijft zoals het was tot de host [`settled`] aanroept. Schreef
+/// dit het nieuwe token meteen, dan gold een bestand dat in dit leven nooit
+/// vergeleken werd (een crash, een jaar dat niemand opende) in het volgende
+/// leven ten onrechte als de waarheid, en verving zijn volgende manifest dat
+/// van de andere schrijver (12-12-2026).
 pub fn take_over<B: Storage>(b: &mut B, lease: &Lease) -> Result<bool> {
     let name = Name::new(TOKEN)?;
     let local = if b.exists(name.cstr()?)? {
@@ -341,8 +347,18 @@ pub fn take_over<B: Storage>(b: &mut B, lease: &Lease) -> Result<bool> {
         None
     };
     let continuous = local.is_some_and(|t| t != 0) && local == lease.previous();
-    local::write(b, &name, format!("{}", lease.generation()).as_bytes())?;
+    if continuous {
+        settled(b, &lease.right())?;
+    }
     Ok(continuous)
+}
+/// Elk lokaal bestand van dit volume is in dit leven met de store vergeleken
+/// (of er net uit hersteld; een herstel dat nog loopt, draagt zijn eigen
+/// intentie): het volume is vanaf nu van deze lease. Legt het token duurzaam
+/// vast, zodat het volgende leven kan aansluiten.
+pub fn settled<B: Storage>(b: &mut B, right: &Right) -> Result {
+    let name = Name::new(TOKEN)?;
+    local::write(b, &name, format!("{}", right.token()).as_bytes())
 }
 /// De opslag van een lezer: alleen lezen, iedere write is `SQLITE_READONLY`.
 ///

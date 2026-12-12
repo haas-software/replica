@@ -104,10 +104,11 @@ wint, niets is veranderd), voor een host die zelf in stappen herstelt. Een
 herstel haalt eerst de marker van de oude kopie weg; een crash erna geeft een
 nieuw herstel of een nieuwe snapshot, nooit de oude marker op nieuwe pagina's.
 
-**Contract voor de host:** na `take_over == false` gaat elk lokaal bestand
-door `prepare` of `settle` vóór het volume opnieuw als aansluitend mag gelden.
-`take_over` legt het nieuwe token meteen vast; een bestand dat in zo'n leven
-nooit geopend is, zou in het volgende leven ten onrechte de waarheid zijn.
+**Het token:** sluit het leven aan, dan legt `take_over` het nieuwe token
+meteen vast. Anders blijft het token staan tot de host
+`writer::settled(volume, &right)` aanroept, nadat elk lokaal bestand door
+`prepare` of `settle` ging. Een leven dat eerder eindigt, laat het volume
+zoals het was: het volgende vergelijkt opnieuw.
 
 Een **spiegel** (lezer zonder lease): `prepare::mirror` zet het bestand elke
 keer volledig terug uit `current`; `false` als de store het niet heeft. Geen

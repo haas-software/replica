@@ -223,8 +223,10 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
 
    No outcome keeps a database closed. `Replica::settle` applies the rules
    without the restore, for a host that restores in steps. After a takeover
-   that does not follow, every local file must pass `prepare` or `settle`
-   before the volume counts as following again.
+   that does not follow, the local token stays as it was until the host calls
+   `writer::settled(volume, &right)`, once every local file passed `prepare`
+   or `settle`: a life that ends before that leaves the volume to be compared
+   again.
 
 3. **SQL.** Use `Replica::vfs(&mut storage)` (or `Tracker::vfs`). Initialise
    the engine with a borrowed, aligned `u64` heap:

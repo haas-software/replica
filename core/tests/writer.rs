@@ -9,7 +9,7 @@ use replica_core::{
     writer::{
         Backend, Lease, LeaseState, MemBackend, Phase, ReadOnly, Role, claim,
         discovery::{self, Error as LeaseError},
-        take_over,
+        settled, take_over,
     },
 };
 use replica_sqlite::{Engine, Storage};
@@ -288,26 +288,32 @@ fn take_over_knows_whether_another_node_held_the_lease_in_between() {
     // An empty volume: nothing local to trust.
     let first = writer(claim(&mut volume, &mut lease, "a", TTL, at(0)).unwrap());
     assert!(!take_over(&mut volume, &first).unwrap());
+    // Not ours until every local file was compared with the store: a life
+    // that ends before that leaves the volume as it was.
+    let again = writer(claim(&mut volume, &mut lease, "a", TTL, at(30_001)).unwrap());
+    assert!(!take_over(&mut volume, &again).unwrap());
+    settled(&mut volume, &again.right()).unwrap();
     // The next claim finds the generation this volume stored: continuous,
     // also across a cold restart of the volume.
     let entropy = volume.random_calls;
     let mut volume = volume.cold();
     // (The test volume's entropy is a counter: a restart does not repeat it.)
     volume.random_calls = entropy;
-    let second = writer(claim(&mut volume, &mut lease, "a", TTL, at(30_001)).unwrap());
-    assert_eq!((second.generation(), second.previous()), (2, Some(1)));
+    let second = writer(claim(&mut volume, &mut lease, "a", TTL, at(60_002)).unwrap());
+    assert_eq!((second.generation(), second.previous()), (3, Some(2)));
     assert!(take_over(&mut volume, &second).unwrap());
-    let third = writer(claim(&mut volume, &mut lease, "a", TTL, at(60_002)).unwrap());
+    let third = writer(claim(&mut volume, &mut lease, "a", TTL, at(90_003)).unwrap());
     assert!(take_over(&mut volume, &third).unwrap());
     // Another node holds the lease in between (on its own volume).
     let mut elsewhere = Fs::default();
-    let other = writer(claim(&mut elsewhere, &mut lease, "b", TTL, at(90_003)).unwrap());
+    let other = writer(claim(&mut elsewhere, &mut lease, "b", TTL, at(120_004)).unwrap());
     assert!(!take_over(&mut elsewhere, &other).unwrap());
-    let fourth = writer(claim(&mut volume, &mut lease, "a", TTL, at(120_004)).unwrap());
-    assert_eq!((fourth.generation(), fourth.previous()), (5, Some(4)));
+    let fourth = writer(claim(&mut volume, &mut lease, "a", TTL, at(150_005)).unwrap());
+    assert_eq!((fourth.generation(), fourth.previous()), (6, Some(5)));
     assert!(!take_over(&mut volume, &fourth).unwrap());
+    settled(&mut volume, &fourth.right()).unwrap();
     // From here on it is this volume's lease again.
-    let fifth = writer(claim(&mut volume, &mut lease, "a", TTL, at(150_005)).unwrap());
+    let fifth = writer(claim(&mut volume, &mut lease, "a", TTL, at(180_006)).unwrap());
     assert!(take_over(&mut volume, &fifth).unwrap());
     // A token that cannot be read counts as "not ours".
     let id = volume
@@ -316,7 +322,7 @@ fn take_over_knows_whether_another_node_held_the_lease_in_between() {
     volume.truncate(id, 0).unwrap();
     volume.write(id, 0, b"junk").unwrap();
     volume.close(id).unwrap();
-    let sixth = writer(claim(&mut volume, &mut lease, "a", TTL, at(180_006)).unwrap());
+    let sixth = writer(claim(&mut volume, &mut lease, "a", TTL, at(210_007)).unwrap());
     assert!(!take_over(&mut volume, &sixth).unwrap());
 }
 #[test]

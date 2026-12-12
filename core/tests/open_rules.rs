@@ -196,6 +196,9 @@ fn take(fs: &mut Fs, lease: &mut MemBackend, node: &str, t: i64) -> (Right, bool
     match claim(&mut Fs::default(), lease, node, TTL, at(t)).unwrap() {
         Role::Writer(held) => {
             let follows = take_over(fs, &held).unwrap();
+            // Each scenario has one file and compares it with the store right
+            // after this: the volume is this lease's from here on.
+            replica_core::writer::settled(fs, &held.right()).unwrap();
             (held.right(), follows)
         }
         Role::Reader { leader } => panic!("reader, leader {leader:?}"),

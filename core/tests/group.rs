@@ -1143,6 +1143,8 @@ fn a_life_that_follows_the_previous_one_opens_without_the_store() {
         );
         let (group, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
         assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+        // Every local file is compared with the store: the volume is ours.
+        writer::settled(&mut bed.local("a"), group.right()).unwrap();
         let sql = "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)";
         write(&engine, &bed, &group, "a", "main.db", sql);
         assert_eq!(group.flush().unwrap(), NONE);
