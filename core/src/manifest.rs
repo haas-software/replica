@@ -286,6 +286,17 @@ impl Layout {
     ///   daarna alsnog landen (11-12-2026, review van v3.2.9). Sinds v4.0.0
     ///   stuurt een schrijver dezelfde sleutel met dezelfde bytes opnieuw en
     ///   ontstaat zo'n paar niet meer; bestaande archieven blijven leesbaar.
+    ///
+    /// Het token stijgt nooit terug langs de keten: de lease is monotoon, dus
+    /// een raw-commit met een lager token dan zijn voorganger (de snapshot
+    /// of de raw-commit vóór hem) is geschreven door iemand die de lease al
+    /// kwijt was, op een geschiedenis die de houder niet meer had (een late
+    /// PUT, of een herstel van vóór de overname dat later nog publiceerde).
+    /// De keten eindigt vóór zo'n commit, met alles wat erna komt: een
+    /// herstel geeft dan de database van de laatste houder, nooit een mengsel
+    /// van twee (garantie 2; 12-12-2026, tweede review van v4). Token nul is
+    /// van vóór de tokens en wordt niet vergeleken. De volgende publicatie
+    /// van de houder op die sequence wint weer gewoon op zijn token.
     pub fn new(snapshot: Manifest, mut commits: Vec<Manifest>, prefix: &str) -> Result<Self> {
         snapshot.validate(prefix)?;
         if snapshot.level != 0 || snapshot.first != 1 || snapshot.sequence != 1 {
@@ -327,6 +338,20 @@ impl Layout {
         raw.sort_unstable();
         if raw.windows(2).any(|s| s[0] == s[1]) {
             return Err(Error::Corrupt);
+        }
+        // De keten eindigt vóór een raw-commit met een lager token dan zijn
+        // voorganger (de raw-commits staan hier vooraan, op sequence).
+        let mut token = snapshot.lease;
+        let mut end = None;
+        for m in commits.iter().filter(|m| m.level == 0) {
+            if m.lease != 0 && m.lease < token {
+                end = Some(m.sequence);
+                break;
+            }
+            token = token.max(m.lease);
+        }
+        if let Some(end) = end {
+            commits.retain(|m| m.first < end);
         }
         Ok(Self { snapshot, commits })
     }
