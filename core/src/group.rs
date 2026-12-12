@@ -70,7 +70,7 @@ pub struct Config {
     pub prefix: String,
     /// Het domein onder de prefix (een tenant, een klant).
     pub domain: String,
-    /// De schrijverlease (minstens [`writer::MIN_TTL_MS`]).
+    /// De schrijverlease (minstens [`crate::writer::MIN_TTL_MS`]).
     pub ttl_ms: u64,
     /// Het meeste aantal pagina's dat één database mag hebben (trackingbudget).
     pub pages: u32,

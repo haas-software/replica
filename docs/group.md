@@ -1,150 +1,148 @@
 # Meer databases onder één lease: de groep
 
-Wat elke app met meer databases per domein anders zelf moet bouwen
-(21-11-2026, uit een HopOS-app met per klant een `main.db` en een bestand
-per jaar; dat is hier een domein met databases).
+Het is een back-up, met zorg dat niets dubbel geschreven wordt. Geen realtime
+sync: we pompen zoveel we kunnen en aanvaarden verlies van de laatste writes.
+De lokale SQLite-database is de primaire kopie. Twee garanties, meer niet:
+
+1. **Eén actieve schrijver.** Een lease van ~30 s in de store; wie zijn lease
+   niet kan bijhouden, stopt met schrijven.
+2. **Een herstelbaar vorig herstelpunt.** Na elke mislukte of afgebroken
+   back-up opent een lege node het laatste complete herstelpunt, ook als een
+   oud verzoek later nog landt.
+
+## Versie 4.0.0
+
+Herontwerp naar die twee garanties (12-12-2026, na de review van v3.2.9).
+
+- **Lease.** Geen vrijgave en geen delete meer: sluiten trekt het recht
+  lokaal in, de lease verloopt. Elke claim over een verlopen lease verhoogt
+  de generatie (het token is monotoon). **v3 en v4 mogen niet samen op één
+  tenant draaien** (v3 verwijdert de lease en begint weer bij token 1). Het
+  formaat van het leaseobject is ongewijzigd.
+- **Formaten.** Manifest en marker ongewijzigd. Het lokale record
+  `.replica-pending` is nu versie 2; een v1-record wordt genegeerd. Nieuw
+  lokaal bestand per volume: `replica-token`. Een archief met twee
+  raw-manifesten op één sequence is leesbaar (hoogste token, dan de laatste
+  `at`), ook archieven van vóór v4.
+- **Weg.** `Error::Unproven`, `Error::ForeignAhead` (geen uitkomst houdt een
+  database dicht), het hervatten van een snapshot-upload, `follow` (een lezer
+  herstelt volledig: `prepare::mirror`), `Writer`, `renew_shared`,
+  `renew_or_reclaim`, `release`, `Group::keep_lease/adopt/standing`,
+  `KeepLease`, `replica_hopos::keep`, `replication::resolve`, inline
+  onderhoud.
 
 ## Indeling in de bucket
 
 ```text
-<prefix>/<domain>/lease          de schrijverlease (hop-lease), één per domein
-<prefix>/<domain>/<file>/...     een replica-namespace per database
+<prefix>/<domain>/lease                      de schrijverlease, één per domein; nooit verwijderd
+<prefix>/<domain>/<file>/current             de generatie waaruit hersteld wordt
+<prefix>/<domain>/<file>/generations/<g>/    snapshot, L0/<sequence>-<at>.json, vensters, data/
 ```
 
-Elke database is een eigen `owner::Replica` (`Replica::prepare_shared`); de
-`Writer` uit `writer::claim` wordt gedeeld. Niet atomair over databases heen:
-elke database publiceert op zijn eigen moment.
+Elke database is een eigen namespace en een eigen `owner::Replica`. Niet
+atomair over databases heen: elke database publiceert op zijn eigen moment.
 
-## Onderdelen
+## De lease: één taak, één waarde
 
-| Module | Wat |
+`writer::claim` geeft een `Lease`. Die is van de leasetaak van de host en van
+niemand anders: `Lease::renew` elke `Lease::every_ms()` (TTL/6), met een
+store-call die hoogstens zo lang duurt. De taak publiceert één waarde, de
+`Phase`, in het `Right` dat de VFS, de pomp, het onderhoud en de host lezen.
+
+| Fase | Betekenis |
 | --- | --- |
-| `group::Group` | Prepare per database (lui), lease bijhouden, publiceren in rust, backoff, fencing, sluiten |
-| `group::release` | Lease terug bij het sluiten: na een transportfout nog twee keer, bij naam |
-| `writer::renew_or_reclaim` | Vernieuwen; voorbij de schrijfdeadline heroveren zolang niemand de lease nam |
-| `lanes` | `Offload` (de haak van de host: "draai dit op baan X"), `LaneSide`/`LaneStore` (de store van een baan kan de lease lezen: het onderhoud bevestigt hem vóór het weggooit); een `Job` is ondoorzichtig, de host draait hem met `Job::run` |
-| `lanes::KeepLease` | De haak tussen de store van de eigenaar en zijn open groep: de waiter van de store houdt de lease bij terwijl één call wacht (`Group::with_keep_lease`) |
-| `publications::Publications` | Gedeelde kijk op de capturenummers van de eigenaars |
-| `follow::Follow` | Een lezer zonder lease die de publicaties van de schrijver volgt |
-| `replica_hopos::lanes` | De banen op HopOS: `Lanes::spawn` start beide banen op eigen stacks (`Stacks`: leasebaan 2 MiB, databaan de maat van de host) en opent op elke stack de kant van de host; `Lanes::run` draait de jobs van één baan, `Lanes::owner` geeft de `OwnerLanes` als `Offload` |
-| `replica_hopos::keep::Keeping` | De waiter op HopOS: wacht als `Wait`, en roept elke seconde van een wachtbeurt `KeepLease::keep` aan |
-| `replica_hopos::s3::lease_store` | De store van de lease met `Dial::Forced`: de plek voor de geforceerde dial van lean/applib (nu nog gewoon) |
+| `Valid(tot)` | Schrijven mag tot 2/3 termijn na de laatste bevestigde vernieuwing |
+| `Unconfirmed` | Deadline voorbij, de store antwoordde niet: niets begint (geen transactie, geen PUT); een vernieuwing die alsnog lukt maakt hem weer `Valid`, zelfde token |
+| `Lost` | De store noemt een andere houder, of de eigenaar sloot: blijvend |
 
-`group::Group` ligt bovenop `owner::Replica`; er is geen derde niveau. De
-modules eronder (`prepare`, `replication`, `restore`, ...) zijn intern.
+De VFS kijkt alleen aan het begin van een transactie; een lopende transactie
+maakt lokaal af. De pomp en het onderhoud kijken vlak vóór elke PUT en DELETE.
+Op HopOS is de leasebaan de leasetaak (`Lanes::keep`, `Lanes::keep_lease`).
+
+## De pomp: intentie, versturen, bevestigen
+
+1. `Replica::capture` (in rust, lokaal): het beeld naar de spool en de
+   intentie duurzaam; de manifestsleutel en -bytes liggen vast.
+2. `Publication::send` (databaan): delen, manifest, bij een snapshot
+   `current`. Mislukt het, dan gaat later precies dezelfde sleutel met
+   dezelfde bytes opnieuw: een PUT die laat landt, verandert niets.
+3. `Replica::acknowledge` (in rust): de marker op de nieuwe sequence.
+
+De eigenaar roept de store nooit aan. Elke database heeft zijn eigen interval
+en backoff (hoogstens TTL/6); een database die faalt, houdt de andere niet op.
+Het onderhoud is een losse job op dezelfde baan. `Publications` deelt de
+capturenummers (`begun`, `confirmed`) met wie op een write in de store wacht.
+
+`Group::flush` geeft de pomp hoogstens `SETTLE_MS` en geeft eerlijk terug
+welke databases dan nog iets hebben dat niet in de store staat. Dat blijft
+lokaal duurzaam (intentie en dirty log) voor het volgende leven van dit
+volume; een andere node krijgt het vorige herstelpunt.
+
+## Openen: nooit in een verzoek
+
+Na de claim zegt `writer::take_over(volume, &lease)` of dit leven aansluit op
+het vorige van het volume: het lokale token (`replica-token`) is de generatie
+die de claim in de store aantrof, dus niemand anders had de lease.
+
+- **Aansluitend:** `Group::open_local(file, sync)`, zonder één store-call. Het
+  lokale bestand is de waarheid; een increment dat onderweg was gaat opnieuw
+  de deur uit (zelfde sleutel en bytes), een onderbroken snapshot begint
+  opnieuw, een bestand dat nergens bestaat begint leeg.
+- **Anders:** `Group::prepare(file, sync, &verify)` in de open-job of een
+  jaar-job, vijf regels:
+
+| | Toestand | Gevolg |
+| --- | --- | --- |
+| 1 | Geen lokaal bestand of marker | Herstellen als de store iets heeft, anders beginnen |
+| 2 | De tip is ons bevestigde manifest | Doorgaan |
+| 3 | De tip is ons manifest dat onderweg was | Bevestigen, doorgaan |
+| 4 | Store leeg, beschadigd, of achter in onze eigen generatie | Nieuwe snapshot vanaf lokaal |
+| 5 | Anders | De store wint: herstellen; `Report::restored(file, dropped)` meldt de vervallen lokale pagina's |
+
+`Group::settle` is hetzelfde zonder het herstel (`Some(dropped)`: de store
+wint, niets is veranderd), voor een host die zelf in stappen herstelt. Een
+herstel haalt eerst de marker van de oude kopie weg; een crash erna geeft een
+nieuw herstel of een nieuwe snapshot, nooit de oude marker op nieuwe pagina's.
+
+**Contract voor de host:** na `take_over == false` gaat elk lokaal bestand
+door `prepare` of `settle` vóór het volume opnieuw als aansluitend mag gelden.
+`take_over` legt het nieuwe token meteen vast; een bestand dat in zo'n leven
+nooit geopend is, zou in het volgende leven ten onrechte de waarheid zijn.
+
+Een **spiegel** (lezer zonder lease): `prepare::mirror` zet het bestand elke
+keer volledig terug uit `current`; `false` als de store het niet heeft. Geen
+marker, geen incrementeel volgen.
 
 ## Inbouwen
 
-1. Claim de lease (`writer::claim` op `<prefix>/<domain>/lease`) vóór iets
-   wordt opgehaald. Een `Role::Reader` maakt geen groep.
-2. `Group::new(config, store, writer, millis, report)`; met banen
-   `.with_offload(&lanes)` en `.with_keep_lease(&keep)` (de `KeepLease` die
-   ook de waiter van de store van de eigenaar kreeg, zie "De lease tijdens
-   één lange call"), en `.with_publications(rc)` als iemand wacht.
-3. `Group::prepare(file, sync, &verify)` de eerste keer dat SQLite `file`
-   opent. `verify` controleert een herstelde scratchdatabase en roept zijn
-   derde argument aan tijdens de controle (`group::Ticking` om de opslag).
-4. SQL via `Group::vfs(file, &mut handle)`; roep `Group::keep_lease` uit de
-   `cooperate` van de opslag (de progresscallback van een lang statement).
-5. Tussen twee verzoeken `Group::rest`; vóór het sluiten `Group::flush`.
-   Alleen `Error::LeaseLost` betekent fencen. `Group::standing` zegt of
-   writes moeten wachten (`Standing::Held(ms)`, een Retry-After).
-6. Sluiten: SQL dicht, `Offload::settle(group::CLOSE_SETTLE_MS)`,
-   `Group::close` en `group::release`.
+1. `writer::claim` op `<prefix>/<domain>/lease`; een `Role::Reader` maakt geen
+   groep. De `Lease` naar de leasetaak, `take_over` op het volume.
+2. `Group::new(config, store, lease.right(), millis, report, &lanes)`;
+   `.with_publications(rc)` als iemand wacht.
+3. Per bestand `open_local` of `prepare` (zie boven).
+4. SQL via `Group::vfs(file, &mut handle)`.
+5. Tussen twee verzoeken `Group::rest` (alleen lokaal werk); alleen
+   `Error::LeaseLost` betekent sluiten. `Group::phase` zegt of writes wachten.
+6. Sluiten: SQL dicht, `Group::flush`, `Group::close`. Geen vrijgave.
 
-`Report` krijgt elke herkansing (`retry`, met de oorzaak en `next_ms`), het
-herstel (`recovered`), het verlies (`lost`, eenmaal), andere fouten, elke
-publicatie en elke store-call van de eigenaar die langer duurde dan de marge
-van de lease (`slow`, met hoe lang de laatste vernieuwing toen geleden was):
-de host maakt er zijn logregels van.
-
-## De lease tijdens één lange call
-
-De eigenaar zet een vernieuwing op de leasebaan alleen als hij zelf loopt:
-vóór elke store- en opslagcall van een herstel (`Group::prepare`), uit
-`cooperate`. Eén call die langer wacht dan de marge van de lease (een
-segment-GET die zijn budget vol maakt en opnieuw gaat) liet de lease verlopen
-zonder dat iets het zei; het herstel liep minuten door en pas de prepare van
-de volgende database vond hem verloren (23-11-2026, in een HopOS-app: een GET
-van 39 s bij een lease van 30 s).
-
-- **Bijhouden tijdens het wachten.** De store van de eigenaar wacht met een
-  waiter die elke seconde `KeepLease::keep` aanroept (`Keeping` uit
-  `replica_hopos::keep`, om zijn `Wait`), en de groep hangt zich eraan met
-  `Group::with_keep_lease`: dezelfde vernieuwing als `Group::keep_lease`, op
-  de leasebaan. Alleen met banen; zonder vernieuwt de eigenaar op zijn eigen
-  store, en die wacht dan.
-- **Snel falen.** Vóór en na elke store-call van een herstel of publicatie
-  kijkt de groep of de lease nog staat. Is hij overgenomen of verlopen, dan
-  stopt het herstel daar: `Error::LeaseLost` en `Report::lost` op die database
-  en stap `prepare` (of `sync`), met de oorzaak `taken` of `expired`; een call
-  langer dan de marge staat er vlak voor als `Report::slow`.
-- **Rondes.** Een herstel haalt zijn segmenten in rondes die zich aan hun duur
-  aanpassen; een ronde is nooit breder dan wat de store op dat moment geeft,
-  zodat ze één wachtbeurt is en de controle erna echt na de ronde komt.
-
-## Welke writes de store heeft
-
-De eigenaar nummert zijn captures zelf: `Replica::begun` telt de captures van
-dit leven, `Pending::capture` is het nummer van een capture, `Synced::capture`
-het nummer dat gepubliceerd is en `Replica::confirmed` het hoogste. Een
-hervatte upload van vóór een herstart is nummer 1 en bevat geen write van dit
-leven. Wie wacht tot een write in de store staat, onthoudt `begun` op het
-moment van de write en wacht tot `confirmed` erboven is. Met banen wordt een
-capture in het ene rustmoment genomen en in een later gepubliceerd; een host
-die zelf landingen telde, bevestigde zo een write die nog niet in de store
-stond (21-11-2026). De groep zet de nummers per database in
-`Publications`.
-
-## Banen
-
-Een S3-call parkeert de stack die hem doet. Met banen doet de eigenaar in
-rust alleen lokaal werk, sinds v3.2.6 ook bij het manifest:
-
-1. de capture;
-2. `Replica::finish_begin` na een gelande upload: fencen, het manifest klaar,
-   de marker duurzaam onzeker op zijn sequence;
-3. `Replica::finish_end` nadat de databaan de PUT deed: de marker op de
-   nieuwe sequence en de bevestiging van de tracking. Een mislukte PUT laat de
-   marker onzeker. Sinds v3.2.9 zoekt de databaan dat op
-   (`Replica::resolve_begin`, `Resolving::run`, `Replica::resolve_finish`):
-   de eigenaar roept de store in rust nooit aan, ook niet voor een onzeker
-   manifest (10-12-2026: rusten van 27 s terwijl de store niet antwoordde).
-   De capture wacht tot de uitkomst terug is; SQL schrijft door.
-
-De lease (v3.2.9):
-
-- een vernieuwing voorbij de schrijfdeadline is eerst dezelfde ene
-  voorwaardelijke schrijf op onze handle (`renew_or_reclaim`); pas als die
-  verliest, lezen en heroveren. Een trage store kostte anders twee calls in
-  de laatste derde van de lease;
-- de backoff na een mislukte vernieuwing is hoogstens 1 s, los van die van
-  de publicaties: een upload die faalt, houdt de lease niet op;
-- een vernieuwing die na het eind van de termijn landt, houdt de lease (haar
-  voorwaardelijke schrijf bewees dat niemand hem schreef);
-- verliep hij toch, dan neemt `Group::adopt` de nieuwe lease van de host in
-  gebruik zonder de databases opnieuw voor te bereiden, als die precies de
-  onze opvolgde (`Writer::succeeds`): niemand anders schreef dan in de store.
-
-Een lege database (0 bytes, door SQLite alleen aangemaakt) heeft niets te
-publiceren: de capture geeft `None` en `Replica::has_changes` is `false` tot
-er een write komt.
-
-De leasebaan doet de vernieuwing, nooit achter een upload; de databaan de
-uploads, de PUT van het manifest (`Publishing::put`, met een fence op de
-gedeelde lease, en bij een snapshot `current`) en het onderhoud
-(`owner::Config::background_maintenance` staat dan aan). Writes tijdens de
-PUT blijven dirty, zoals writes tijdens de upload. Zonder banen doet
-`Replica::finish` de drie stappen achter elkaar op de eigenaar; `Group::flush`
-doet het manifest ook op de eigenaar.
+`Report`: `retry` (met oorzaak en `next_ms`), `failed`, `published`,
+`restored`.
 
 ## Toetsen
 
-`core/tests/group.rs`: banen en capturenummers, een korte storing (backoff,
-wachten voorbij de deadline, herovering met dezelfde generatie), vrijgeven bij
-naam, een herstel langer dan de lease, een lezer die volgt.
-`core/tests/keep_lease.rs`: één GET van 40 s in een herstel; zonder
-`KeepLease` stopt het herstel daar (`slow`, dan `lost ... cause=expired`),
-met vernieuwt de leasebaan tijdens de GET en komen beide databases binnen.
-`core/tests/writer.rs`: `renew_or_reclaim` en de herovering in `renew_shared`.
-`hopos/tests/lanes.rs`: de banen op echte stacks.
+- `core/tests/open_rules.rs`: aansluiting, elke regel, `settle`, een herstel
+  met stroomuitval op elk moment.
+- `core/tests/prepare.rs`, `prepare_foreign.rs`: de regels op formaatniveau en
+  met een tweede schrijver.
+- `core/tests/late_put.rs`, `review_late_put.rs`: een PUT (segment, manifest,
+  `current`) die na de timeout landt.
+- `core/tests/group.rs`: capturenummers, storing en backoff, flush, de fasen
+  van de lease, herstel op een andere node, spiegel, openen zonder store.
+- `core/tests/writer.rs`: claim, vernieuwing, `take_over`.
+- `core/tests/review_*.rs`: de bevindingen van de review van v3.2.9.
+- `hopos/tests/lanes.rs`: de banen op echte stacks.
+
+De nep-bucket van de toetsen (`core/tests/support`) is zo streng als S3: een
+listing geeft geen groottes, en een PUT kan na een timeout alsnog landen
+(`Bucket::late`, `Bucket::land`). `host::Dir` (de store in een map) geeft in
+een listing wel groottes; niets in de bibliotheek leest ze.

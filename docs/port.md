@@ -68,15 +68,15 @@ HopOS/Hop.
 | --- | --- |
 | `segment`, `dirty`, `manifest`, `time` | Bytegelijke vaste fixtures (`core/tests/fixtures`), SHA-256, nanoseconden, lengte-/versiecontrole vóór allocatie, aaneengesloten herstelplan |
 | `tracking` | Marker ongeldig vóór write; dirty-logrecords duurzaam vóór DB-sync; twee slots, header als laatste; foutinjectie op iedere rewritefase |
-| `marker`, `replication` | Previous/repair_from/uncertain, onderdelen vóór manifest, exacte readback na onbekende PUT, geen sequencehergebruik vóór resolve |
+| `marker`, `replication` | Previous/repair_from/uncertain, onderdelen vóór manifest, exacte readback na onbekende PUT; een intentie gaat met dezelfde sleutel en bytes opnieuw |
 | `capture` | Consistente lokale spool, per-segment snapshotpaginabereik, gebundelde reads; detectie van externe wijzigingen en ongedekte groei |
-| `prepare` | Lineage vóór open, bootstrappen alleen bij bewijs, volledige snapshot als de remote sequence voorloopt door ons eigen onzekere manifest (anders herstel, of `ForeignAhead` bij eigen ongepubliceerd werk), beschadiging onderscheiden van transportproblemen |
+| `prepare` | Openen in vijf regels (zie [group.md](group.md)): ons eigen bevestigde of onderweg zijnde manifest gaat door, een lege, beschadigde of achterlopende store krijgt een nieuwe snapshot vanaf lokaal, anders wint de store (herstel, vervallen pagina's geteld); `open_local` zonder store voor een aansluitend leven; beschadiging onderscheiden van transportproblemen |
 | `restore` | Scratch + verplichte verificatie, duurzame intent, oud journal weg, kopie/barrière, intent weg; koude foutinjectie vóór/na publicatiefasen |
 | `compact` | Vensters `(start,end]`, contiguous sequences, shrink/grow-uitvoer gelijk aan de vaste fixture en veilige verwijdervolgorde |
 | `maintenance` | Bewaarschema (standaard 15m:2h, 1h:24h, 24h:168h) en jaar-0001-tijdanker, multilevel samenvoegen; alle twaalf afgebroken verwijderstappen blijven herstelbaar |
 | `owner` | Prepare/VFS/Sync/Tick/Close samen, interval ook na fouten, herstelbeslissing duurzaam vóór nieuwe tracking, automatische reparatie met lineage |
 | `archive` | Begrensde catalogus met nanoseconden; offline Fetch weigert levende DB en sidecars, verificatie vóór publicatie |
-| `writer` | Hop-lease met CAS: tweede node is lezer, renew op leeftijd, deadline een derde TTL vóór verlopen, verloren PUT-antwoord alleen voor de eigen eigenaar, overname met hogere generatie, VFS en publicatie hard dicht na de deadline, read-only opslag |
+| `writer` | Hop-lease met CAS: tweede node is lezer, één leasetaak (`Lease::renew` elke TTL/6) die de `Phase` publiceert, schrijfdeadline op twee derde TTL, verloren PUT-antwoord alleen voor de eigen eigenaar, geen vrijgave, elke claim over een verlopen lease een hogere generatie, het lokale token (`take_over`), read-only opslag |
 | `replica-s3` | Lean SigV4, begrensde streaming-GET en complete listings; annulering vergiftigt het transport |
 
 Bij generatieopruiming gaat eerst het snapshotmanifest weg, daarna de overige
@@ -91,19 +91,16 @@ geen gedrag dat Replica bovenop een zwakkere backend kan verzinnen.
 
 ## Levensloop en aansluiting
 
-Dit is een bibliotheek. `owner::Replica` verbindt de levensloop:
-Prepare vóór open, een geleende tracking-VFS voor SQL, Sync/Tick en permanente
-Close. Eén eigenaar sluit gelijktijdige publicatie uit; Tick en onderhoud
-onthouden ook mislukte pogingen, zodat er geen hot retrylus ontstaat. Bewezen
-archiefschade en ongetrackte writes leiden naar een nieuwe snapshot; transport
-blijft een retry. Een onzekere persistente herstelbeslissing sluit de eigenaar.
-De host sluit SQLite vóór Sync, roept Tick vanuit zijn executor aan en roept
-`Replica::renew` aan. Er is geen verborgen thread of automatisch gestarte
-achtergrondtaak. Na de leasedeadline weigert de VFS iedere write en gaat er
-geen manifest meer uit, ook niet aan het eind van een lange upload. Wie
-uploads langer dan een paar seconden heeft, gebruikt `begin`/`finish` en
-vernieuwt de lease daartussen, of gebruikt `group::Group` met banen, die de
-lease zelf bijhoudt (zie [group.md](group.md)).
+Dit is een bibliotheek. `owner::Replica` verbindt de levensloop: openen
+vóór SQLite (`open_local` of `prepare`), een geleende tracking-VFS voor SQL,
+capture/versturen/bevestigen en een permanente Close. De eigenaar roept de
+store nooit aan; de host draait de leasetaak (`Lease::renew`), de pomp
+(`Publication::send`) en het onderhoud vanuit zijn eigen executor. Er is geen
+verborgen thread. Bewezen archiefschade en ongetrackte writes leiden naar een
+nieuwe snapshot; transport blijft een retry met dezelfde intentie. Voorbij de
+schrijfdeadline begint de VFS geen transactie en gaat er geen PUT meer uit.
+`group::Group` doet dit voor meer databases onder één lease (zie
+[group.md](group.md)).
 
 `archive::points` somt behouden herstelpunten op met nanoseconden, current en
 niveau, nieuwste eerst. Het resultaat is begrensd op maximaal 4.096 punten;

@@ -12,31 +12,39 @@ The vendored SQLite sources are public domain.
 
 ## Status
 
-Version **3.2.9**. The library covers the whole life cycle of a replicated
-database: change tracking, prepare/restore, snapshots and increments, recovery
-from uncertain publications, compaction, retention, generation cleanup, a
-restore-point catalogue, offline fetch, and a single-writer lease in S3 with
-fencing. On top of that: several databases under one lease (`group`), store
-work on separate lanes next to the owner (`lanes`, on HopOS
-`replica_hopos::lanes::Lanes::spawn`), lease keeping during long store calls,
-and a lease-less reader that follows the writer (`follow`).
+Version **4.0.0**. Replica is a backup of a local SQLite database to S3, with
+care that nothing is written twice. It is not a real-time sync: it pumps as
+much as it can, and losing the latest writes is accepted. The local file is
+the primary copy. Two guarantees, no more: **one active writer** (a lease of
+about 30 s in the store; an instance that cannot keep its lease stops
+writing) and **a restorable previous backup** (after any failed or aborted
+backup an empty node still opens the last complete restore point, even if an
+old request lands later).
+
+The library covers change tracking, snapshots and increments, the open rules,
+restore, compaction, retention, generation cleanup, a restore-point catalogue
+and offline fetch. On top of that: several databases under one lease
+(`group`), store work on separate lanes next to the owner (`lanes`, on HopOS
+`replica_hopos::lanes::Lanes::spawn`) and a mirror that restores fully
+(`prepare::mirror`). Version 4 is not compatible with version 3 on one
+tenant; see the notes in [docs/group.md](docs/group.md).
 
 On HopOS, SQLite has real persistent file I/O through a parkable C stack
 (`applib::stacktask`) and the confirmed barrier `sys::Client::sync`
 (`OP_SYNC`). Replica is used by a HopOS application in production-like tests
 against external S3.
 
-Not done yet: parallel uploads of one capture, promoting a following reader
-to writer, and a RISC-V runtime test (see [TODO.md](TODO.md)).
+Not done yet: parallel uploads of one capture, real-time replication to a
+standby, and a RISC-V runtime test (see [TODO.md](TODO.md)).
 
 ## Crates
 
 | Crate | Responsibility |
 | --- | --- |
 | `replica-sqlite` | SQLite 3.53.4, C shim, safe connections/statements, fixed `memsys5` heap and VFS; transparent page compression (`compress`, `lz`, see [docs/compress.md](docs/compress.md)) |
-| `replica-core` | Storage formats, tracking/dirty logs, local markers, capture, publication, prepare, restore, compaction, retention and the writer lease; several databases under one lease (`group`), lanes (`lanes`), capture numbers (`publications`) and a following reader (`follow`), see [docs/group.md](docs/group.md) |
+| `replica-core` | Storage formats, tracking/dirty logs, local markers, capture, publication, the open rules (`prepare`), restore, compaction, retention and the writer lease (`writer`); several databases under one lease (`group`), lanes (`lanes`) and capture numbers (`publications`), see [docs/group.md](docs/group.md) |
 | `replica-s3` | Object store adapter on Lean S3 (`leans3`): SigV4, bounded streaming and complete listings; one stream and byte gate per app (`Gate`) |
-| `replica-hopos` | The async HopOS system client as SQLite storage via the private stack; `xSync` is `OP_SYNC`; the lanes of an owner (`lanes`, `Lanes::spawn`); lease keeping while waiting (`keep`); S3 from an app slot (`s3`) |
+| `replica-hopos` | The async HopOS system client as SQLite storage via the private stack; `xSync` is `OP_SYNC`; the lanes of an owner (`lanes`, `Lanes::spawn`: the data lane and the lease task); S3 from an app slot (`s3`) |
 | `replica-sqlite-smoke` | RAM SQLite as a real Hop job, two independent slots |
 | `replica-sqlite-persist` | HopFS commit, cold restart, real capture/restore and cancellation of long-running SQL |
 | `replica-sqlite-bench` | Benchmark kernel: the same steps on HopOS (`tools/qemu-bench.py`, or as a job on hardware) and on the host (`cargo run -p replica-sqlite-bench`, RAM), next to `tools/bench-host.sh` (SQLite's unix VFS); see [docs/bench.md](docs/bench.md) |
@@ -72,7 +80,8 @@ those pages at a checkpoint.
 
 Replica follows the HopOS version numbers; a Replica-only patch may run ahead
 of its HopOS pin (3.2.5 and 3.2.6 pinned HopOS v3.2.4; 3.2.7 pinned HopOS
-v3.2.5; 3.2.8 and 3.2.9 pin HopOS v3.2.6). Consumers pin a tag, not a branch revision.
+v3.2.5; 3.2.8, 3.2.9 and 4.0.0 pin HopOS v3.2.6; 4.0.0 is Replica's own major
+version). Consumers pin a tag, not a branch revision.
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
@@ -91,7 +100,8 @@ brings `leannet`, and `TcpConn` must know the same `Dial` as leanhttp.
 node and generation): one JSON object per namespace in the bucket, created
 with `If-None-Match: *` and renewed with `If-Match: <etag>`. A Hop cluster and
 Replica read each other's lease without translation; a Hop tag with a
-different lease format means a new Replica version.
+different lease format means a new Replica version. Replica never deletes
+the lease object: a writer that stops lets it run out.
 
 ## Build and test
 
@@ -143,12 +153,12 @@ lands in `out/persist/`:
 The caller owns storage, object store, clock/entropy and one SQLite runtime.
 The app must provide a reliable UTC clock and entropy source; the
 deterministic test environment is not a production entropy provider.
-`owner::Replica` ties together prepare, VFS, sync, repair, cadence and
-maintenance. The host calls `tick` from its own executor; `sync` forces one
-round. A failure also gets an interval before the next timed attempt. Proven
-archive damage schedules a new snapshot that keeps the repair lineage;
-transport errors keep the existing generation. `close` refuses new VFS loans
-and syncs. `core/tests/owner.rs` tests this with real SQLite.
+`owner::Replica` is one database: open, VFS, capture, acknowledge and
+maintenance. It never calls the store itself and starts no thread: the host
+runs the lease task, the pump and its rest moments from its own executor.
+Proven archive damage schedules a new snapshot from the local database;
+transport errors are retries. `core/tests/owner.rs` and
+`core/tests/open_rules.rs` test this with real SQLite.
 
 There is exactly one writer per namespace. It holds the Hop lease
 (`discovery`) as an object in the bucket, for example `prefix/domain/lease`.
@@ -157,91 +167,94 @@ Every claim and renewal is a conditional PUT (`If-None-Match: *`,
 handles quoted ETags and ghost objects of some providers the way Hop does.
 
 1. **Claim.** `writer::claim(b, &mut s3.lease(key, ttl_ms), node, ttl_ms, now)`
-   returns `Role::Writer` or `Role::Reader`; an unreachable store is an error,
-   not a role. A reader opens SQLite with `Engine::open_read_only` on
-   `writer::ReadOnly`; every write is then `SQLITE_READONLY`. Only a `Writer`
-   can create a `Replica`. Call `Replica::renew` often (it writes at most once
-   per sixth of the TTL), also while storage or network is waiting. From one
-   third of the TTL before expiry, VFS, sync and manifest publication refuse
-   hard; losing the lease closes the owner. Another node takes over only after
-   expiry, with a higher generation.
+   returns `Role::Writer(Lease)` or `Role::Reader`; an unreachable store is an
+   error, not a role. A reader opens SQLite with `Engine::open_read_only` on
+   `writer::ReadOnly`. A claim over an expired lease raises the generation, so
+   the fencing token never repeats.
+
+   **The lease task.** The `Lease` belongs to one task of the host. It calls
+   `Lease::renew` every `Lease::every_ms()` (a sixth of the TTL) with a store
+   call that may take at most that long, and does nothing else. Everyone else
+   reads the `Right` (`Lease::right()`), which carries one value, the `Phase`:
+   `Valid(until)`, `Unconfirmed` (past the write deadline and the store did
+   not answer: nothing new begins, the task keeps renewing, and a renewal that
+   lands makes it `Valid` again with the same token) or `Lost` (the store
+   names another holder, or the owner closed; final).
 
    **Write deadline and call budget.** A writer writes until two thirds of the
    TTL after its last confirmed renewal; another node takes over only after
-   the full TTL. The check sits right before every PUT and DELETE, so the PUT
-   itself must fit in the remaining third: **the budget of one store call
-   (connect, TLS, upload, response) is less than TTL/3 minus the clock skew
-   between nodes**. With a 15 s TTL and 1 s skew that is under 4 s per call,
-   including a 4 MiB segment. A call that takes longer anyway (a proxy holding
-   the request) can land after a takeover; that is what fencing is for.
+   the full TTL. The VFS checks at the start of a transaction (one in flight
+   finishes locally); the pump and maintenance check right before every PUT
+   and DELETE, so the PUT itself must fit in the remaining third: **the budget
+   of one store call (connect, TLS, upload, response) is less than TTL/3 minus
+   the clock skew between nodes**. A call that takes longer anyway can land
+   after a takeover; that is what fencing is for.
 
    **Fencing in the store.** Every manifest carries its writer's fencing token
-   (`lease_generation`; older manifests without it are still read). The raw
-   key contains `at`, so a late PUT from an old writer is a second manifest
-   with the same sequence: `object::layout` keeps the highest token and leaves
-   the other as garbage instead of reporting `Corrupt`. Fixed keys (snapshot,
-   windows) use `Store::put_new` (`If-None-Match: *`); if the key already
-   exists with a higher token, that is `LeaseLost`. Maintenance checks the
-   deadline before every PUT and DELETE and reads the lease in the store
-   before every series of DELETEs
+   (`lease_generation`). Two raw manifests on one sequence are never
+   `Corrupt`: `object::layout` keeps the highest token, then the latest `at`.
+   Fixed keys (snapshot, windows) use `Store::put_new` (`If-None-Match: *`);
+   if the key already exists with a higher token, that is `LeaseLost`.
+   Maintenance reads the lease in the store before every series of DELETEs
    (`Maintenance::run(b, store, |s| s.lease(key, ttl).read())`); if it no
    longer belongs to this writer, the round stops. If an old writer still
-   moved `current` to its new generation, the holder's maintenance moves it
-   back. Inline maintenance (without `background_maintenance`) has no lease
-   reader and only checks the deadline.
+   moved `current` to its generation, the holder's maintenance moves it back.
 
-2. **Prepare.** Run `prepare::run` **before** SQLite opens. The callback
-   verifies a scratch restore with real SQLite `PRAGMA integrity_check`.
+2. **Open, never in a request.** `writer::take_over(volume, &lease)` says
+   whether this life follows the previous life of the volume: the local token
+   (the file `replica-token`) equals the lease generation the claim found, so
+   nobody else held the lease.
 
-   **Someone else's work (`Error::ForeignAhead`, since 3.2.5).** A database
-   runs on node A, then on B, then on A again with A's old (or restored)
-   volume: the store is ahead of A's marker in the same generation. A store
-   that is ahead is only ours if it is exactly the one manifest the marker
-   recorded as uncertain, carrying our token (the marker keeps the
-   `lease_generation` of its last confirmed manifest and the
-   `uncertain_lease_generation` of the manifest in flight). Otherwise:
-   - local copy clean: restore from the store (`Reason::Restored`);
-   - local unpublished work: prepare fails with `Error::ForeignAhead` and
-     touches nothing, locally or in the store.
+   - It follows: `Replica::open_local` (or `Group::open_local`), without one
+     store call. The local file is the truth; an increment that was on its
+     way is sent again with the same key and bytes, an interrupted snapshot
+     starts fresh, a file that exists nowhere starts empty.
+   - Otherwise: `Replica::prepare` (`prepare::reconcile`) in an open job. The
+     callback verifies a scratch restore with real SQLite
+     `PRAGMA integrity_check`. Five rules:
+     1. no local file or marker: restore if the store has data, else bootstrap;
+     2. the tip of the store is our confirmed manifest: continue;
+     3. the tip is our pending manifest: acknowledge and continue;
+     4. the store is empty, damaged, or behind us in our own generation: a new
+        snapshot from the local database;
+     5. otherwise the store wins: restore. `Status::dropped`
+        (`Report::restored` in a group) says how many local pages that were
+        never published were dropped; the host logs one line.
 
-   Also `ForeignAhead`: our confirmed manifest lost to fencing (another
-   manifest with the same sequence and a higher token), or an interrupted
-   generation switch would fall back to a generation in which someone else
-   has moved on.
+   No outcome keeps a database closed. `Replica::settle` applies the rules
+   without the restore, for a host that restores in steps. After a takeover
+   that does not follow, every local file must pass `prepare` or `settle`
+   before the volume counts as following again.
 
-   **What the host does with `ForeignAhead`:** keep that database closed, log
-   one line naming the database and `ForeignAhead`, do not retry in a loop
-   and do not discard anything. An operator chooses: set the local files
-   aside and open from the store, or save the local work first. `Error` is
-   not `non_exhaustive`.
-
-3. **SQL.** Use only `prepared.tracking.wrap(&mut storage, &mut marker)` for
-   SQL, or `Replica::vfs` with the combined owner. Initialise the engine with
-   a borrowed, aligned `u64` heap:
+3. **SQL.** Use `Replica::vfs(&mut storage)` (or `Tracker::vfs`). Initialise
+   the engine with a borrowed, aligned `u64` heap:
 
    ```rust,ignore
-   let mut vfs = prepared.tracking.wrap(&mut storage, &mut prepared.marker);
+   let mut vfs = replica.vfs(&mut storage)?;
    // SAFETY: the boot owner guarantees one global SQLite runtime, no re-entry.
    let mut engine = unsafe { Engine::initialize(&mut heap, &mut vfs) }?;
    let mut db = engine.open(c"replica.db")?;
    db.execute(c"CREATE TABLE IF NOT EXISTS item(id INTEGER PRIMARY KEY, title TEXT)")?;
    ```
 
-4. **Capture.** Close SQLite or hold a real read transaction that excludes
-   all writers. `Batch::capture` copies into one reusable local spool.
-   Network I/O starts only at `Batch::publish`; SQL writes between those calls
-   go into the next dirty set. Hold at most one batch at a time.
-5. Before republishing, call `replication::resolve` when the marker has an
-   uncertain sequence. Never just reuse the same sequence.
-6. `maintenance::renewal_due` decides generation renewal by age;
-   `replication::renew` keeps the previous complete generation during the
-   copy. Schedule `maintenance::run` at most once per minute, also after an
-   error. `maintenance::generations` removes expired generations in a safe
-   order.
-7. **Close.** Close SQL before stopping; the private task handles
-   cancellation and cleans up C handles before the stack is freed.
-   `Replica::release` then releases the lease so a reader can take over at
-   once.
+4. **Capture** (`Replica::capture`, at rest: no running statement, no open
+   transaction): the image goes to one reusable local spool and the intent is
+   made durable; the manifest key and bytes are fixed from here. Local only.
+5. **Send** (`Publication::send`, on the pump, not at rest): segments,
+   manifest, and `current` for a snapshot. If it fails, exactly the same key
+   and bytes go again later, also after a restart of the same volume; a PUT
+   that lands late changes nothing.
+6. **Acknowledge** (`Replica::acknowledge`, at rest): the marker moves to the
+   new sequence. Writes after the capture stay dirty for the next one.
+   Maintenance (compaction, retention, generations) is a separate job:
+   `Replica::maintenance_begin`, `Maintenance::run`,
+   `Replica::maintenance_finish`, at most once per minute.
+7. **Close.** Close SQL, give the pump a moment (`Group::flush` says honestly
+   what is not published), then `Replica::close` / `Group::close`: the right
+   is revoked locally, also for jobs still on a lane. Nothing is released:
+   the lease runs out and the next holder claims it at most one TTL later.
+   What was not published stays durable locally for the next life of this
+   volume; another node gets the previous restore point.
 
 `apps/sqlite-persist/src/pipeline.rs` shows the complete chain on HopOS;
 `core/tests/replication.rs` does the same with native SQLite and fault
@@ -259,49 +272,45 @@ safety argument is in the module docs of `replica-sqlite`, the test in
 
 The owner is separate from the VFS: `Replica::tracker()` gives the SQL side
 (`Tracker::vfs(&mut storage)`) and the `Replica` stays with the sync task.
-While the connection is open, `begin`/`finish`/`tick`/`maintenance_*` only
+While the connection is open, `capture`/`acknowledge`/`maintenance_*` only
 run while the SQL side is at rest (no running statement, no open
-transaction); the upload, `Capturing::run`, `Maintenance::run` and `renew`
-may always run. Violating the protocol gives `Error::Busy` (owner) or
-`SQLITE_BUSY` (VFS), never a half change. See the module docs of `owner` and
+transaction); `Publication::send` and `Maintenance::run` may always run.
+Violating the protocol gives `Error::Busy` (owner) or `SQLITE_BUSY` (VFS),
+never a half change. See the module docs of `owner` and
 `core/tests/owner_split.rs`. `Replica::has_changes` says without I/O whether
-there is anything to publish; `writer::renew_shared` renews the shared lease
-in steps, for example before every PUT of a long upload. `Vfs::into_storage`
-returns the storage after the connection, so a host can prepare its files
-again under a new lease (for example after the previous one expired while S3
-was unreachable) and open the next connection on the same storage.
+there is anything to publish. `Vfs::into_storage` returns the storage after
+the connection.
 
 ### Several databases per domain
 
 `group::Group` replicates the databases of one domain, each as its own
-namespace, under one shared writer lease: prepared lazily per database, the
-lease kept up (and reclaimed past the write deadline as long as nobody took
-it), publishing at rest with backoff instead of fencing when the store
-briefly does not answer, and store work on lanes (`lanes::Offload`) next to
-the owner. With lanes the owner only does local work at rest: the capture and
-the two local halves of a publication (`Replica::finish_begin`,
-`Replica::finish_end`); uploads, the manifest PUT (`Publishing::put`) and
-maintenance run on the data lane, lease renewal on the lease lane.
-`Group::standing` tells the host whether writes must wait (`Standing::Held`)
-or the lease is lost. The owner numbers its captures (`Replica::begun`,
-`Synced::capture`), so a host knows which writes are in the store.
-`follow::Follow` is a reader without a lease. See
+namespace, under one writer lease. The group only reads the `Right` of the
+lease task. At rest (`Group::rest`, local work only) the owner takes the
+image and records the intent; the pump on the data lane (`lanes::Offload`)
+sends; a later rest moment acknowledges. Each database has its own interval
+and backoff, so one that fails does not hold up the others, and the owner
+never calls the store. `Group::phase` tells the host whether writes must wait
+(`Unconfirmed`) or the lease is lost. Opening is `Group::open_local` (this
+life follows the previous one of the volume) or `Group::prepare` /
+`Group::settle` (the five rules). `Group::flush` returns what is not
+published. The owner numbers its captures (`Replica::begun`,
+`Synced::capture`, shared through `publications`), so a host knows which
+writes are in the store. Not atomic across databases. See
 [docs/group.md](docs/group.md).
 
 On HopOS, `replica_hopos::lanes::Lanes::spawn` starts the two lanes on their
-own stacks (`Stacks`: lease lane 2 MiB, data lane sized by the host) and
+own stacks (`Stacks`: lease lane 2 MiB, data lane sized by the host);
+the lease lane is the lease task (`Lanes::keep`, `Lanes::keep_lease`) and
 `Lanes::owner` gives the `Offload` for the group.
 
 S3 from an app slot: `replica_hopos::s3::store(&endpoint, Wait(s))` is a
 `replica_s3::S3` over `leans3http::Http` over Lean's `WebDial` over
 `applib::tcp::Dialer`, with `MOZILLA_ROOTS`, the app's wall clock and an
 `applib::rand::Rng` per connection; `store.lease(key, ttl)` is the Hop lease
-on top. The store of an owner with a group waits with
-`replica_hopos::keep::Keeping::new(Wait(s), &keep)`: while one call waits, it
-keeps the lease of the open group (`Group::with_keep_lease(&keep)`). On the
-host (feature `std`): `replica_sqlite::host::Dir` (files, `fsync`, directory
-barrier) and `replica_core::host::{Dir, DirLease}` (object store and lease in
-a directory).
+on top; `replica_hopos::s3::lease_store` is the store of the lease task. On
+the host (feature `std`): `replica_sqlite::host::Dir` (files, `fsync`,
+directory barrier) and `replica_core::host::{Dir, DirLease}` (object store
+and lease in a directory).
 
 ## Limits
 

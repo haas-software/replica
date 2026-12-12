@@ -21,20 +21,23 @@
 //!    same token after a renewal; a lease lost to another holder ends the
 //!    group and nothing is published afterwards. Nothing is ever released: a
 //!    successor claims after the term, with a higher generation.
-//! 4. Restore on another node after a close, and a reader that follows.
+//! 4. Restore on another node after a close; a mirror (a reader without a
+//!    lease) that restores fully.
+//! 5. Opening: a life that follows the previous one of its volume opens
+//!    without the store; a volume another writer passed is restored and the
+//!    dropped pages are reported.
 //!
 //! SQLite's C runtime is process-global and the clock is a static: a [`Bed`]
 //! holds a lock, so the tests wait for each other.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use replica_core::{
     Error,
-    follow::{self, Follow, Outcome},
     group::{self, Bucket, Config, Group, Report},
     host::{Dir, DirLease},
     lanes::{Job, LaneSide, LaneStore, Offload},
     local::Name,
     object::{Object, Parallel, Replies, Store, StoreError},
-    prepare::Reason,
+    prepare::{self, Options, Reason},
     writer::{self, Backend, Lease, LeaseState, Phase, Role, discovery},
 };
 use replica_sqlite::{
@@ -1289,12 +1292,41 @@ fn a_volume_that_another_writer_passed_is_restored_and_reported() {
     assert!(!group.has_changes());
 }
 
+/// A mirror (a reader without a lease) restores fully from `current` every
+/// time it opens: no marker, no tracking, nothing written to the store.
+/// There is no incremental follow.
 #[test]
-fn a_reader_follows_with_increments_and_a_writer_continues_its_copy() {
-    let bed = Bed::new("follow");
+fn a_mirror_restores_fully_every_time_it_opens() {
+    let bed = Bed::new("mirror");
     sqlite!(engine);
     let verify = checker(&engine);
     let config = bed.config();
+    let (endpoint, name) = bed.bucket().identity();
+    let destination = config.destination(&endpoint, &name, "main.db").unwrap();
+    let namespace = config.namespace("main.db");
+    let mut reader = bed.bucket();
+    let mut copy = bed.local("r");
+    let mirror = |copy: &mut Local, reader: &mut Faulty| {
+        let options = Options {
+            namespace: &namespace,
+            destination: &destination,
+            path: Name::new("main.db").unwrap(),
+            page_limit: 1 << 25,
+            now: group::time_at(millis()).unwrap(),
+            adopt_local: false,
+        };
+        let puts = bed.faults.put_count();
+        let restored = prepare::mirror(copy, reader, options, |b, n| verify(b, n)).unwrap();
+        assert_eq!(bed.faults.put_count(), puts, "a mirror writes nothing");
+        restored
+    };
+    let rows = |copy: &mut Local| {
+        let mut db = engine.open_read_only_with(c"main.db", copy).unwrap();
+        count(&mut db, "SELECT count(*) FROM t")
+    };
+    // The store has nothing yet: nothing changes.
+    assert!(!mirror(&mut copy, &mut reader));
+    assert!(!copy.exists(c"main.db").unwrap());
     let lanes = Lanes::of(&bed, "a");
     let keeper = bed.claim("a").unwrap();
     let (writer, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
@@ -1304,45 +1336,16 @@ fn a_reader_follows_with_increments_and_a_writer_continues_its_copy() {
         assert_eq!(writer.flush().unwrap(), NONE);
     };
     insert("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)");
-    // The reader: no lease, restored from the store.
-    let (endpoint, name) = bed.bucket().identity();
-    let destination = config.destination(&endpoint, &name, "main.db").unwrap();
-    let path = Name::new("main.db").unwrap();
-    let mut follow =
-        Follow::new(&config.namespace("main.db"), &destination, path, 1 << 25).unwrap();
-    let mut reader = bed.bucket();
-    let mut copy = bed.local("r");
-    let check = |b: &mut Local, n: &Name| verify(b, n);
-    let out = follow.update(&mut copy, &mut reader, check).unwrap();
-    assert!(matches!(out, Outcome::Restored { .. }), "{out:?}");
-    let rows = |copy: &mut Local| {
-        let mut db = engine.open_read_only_with(c"main.db", copy).unwrap();
-        count(&mut db, "SELECT count(*) FROM t")
-    };
+    assert!(mirror(&mut copy, &mut reader));
     assert_eq!(rows(&mut copy), 1);
-    assert!(!follow.poll(&mut reader).unwrap());
-    // The writer publishes more: only the increments come in.
+    // The writer publishes more: the copy stays as it is until the mirror
+    // opens again, and then it has the newer rows.
     insert("INSERT INTO t VALUES (2)");
-    assert!(follow.poll(&mut reader).unwrap());
-    let out = follow.update(&mut copy, &mut reader, check).unwrap();
-    assert!(matches!(out, Outcome::Updated { .. }), "{out:?}");
+    assert_eq!(rows(&mut copy), 1);
+    assert!(mirror(&mut copy, &mut reader));
     assert_eq!(rows(&mut copy), 2);
-    assert_eq!(
-        follow.update(&mut copy, &mut reader, check).unwrap(),
-        Outcome::Current
-    );
-    // A writer on the directory of the reader continues that copy instead
-    // of making a new snapshot of it.
-    writer.close();
-    assert!(follow::is_follower(&mut copy, path).unwrap());
-    advance(TERM);
-    let keeper = bed.claim("r").expect("the term is over");
-    follow::release(&mut copy, path).unwrap();
-    assert!(!follow::is_follower(&mut copy, path).unwrap());
-    let lanes = Lanes::of(&bed, "r");
-    let (taken, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
-    assert!(!taken.prepare("main.db", bed.local("r"), &verify).unwrap());
-    assert!(!taken.has_changes(), "continued, no new snapshot");
+    assert!(!copy.exists(c"main.db.replica").unwrap(), "no marker");
+    assert!(!copy.exists(c"main.db.replica-restoring").unwrap());
 }
 
 /// A database that SQLite only created (an attached year file, 0 bytes) has

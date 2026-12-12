@@ -19,7 +19,6 @@ pub mod capture;
 pub mod compact;
 pub mod coverage;
 pub mod dirty;
-pub mod follow;
 pub mod group;
 #[cfg(feature = "std")]
 pub mod host;

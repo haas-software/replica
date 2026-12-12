@@ -3,7 +3,7 @@
 //! De eigenaar schrijft via de VFS gewoon door; van elke pagina die het beeld
 //! nog moet lezen, bewaart hij eerst de oude inhoud in de schaduw. De capture
 //! legt die over wat hij zelf uit de database las, dus het beeld is dat van het
-//! moment van [`crate::owner::Replica::begin_capture`]. Beide draaien op één
+//! moment van [`crate::owner::Replica::capture`]. Beide draaien op één
 //! kern: de lening op deze staat is kort en loopt nooit over opslag-I/O heen.
 use crate::{
     Error, Result,

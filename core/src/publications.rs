@@ -13,7 +13,7 @@
 //! gepubliceerd was).
 //!
 //! Daarom nummert de eigenaar zelf zijn captures ([`crate::owner::Replica::begun`],
-//! [`crate::owner::Pending::capture`], [`crate::owner::Synced::capture`]),
+//! [`crate::owner::Publication::capture`], [`crate::owner::Synced::capture`]),
 //! ook een hervatte upload van vóór een herstart. Dit is de gedeelde kijk
 //! erop per database, die [`crate::group::Group`] na elke stap bijwerkt
 //! ([`Publications::record`]): [`Publications::count`] is het nummer van de

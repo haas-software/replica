@@ -40,6 +40,39 @@ pub(crate) struct Bucket {
     pub rests: usize,
     /// The key of every PUT that reached the store (also one whose reply was lost).
     pub puts: Vec<String>,
+    /// A part of a key: the next PUT on a key that contains it times out at
+    /// the client ([`StoreError::Transport`]) and stays on its way
+    /// ([`Bucket::flying`]) until the server commits it ([`Bucket::land`]).
+    /// A timed-out PUT is not a cancelled PUT.
+    pub late: Option<String>,
+    /// The PUTs on their way: key, bytes, and whether it was a `put_new`.
+    pub flying: Vec<(String, Vec<u8>, bool)>,
+}
+impl Bucket {
+    /// The server commits every PUT that was on its way, in order. A
+    /// conditional PUT (`put_new`) on a key that exists by now is refused,
+    /// as `If-None-Match: *` is. Returns how many landed.
+    pub(crate) fn land(&mut self) -> usize {
+        let mut landed = 0;
+        for (key, bytes, new) in std::mem::take(&mut self.flying) {
+            if new && self.data.contains_key(&key) {
+                continue;
+            }
+            self.puts.push(key.clone());
+            self.data.insert(key, bytes);
+            landed += 1;
+        }
+        landed
+    }
+    /// Is this PUT the one that lands late? Then it is on its way from here.
+    fn hold(&mut self, key: &str, bytes: &[u8], new: bool) -> bool {
+        if !self.late.as_ref().is_some_and(|part| key.contains(part)) {
+            return false;
+        }
+        self.late = None;
+        self.flying.push((key.into(), bytes.to_vec(), new));
+        true
+    }
 }
 impl Store for Bucket {
     fn parallel(&self) -> Parallel {
@@ -58,6 +91,9 @@ impl Store for Bucket {
         self.rests += 1;
     }
     fn put(&mut self, key: &str, bytes: &[u8]) -> core::result::Result<(), StoreError> {
+        if self.hold(key, bytes, false) {
+            return Err(StoreError::Transport);
+        }
         let fail = self.put_reply_lost
             || self
                 .fail_put_match
@@ -77,6 +113,9 @@ impl Store for Bucket {
     fn put_new(&mut self, key: &str, bytes: &[u8]) -> core::result::Result<(), StoreError> {
         if self.data.contains_key(key) {
             return Err(StoreError::Exists);
+        }
+        if self.hold(key, bytes, true) {
+            return Err(StoreError::Transport);
         }
         self.put(key, bytes)
     }
@@ -119,9 +158,10 @@ impl Store for Bucket {
             .data
             .iter()
             .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| Object {
+            // As strict as S3 through `replica-s3`: a listing gives keys, no sizes.
+            .map(|(k, _)| Object {
                 key: k.clone(),
-                size: Some(v.len() as u64),
+                size: None,
             })
             .collect();
         if v.len() > limit {
