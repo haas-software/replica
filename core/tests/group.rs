@@ -34,6 +34,7 @@ use replica_core::{
     lanes::{Job, LaneSide, LaneStore, Offload},
     local::Name,
     object::{Object, Parallel, Replies, Store, StoreError},
+    prepare::Reason,
     writer::{self, Backend, Lease, LeaseState, Phase, Role, discovery},
 };
 use replica_sqlite::{
@@ -93,6 +94,11 @@ impl Report for Lines {
     }
     fn published(&self, file: &str) {
         self.0.borrow_mut().push(format!("published file={file}"));
+    }
+    fn restored(&self, file: &str, dropped: u64) {
+        self.0
+            .borrow_mut()
+            .push(format!("restored file={file} dropped={dropped}"));
     }
 }
 
@@ -1115,6 +1121,172 @@ fn two_databases_are_restored_on_another_node_after_a_close() {
     }
     assert!(!group.has_changes(), "restored is published");
     assert_eq!(lines.since(0), NONE);
+}
+
+/// A life that follows the previous life of its volume (the lease generation
+/// the claim found is the local token) opens every file without one store
+/// call, also while the store is down, and also a file that is new.
+#[test]
+fn a_life_that_follows_the_previous_one_opens_without_the_store() {
+    let bed = Bed::new("local");
+    sqlite!(engine);
+    let verify = checker(&engine);
+    {
+        let lanes = Lanes::of(&bed, "a");
+        let keeper = bed.claim("a").unwrap();
+        assert!(
+            !writer::take_over(&mut bed.local("a"), &keeper.lease).unwrap(),
+            "an empty volume follows nothing"
+        );
+        let (group, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
+        assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+        let sql = "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)";
+        write(&engine, &bed, &group, "a", "main.db", sql);
+        assert_eq!(group.flush().unwrap(), NONE);
+        // One more row that is not published before the close.
+        bed.faults.data_down.set(true);
+        write(
+            &engine,
+            &bed,
+            &group,
+            "a",
+            "main.db",
+            "INSERT INTO t VALUES (2)",
+        );
+        assert_eq!(group.flush().unwrap(), ["main.db"]);
+        group.close();
+    }
+    advance(TERM);
+    let lines = Lines::default();
+    let lanes = Lanes::of(&bed, "a");
+    let keeper = bed.claim("a").expect("the term is over");
+    assert!(writer::take_over(&mut bed.local("a"), &keeper.lease).unwrap());
+    let (group, calls) = group_of(&bed, &keeper, &lines, &lanes);
+    // The store is still down.
+    let puts = bed.faults.put_count();
+    assert_eq!(
+        group.open_local("main.db", bed.local("a")).unwrap(),
+        Reason::Continued
+    );
+    assert_eq!(
+        group.open_local("2026.db", bed.local("a")).unwrap(),
+        Reason::Bootstrap
+    );
+    assert_eq!(calls.get(), 0, "the owner called the store");
+    assert_eq!(bed.faults.put_count(), puts);
+    assert_eq!(lanes.queued(), 0);
+    assert_eq!(lines.since(0), NONE);
+    {
+        let mut handle = bed.local("a");
+        let mut vfs = group.vfs("main.db", &mut handle).unwrap();
+        let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
+        assert_eq!(count(&mut db, "SELECT count(*) FROM t"), 2);
+    }
+    assert!(group.unpublished().contains(&"main.db".to_string()));
+    let sql = "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (26)";
+    write(&engine, &bed, &group, "a", "2026.db", sql);
+    // The store answers again: the row of the previous life goes out, and
+    // the new file with it.
+    bed.faults.data_down.set(false);
+    assert_eq!(group.flush().unwrap(), NONE);
+    assert_eq!(calls.get(), 0, "the pump publishes, not the owner");
+    group.close();
+    advance(TERM);
+    let keeper = bed.claim("c").expect("the term is over");
+    assert_eq!(
+        restored(
+            &engine,
+            &bed,
+            &keeper,
+            "c",
+            "main.db",
+            "SELECT count(*) FROM t"
+        ),
+        2
+    );
+    assert_eq!(
+        restored(
+            &engine,
+            &bed,
+            &keeper,
+            "c",
+            "2026.db",
+            "SELECT sum(v) FROM t"
+        ),
+        26
+    );
+}
+
+/// The store wins (rule 5): `settle` says so and changes nothing; `prepare`
+/// restores and reports how many local pages were dropped.
+#[test]
+fn a_volume_that_another_writer_passed_is_restored_and_reported() {
+    let bed = Bed::new("wins");
+    sqlite!(engine);
+    let verify = checker(&engine);
+    // A: one row published, one row that never reaches the store.
+    {
+        let lanes = Lanes::of(&bed, "a");
+        let keeper = bed.claim("a").unwrap();
+        let (group, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
+        assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+        let sql = "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)";
+        write(&engine, &bed, &group, "a", "main.db", sql);
+        assert_eq!(group.flush().unwrap(), NONE);
+        bed.faults.data_down.set(true);
+        write(
+            &engine,
+            &bed,
+            &group,
+            "a",
+            "main.db",
+            "INSERT INTO t VALUES (2)",
+        );
+        assert_eq!(group.flush().unwrap(), ["main.db"]);
+        group.close();
+        bed.faults.data_down.set(false);
+    }
+    // B takes over, restores and publishes its own rows.
+    advance(TERM);
+    {
+        let lanes = Lanes::of(&bed, "b");
+        let keeper = bed.claim("b").expect("the term is over");
+        let (group, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
+        assert!(group.prepare("main.db", bed.local("b"), &verify).unwrap());
+        let sql = "INSERT INTO t VALUES (10); INSERT INTO t VALUES (20)";
+        write(&engine, &bed, &group, "b", "main.db", sql);
+        assert_eq!(group.flush().unwrap(), NONE);
+        group.close();
+    }
+    // A again, on its old volume.
+    advance(TERM);
+    let lines = Lines::default();
+    let lanes = Lanes::of(&bed, "a");
+    let keeper = bed.claim("a").expect("the term is over");
+    assert!(!writer::take_over(&mut bed.local("a"), &keeper.lease).unwrap());
+    let (group, _) = group_of(&bed, &keeper, &lines, &lanes);
+    let keys = bed.keys("replica/demo/");
+    let dropped = group.settle("main.db", bed.local("a")).unwrap();
+    assert!(dropped.is_some_and(|n| n > 0), "{dropped:?}");
+    assert!(
+        !group.has("main.db"),
+        "settle opens nothing when the store wins"
+    );
+    assert_eq!(lines.since(0), NONE);
+    assert!(group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    assert_eq!(
+        lines.since(0),
+        [format!(
+            "restored file=main.db dropped={}",
+            dropped.unwrap()
+        )]
+    );
+    assert_eq!(bed.keys("replica/demo/"), keys, "the open writes nothing");
+    let mut handle = bed.local("a");
+    let mut vfs = group.vfs("main.db", &mut handle).unwrap();
+    let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
+    assert_eq!(count(&mut db, "SELECT sum(v) FROM t"), 31, "the rows of B");
+    assert!(!group.has_changes());
 }
 
 #[test]

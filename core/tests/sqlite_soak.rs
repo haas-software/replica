@@ -170,8 +170,14 @@ fn sql_and_upload_failures_never_lose_commits_across_restart_and_compaction() {
             store.get_error = None;
             let committed = fs.cold().data("db").unwrap().to_vec();
             if cycle % 3 != 0 {
+                // The same volume starts again and nobody else held the
+                // lease: it opens without the store, whatever was on its way
+                // (v4; a compare with the store would let the store win over
+                // an interrupted snapshot, see `prepare`, rule 5).
                 fs = fs.cold();
-                r = prepare(&mut fs, &mut store, &mut heap, now + 3);
+                r = Replica::open_local(&mut fs, support::writer(), config(), at(now + 3))
+                    .unwrap()
+                    .expect("a local copy opens without the store");
                 assert_eq!(fs.cold().data("db").unwrap(), committed);
             }
             catch_up(&mut r, &mut fs, &mut store, now + 4);

@@ -157,6 +157,9 @@ pub struct Status {
     pub synced: Option<Time>,
     /// Laatste fout; transportfouten maken de generatie niet beschadigd.
     pub error: Option<Error>,
+    /// Bij het openen won de store van een lokale kopie: zoveel lokale
+    /// pagina's waren nog niet gepubliceerd en zijn vervallen.
+    pub dropped: Option<u64>,
 }
 /// De staat die eigenaar en VFS delen: de lokale marker en de tracking.
 pub struct State {
@@ -511,9 +514,11 @@ fn rest(state: &Rc<RefCell<State>>) -> Result<core::cell::RefMut<'_, State>> {
     state.try_borrow_mut().map_err(|_| Error::Busy)
 }
 impl Replica {
-    /// Prepare vóór SQLite openen, inclusief geverifieerde restore waar nodig.
-    /// Het [`Right`] uit [`crate::writer::claim`] ([`crate::writer::Lease::right`])
-    /// is het bewijs van de lease.
+    /// Opent vóór SQLite, vergeleken met de store ([`prepare::reconcile`], de
+    /// vijf regels), inclusief geverifieerde restore waar nodig. Roept de
+    /// store aan: nooit in een verzoek. Het [`Right`] uit
+    /// [`crate::writer::claim`] ([`crate::writer::Lease::right`]) is het
+    /// bewijs van de lease.
     pub fn prepare<B: Storage, S: Store>(
         b: &mut B,
         store: &mut S,
@@ -524,26 +529,66 @@ impl Replica {
     ) -> Result<Self> {
         config.validate()?;
         right.check(b)?;
-        let prepared = prepare::run(
-            b,
-            store,
-            prepare::Options {
-                namespace: &config.namespace,
-                destination: &config.destination,
-                path: config.path,
-                page_limit: config.pages,
-                now,
-                adopt_local: config.adopt_local,
-            },
-            verify,
-        )?;
+        let prepared = prepare::reconcile(b, store, Self::options(&config, now), verify)?;
+        Ok(Self::opened(config, right, prepared))
+    }
+    /// Opent vóór SQLite zonder de store ([`prepare::open_local`]), voor een
+    /// leven dat aansluit op het vorige van dit volume
+    /// ([`crate::writer::take_over`]) of een bestand dat de host zelf net uit
+    /// de store herstelde. `None`: dit bestand kan niet zonder de store.
+    pub fn open_local<B: Storage>(
+        b: &mut B,
+        right: Right,
+        config: Config,
+        now: Time,
+    ) -> Result<Option<Self>> {
+        config.validate()?;
+        right.check(b)?;
+        let prepared = prepare::open_local(b, Self::options(&config, now))?;
+        Ok(prepared.map(|p| Self::opened(config, right, p)))
+    }
+    /// Als [`Replica::prepare`], zonder het herstel: wint de store, dan is
+    /// er niets veranderd en komt terug hoeveel lokale pagina's zouden
+    /// vervallen; de host herstelt zelf en opent met [`Replica::open_local`].
+    pub fn settle<B: Storage, S: Store>(
+        b: &mut B,
+        store: &mut S,
+        right: Right,
+        config: Config,
+        now: Time,
+    ) -> Result<core::result::Result<Self, u64>> {
+        config.validate()?;
+        right.check(b)?;
+        match prepare::settle(b, store, &Self::options(&config, now))? {
+            prepare::Settled::Local(p) => Ok(Ok(Self::opened(config, right, *p))),
+            prepare::Settled::Restore { dropped } => Ok(Err(dropped)),
+        }
+    }
+    fn options(config: &Config, now: Time) -> prepare::Options<'_> {
+        prepare::Options {
+            namespace: &config.namespace,
+            destination: &config.destination,
+            path: config.path,
+            page_limit: config.pages,
+            now,
+            adopt_local: config.adopt_local,
+        }
+    }
+    fn opened(config: Config, right: Right, prepared: prepare::Prepared) -> Self {
         let status = Status {
             reason: prepared.reason,
             attempted: None,
             synced: None,
             error: None,
+            dropped: prepared.dropped,
         };
-        Ok(Self {
+        // Een intentie van vóór de herstart: de pomp verstuurt haar opnieuw.
+        let outstanding = prepared.intent.map(|intent| Publication {
+            intent,
+            right: right.clone(),
+            capture: 0,
+        });
+        Self {
             config,
             right,
             state: Rc::new(RefCell::new(State {
@@ -555,11 +600,11 @@ impl Replica {
             maintenance_at: None,
             pending: false,
             maintaining: false,
-            outstanding: None,
+            outstanding,
             begun: 0,
             confirmed: 0,
             empty: None,
-        })
+        }
     }
     /// Hoeveel captures in dit leven begonnen, gepubliceerd of onderweg. Een
     /// write van nu staat in de store zodra [`Replica::confirmed`] hier
@@ -700,8 +745,8 @@ impl Replica {
                 self.pending = true;
                 Ok(Some(publication))
             }
-            Ok(None) => self.settle(Ok(Synced::default()), now).map(|_| None),
-            Err(e) => self.settle(Err(e), now).map(|_| None),
+            Ok(None) => self.done(Ok(Synced::default()), now).map(|_| None),
+            Err(e) => self.done(Err(e), now).map(|_| None),
         }
     }
     /// Stap 3, in rust: de uitkomst van [`Publication::send`].
@@ -753,7 +798,7 @@ impl Replica {
                 Err(e)
             }
         };
-        self.settle(result, now)
+        self.done(result, now)
     }
     /// Het onderhoud als losse taak: hoogstens eens per minuut, nooit naast
     /// een andere taak. Legt de frontier op `now` duurzaam vast, zodat elk
@@ -821,7 +866,7 @@ impl Replica {
             }
         }
     }
-    fn settle(&mut self, result: Result<Synced>, now: Time) -> Result<Synced> {
+    fn done(&mut self, result: Result<Synced>, now: Time) -> Result<Synced> {
         self.status.error = result.as_ref().err().copied();
         if result.is_ok() {
             self.status.synced = Some(now);

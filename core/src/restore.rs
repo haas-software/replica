@@ -148,6 +148,14 @@ impl Verified {
         let s = self.0;
         let intent = s.destination.suffix(".replica-restoring")?;
         local::write(b, &intent, generation.as_bytes())?;
+        // De marker van een kopie die hier vervangen wordt, gaat weg zodra de
+        // intentie staat en vóór er één pagina verandert: een crash na de
+        // kopie vindt dan een database zonder marker (een nieuwe snapshot van
+        // wat de store had), nooit de oude marker op de nieuwe pagina's.
+        let marker = s.destination.suffix(".replica")?;
+        if b.exists(marker.cstr()?)? {
+            b.remove(marker.cstr()?, true)?;
+        }
         let journal = s.destination.suffix("-journal")?;
         if b.exists(journal.cstr()?)? {
             b.remove(journal.cstr()?, true)?;

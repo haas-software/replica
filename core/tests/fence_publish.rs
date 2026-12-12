@@ -69,7 +69,7 @@ fn current_set_late_by_an_older_writer_is_put_back() {
                 86400,
                 &mut Open(token)
             ),
-            Err(Error::Unproven)
+            Err(Error::State)
         );
         assert_eq!(current(&mut bucket), ZOMBIE.as_bytes());
     }

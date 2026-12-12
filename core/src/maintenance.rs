@@ -358,7 +358,7 @@ fn run_with<B: Storage, S: Store, F: Fence<B, S>>(
 /// snapshot van die andere generatie een lager token heeft dan deze
 /// schrijver: dan zette een oude schrijver hem nog, na de overname (zijn
 /// generatievernieuwing was onderweg). Deze ronde zet current dan terug.
-/// Anders [`Error::Unproven`], zoals altijd.
+/// Anders [`Error::State`]: geen bewijs, niets aangeraakt.
 pub fn generations<B: Storage, S: Store, F: Fence<B, S>>(
     b: &mut B,
     store: &mut S,
@@ -388,7 +388,7 @@ pub fn generations<B: Storage, S: Store, F: Fence<B, S>>(
             })
             .map_or(0, |m| m.lease);
         if lease == 0 || lease >= fence.token() {
-            return Err(Error::Unproven);
+            return Err(Error::State);
         }
         fence.deletes(b, store)?;
         fence.write(b)?;

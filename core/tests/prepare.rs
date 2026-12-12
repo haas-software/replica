@@ -1,4 +1,6 @@
-//! Boot mag geen bestaande lokale of remote gegevens als lege bootstrap behandelen.
+//! De vijf open-regels van `prepare::reconcile` op formaatniveau: wat de store
+//! van een andere schrijver heeft, wordt nooit vervangen; geen uitkomst houdt
+//! een database dicht.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
@@ -109,11 +111,31 @@ fn write(fs: &mut Fs, marker: &mut LocalMarker, tracking: &mut Tracking, value: 
     v.sync(id, 3).unwrap();
     v.close(id).unwrap();
 }
+/// Wat de store nu heeft, als bewijs dat een open er niets aan veranderde.
+fn third(bucket: &mut Bucket, generation: &str) -> Vec<u8> {
+    let prefix = replication::generation_prefix(NS, generation).unwrap();
+    let layout = object::layout(bucket, &prefix).unwrap();
+    let mut restored = Fs::default();
+    restore::stage(
+        &mut restored,
+        bucket,
+        &layout,
+        None,
+        Name::new("copy").unwrap(),
+        100,
+    )
+    .unwrap()
+    .verify(&mut restored, |_, _| Ok(()))
+    .unwrap()
+    .publish(&mut restored, generation)
+    .unwrap();
+    restored.cold().data("copy").unwrap().to_vec()
+}
 #[test]
-fn empty_bootstrap_is_distinct_from_missing_current_with_archive() {
+fn rule_1_nothing_local_bootstraps_only_when_the_store_has_no_current() {
     let mut fs = Fs::default();
     let mut bucket = Bucket::default();
-    let result = prepare::run(
+    let result = prepare::reconcile(
         &mut fs,
         &mut bucket,
         options(&destination(), false),
@@ -121,59 +143,100 @@ fn empty_bootstrap_is_distinct_from_missing_current_with_archive() {
     )
     .unwrap();
     assert_eq!(result.reason, Reason::Bootstrap);
+    assert_eq!(result.dropped, None);
     assert!(!result.marker.value.complete);
     assert!(fs.data("db").is_none());
+    // Losse objecten zonder `current` (een eerste snapshot die nooit afkwam)
+    // zijn geen herstelpunt: v4 begint, waar v3 `Unproven` gaf en dicht bleef.
     let mut fs = Fs::default();
-    bucket
-        .data
-        .insert(format!("{NS}/generations/old/data/part"), vec![1]);
-    assert!(matches!(
-        prepare::run(
-            &mut fs,
-            &mut bucket,
-            options(&destination(), false),
-            |_, _| Ok(())
-        ),
-        Err(Error::Unproven)
-    ));
+    let stray = format!("{NS}/generations/old/data/part");
+    bucket.data.insert(stray.clone(), vec![1]);
+    let result = prepare::reconcile(
+        &mut fs,
+        &mut bucket,
+        options(&destination(), false),
+        |_, _| panic!("niets om te herstellen"),
+    )
+    .unwrap();
+    assert_eq!(result.reason, Reason::Bootstrap);
     assert!(fs.data("db").is_none());
+    assert_eq!(bucket.data.len(), 1, "de open schrijft niets in de store");
+    assert!(bucket.data.contains_key(&stray));
+    // Met een `current`: herstellen.
+    let mut fs = Fs::default();
+    remote(&mut bucket, OLD, 1, 2);
+    let result = prepare::reconcile(
+        &mut fs,
+        &mut bucket,
+        options(&destination(), false),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(result.reason, Reason::Restored);
+    assert_eq!(result.dropped, None, "er was lokaal niets");
+    assert_eq!(&fs.cold().data("db").unwrap()[512..], &[2; 512]);
 }
 #[test]
-fn unproven_local_database_requires_explicit_adoption() {
-    let mut fs = Fs::default();
-    local::write(&mut fs, &Name::new("db").unwrap(), b"local truth").unwrap();
+fn rule_1_a_local_file_without_marker_is_replaced_unless_adopted() {
+    // v3 gaf `Unproven` en bleef dicht; v4: zonder marker weet de lokale kopie
+    // niets van de store, dus de store wint. Alleen een expliciete adoptie
+    // (migratie) maakt van het lokale bestand de bron.
     let mut bucket = Bucket::default();
     remote(&mut bucket, OLD, 1, 2);
-    assert!(matches!(
-        prepare::run(
-            &mut fs,
-            &mut bucket,
-            options(&destination(), false),
-            |_, _| Ok(())
-        ),
-        Err(Error::Unproven)
-    ));
-    assert_eq!(fs.data("db").unwrap(), b"local truth");
-    let prepared = prepare::run(
+    let objects = bucket.data.clone();
+    let mut fs = Fs::default();
+    local::write(&mut fs, &Name::new("db").unwrap(), b"local truth").unwrap();
+    let prepared = prepare::reconcile(
         &mut fs,
         &mut bucket,
         options(&destination(), true),
-        |_, _| Ok(()),
+        |_, _| panic!("adoptie herstelt niet"),
     )
     .unwrap();
     assert_eq!(prepared.reason, Reason::Bootstrap);
     assert_eq!(fs.data("db").unwrap(), b"local truth");
+    assert_eq!(bucket.data, objects);
+    let mut fs = Fs::default();
+    local::write(&mut fs, &Name::new("db").unwrap(), b"local truth").unwrap();
+    let prepared = prepare::reconcile(
+        &mut fs,
+        &mut bucket,
+        options(&destination(), false),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(prepared.reason, Reason::Restored);
+    assert_eq!(
+        prepared.dropped,
+        Some(0),
+        "zonder marker is er niets te tellen"
+    );
+    assert_eq!(
+        (
+            prepared.marker.value.generation.as_str(),
+            prepared.marker.value.sequence
+        ),
+        (OLD, 1)
+    );
+    assert_eq!(&fs.cold().data("db").unwrap()[512..], &[2; 512]);
+    assert_eq!(bucket.data, objects, "de store onaangeroerd");
 }
 #[test]
-fn remote_generation_replaces_only_a_clean_older_database() {
-    for clean in [false, true] {
+fn rule_5_another_generation_in_the_store_wins_also_over_unpublished_pages() {
+    // v3 herstelde alleen over een schone kopie en gaf anders `Unproven`.
+    for dirty in [false, true] {
         let mut fs = Fs::default();
-        let _ = local(&mut fs, clean);
+        let (mut marker, mut tracking) = local(&mut fs, !dirty);
+        if dirty {
+            write(&mut fs, &mut marker, &mut tracking, 8);
+        }
         let mut bucket = Bucket::default();
         remote(&mut bucket, NEW, 1, 9);
+        let objects = bucket.data.clone();
         let mut verified = false;
-        let result = prepare::run(
-            &mut fs,
+        let mut cold = fs.cold();
+        let prepared = prepare::reconcile(
+            &mut cold,
             &mut bucket,
             options(&destination(), false),
             |b, name| {
@@ -182,142 +245,163 @@ fn remote_generation_replaces_only_a_clean_older_database() {
                 verified = true;
                 Ok(())
             },
-        );
-        if clean {
-            let prepared = result.unwrap();
-            assert_eq!(prepared.reason, Reason::Restored);
-            assert_eq!(prepared.marker.value.generation, NEW);
-            assert!(verified);
-            assert_eq!(&fs.cold().data("db").unwrap()[512..], &[9; 512]);
-        } else {
-            assert!(matches!(result, Err(Error::Unproven)));
-            assert!(!verified);
-            assert_eq!(&fs.data("db").unwrap()[512..], &[2; 512]);
-        }
+        )
+        .unwrap();
+        assert_eq!(prepared.reason, Reason::Restored);
+        assert_eq!(prepared.dropped, Some(u64::from(dirty)));
+        assert_eq!(prepared.marker.value.generation, NEW);
+        assert!(prepared.marker.value.complete && prepared.marker.value.clean);
+        assert!(prepared.tracking.pending().unwrap().is_empty());
+        assert!(verified);
+        assert_eq!(&cold.cold().data("db").unwrap()[512..], &[9; 512]);
+        assert_eq!(bucket.data, objects, "de store onaangeroerd");
     }
 }
 #[test]
-fn snapshot_fallback_keeps_local_writes_and_can_retry_an_unknown_commit() {
+fn rules_2_and_3_with_a_broken_dirty_log_give_a_new_snapshot_from_the_local_database() {
     for (remote_ahead, broken_log) in [(true, false), (true, true), (false, true)] {
-        for restart in [false, true] {
-            for accepted in [false, true] {
-                let mut fs = Fs::default();
-                let (mut marker, mut tracking) = local(&mut fs, true);
-                write(&mut fs, &mut marker, &mut tracking, 9);
-                write(&mut fs, &mut marker, &mut tracking, 8);
-                if broken_log {
-                    for suffix in [".replica-dirty-a", ".replica-dirty-b"] {
-                        local::write(
-                            &mut fs,
-                            &Name::new("db").unwrap().suffix(suffix).unwrap(),
-                            b"broken",
-                        )
-                        .unwrap();
-                    }
-                }
-                let mut bucket = Bucket::default();
-                remote(&mut bucket, OLD, 1, 2);
-                if remote_ahead {
-                    // Ons eigen manifest landde, de marker bleef onzeker (een
-                    // crash midden in de publicatie): het draagt ons token.
-                    marker.value.uncertain = 2;
-                    marker.value.uncertain_lease = 7;
-                    marker.save(&mut fs).unwrap();
-                    remote_by(&mut bucket, OLD, 2, 9, 7);
-                }
-                let mut cold = fs.cold();
-                let mut prepared = prepare::run(
-                    &mut cold,
-                    &mut bucket,
-                    options(&destination(), false),
-                    |_, _| panic!("must continue local lineage"),
+        let mut fs = Fs::default();
+        let (mut marker, mut tracking) = local(&mut fs, true);
+        write(&mut fs, &mut marker, &mut tracking, 9);
+        write(&mut fs, &mut marker, &mut tracking, 8);
+        if broken_log {
+            for suffix in [".replica-dirty-a", ".replica-dirty-b"] {
+                local::write(
+                    &mut fs,
+                    &Name::new("db").unwrap().suffix(suffix).unwrap(),
+                    b"broken",
                 )
                 .unwrap();
-                assert_eq!(prepared.reason, Reason::NewSnapshot);
-                assert!(!prepared.marker.value.complete);
-                assert!(prepared.marker.value.previous.is_empty());
-                write(&mut cold, &mut prepared.marker, &mut prepared.tracking, 7);
-                let source = cold.cold().data("db").unwrap().to_vec();
-                bucket.fail_put_match = Some("snapshot".into());
-                bucket.fail_before_put = !accepted;
-                bucket.get_error = Some(StoreError::Transport);
-                assert!(
-                    Batch::capture(
-                        &mut cold,
-                        Name::new("db").unwrap(),
-                        &prepared.tracking,
-                        &prepared.marker,
-                        65536
-                    )
-                    .unwrap()
-                    .unwrap()
-                    .publish(
-                        &mut cold,
-                        &mut bucket,
-                        NS,
-                        &mut prepared.marker,
-                        &mut prepared.tracking,
-                        at(21),
-                        0,
-                    )
-                    .is_err()
-                );
-                assert_eq!(prepared.marker.value.uncertain, 1);
-                bucket.fail_put_match = None;
-                bucket.get_error = None;
-                if restart {
-                    cold = cold.cold();
-                    prepared = prepare::run(
-                        &mut cold,
-                        &mut bucket,
-                        options(&destination(), false),
-                        |_, _| panic!("local writes must survive the retry"),
-                    )
-                    .unwrap();
-                } else {
-                    replication::resolve(&mut cold, &mut bucket, NS, &mut prepared.marker).unwrap();
-                }
-                Batch::capture(
-                    &mut cold,
-                    Name::new("db").unwrap(),
-                    &prepared.tracking,
-                    &prepared.marker,
-                    65536,
-                )
-                .unwrap()
-                .unwrap()
-                .publish(
-                    &mut cold,
-                    &mut bucket,
-                    NS,
-                    &mut prepared.marker,
-                    &mut prepared.tracking,
-                    at(22),
-                    0,
-                )
-                .unwrap();
-                assert!(prepared.marker.value.complete && prepared.marker.value.clean);
-                assert_eq!(cold.cold().data("db").unwrap(), source);
-                let prefix =
-                    replication::generation_prefix(NS, &prepared.marker.value.generation).unwrap();
-                let layout = object::layout(&mut bucket, &prefix).unwrap();
-                let mut restored = Fs::default();
-                restore::stage(
-                    &mut restored,
-                    &mut bucket,
-                    &layout,
-                    None,
-                    Name::new("copy").unwrap(),
-                    100,
-                )
-                .unwrap()
-                .verify(&mut restored, |_, _| Ok(()))
-                .unwrap()
-                .publish(&mut restored, &prepared.marker.value.generation)
-                .unwrap();
-                assert_eq!(restored.cold().data("copy").unwrap(), source);
             }
         }
+        let mut bucket = Bucket::default();
+        remote(&mut bucket, OLD, 1, 2);
+        if remote_ahead {
+            // Ons eigen manifest landde, de marker bleef onzeker (een
+            // crash midden in de publicatie): het draagt ons token.
+            marker.value.uncertain = 2;
+            marker.value.uncertain_lease = 7;
+            marker.save(&mut fs).unwrap();
+            remote_by(&mut bucket, OLD, 2, 9, 7);
+        }
+        let mut cold = fs.cold();
+        let mut prepared = prepare::reconcile(
+            &mut cold,
+            &mut bucket,
+            options(&destination(), false),
+            |_, _| panic!("must continue local lineage"),
+        )
+        .unwrap();
+        assert_eq!(prepared.dropped, None);
+        assert_eq!(prepared.marker.value.uncertain, 0);
+        if broken_log {
+            // Zonder betrouwbaar log is niet te zeggen wat veranderde.
+            assert_eq!(prepared.reason, Reason::NewSnapshot);
+            assert!(!prepared.marker.value.complete);
+            assert!(prepared.marker.value.previous.is_empty());
+        } else {
+            // Regel 3: bevestigd; de dirty set blijft als veilige superset.
+            assert_eq!(prepared.reason, Reason::Continued);
+            assert!(prepared.marker.value.complete && !prepared.marker.value.clean);
+            assert_eq!(
+                (prepared.marker.value.sequence, prepared.marker.value.lease),
+                (2, 7)
+            );
+            assert_eq!(prepared.tracking.pending().unwrap(), [2]);
+        }
+        assert_eq!(&cold.data("db").unwrap()[512..], &[8; 512]);
+        write(&mut cold, &mut prepared.marker, &mut prepared.tracking, 7);
+        let source = cold.cold().data("db").unwrap().to_vec();
+        Batch::capture(
+            &mut cold,
+            Name::new("db").unwrap(),
+            &prepared.tracking,
+            &prepared.marker,
+            65536,
+        )
+        .unwrap()
+        .unwrap()
+        .publish(
+            &mut cold,
+            &mut bucket,
+            NS,
+            &mut prepared.marker,
+            &mut prepared.tracking,
+            at(22),
+            7,
+        )
+        .unwrap();
+        assert!(prepared.marker.value.complete && prepared.marker.value.clean);
+        assert_eq!(cold.cold().data("db").unwrap(), source);
+        assert_eq!(
+            third(&mut bucket, &prepared.marker.value.generation),
+            source
+        );
+    }
+}
+#[test]
+fn rule_5_an_interrupted_snapshot_of_a_volume_that_lost_the_lease_loses_to_the_store() {
+    // Een nieuwe snapshot (kapot log) die niet afkwam, en dan een open zonder
+    // aansluiting (een ander had de lease): `current` wijst nog naar OLD, de
+    // store wint en de lokale writes vervallen. Met aansluiting begint
+    // dezelfde snapshot opnieuw vanaf lokaal (`open_local`, open_rules.rs).
+    for accepted in [false, true] {
+        let mut fs = Fs::default();
+        let (mut marker, mut tracking) = local(&mut fs, true);
+        write(&mut fs, &mut marker, &mut tracking, 9);
+        for suffix in [".replica-dirty-a", ".replica-dirty-b"] {
+            local::write(
+                &mut fs,
+                &Name::new("db").unwrap().suffix(suffix).unwrap(),
+                b"broken",
+            )
+            .unwrap();
+        }
+        let mut bucket = Bucket::default();
+        remote(&mut bucket, OLD, 1, 2);
+        let mut cold = fs.cold();
+        let mut prepared = prepare::reconcile(
+            &mut cold,
+            &mut bucket,
+            options(&destination(), false),
+            |_, _| panic!("regel 2"),
+        )
+        .unwrap();
+        assert_eq!(prepared.reason, Reason::NewSnapshot);
+        bucket.fail_put_match = Some("snapshot".into());
+        bucket.fail_before_put = !accepted;
+        bucket.get_error = Some(StoreError::Transport);
+        assert!(
+            Batch::capture(
+                &mut cold,
+                Name::new("db").unwrap(),
+                &prepared.tracking,
+                &prepared.marker,
+                65536
+            )
+            .unwrap()
+            .unwrap()
+            .publish(
+                &mut cold,
+                &mut bucket,
+                NS,
+                &mut prepared.marker,
+                &mut prepared.tracking,
+                at(21),
+                0,
+            )
+            .is_err()
+        );
+        assert_eq!(prepared.marker.value.uncertain, 1);
+        bucket.fail_put_match = None;
+        bucket.get_error = None;
+        let objects = bucket.data.clone();
+        let (result, verified, cold) = reopen(&cold, &mut bucket);
+        assert_eq!(result, Ok((Reason::Restored, Some(2))));
+        assert!(verified);
+        assert_eq!(&cold.cold().data("db").unwrap()[512..], &[2; 512]);
+        assert_eq!(bucket.data, objects, "de store onaangeroerd");
+        assert_eq!(bucket.data[&format!("{NS}/current")], OLD.as_bytes());
     }
 }
 #[test]
@@ -327,7 +411,7 @@ fn clean_resume_invalidates_marker_before_the_next_write() {
     let mut bucket = Bucket::default();
     remote(&mut bucket, OLD, 1, 2);
     let mut cold = fs.cold();
-    let mut prepared = prepare::run(
+    let mut prepared = prepare::reconcile(
         &mut cold,
         &mut bucket,
         options(&destination(), false),
@@ -345,46 +429,55 @@ fn clean_resume_invalidates_marker_before_the_next_write() {
     );
 }
 #[test]
-fn incomplete_renewal_continues_previous_with_changes() {
+fn an_interrupted_renewal_starts_a_fresh_snapshot_from_the_local_database() {
+    // v3 viel terug op de vorige generatie en ging daar incrementeel door
+    // (`Continued`); v4 hervat geen snapshot: een nieuwe, vanaf lokaal. De
+    // tip is nog ons bevestigde manifest, dus de lokale writes blijven.
     let mut fs = Fs::default();
     let (mut marker, mut tracking) = local(&mut fs, true);
     replication::renew(&mut fs, &mut marker, at(20)).unwrap();
     write(&mut fs, &mut marker, &mut tracking, 8);
     let mut bucket = Bucket::default();
     remote(&mut bucket, OLD, 1, 2);
-    let prepared = prepare::run(
-        &mut fs.cold(),
+    let objects = bucket.data.clone();
+    let mut cold = fs.cold();
+    let prepared = prepare::reconcile(
+        &mut cold,
         &mut bucket,
         options(&destination(), false),
-        |_, _| Ok(()),
+        |_, _| panic!("de tip is ons eigen manifest"),
     )
     .unwrap();
-    assert_eq!(prepared.reason, Reason::Continued);
-    assert_eq!(prepared.marker.value.generation, OLD);
-    assert_eq!(prepared.tracking.pending().unwrap(), [2]);
+    assert_eq!(prepared.reason, Reason::NewSnapshot);
+    assert_eq!(prepared.dropped, None);
+    assert!(!prepared.marker.value.complete);
+    assert_ne!(prepared.marker.value.generation, OLD);
+    assert_eq!(&cold.data("db").unwrap()[512..], &[8; 512]);
+    assert_eq!(bucket.data, objects, "de open schrijft niets in de store");
 }
 #[test]
-fn proven_damage_repairs_own_generation_but_transport_never_becomes_bootstrap() {
+fn rule_4_proven_damage_repairs_from_local_but_transport_never_becomes_bootstrap() {
     let mut fs = Fs::default();
     let _ = local(&mut fs, false);
     let mut bucket = Bucket::default();
     remote(&mut bucket, OLD, 1, 2);
     let prefix = replication::generation_prefix(NS, OLD).unwrap();
     bucket.data.remove(&format!("{prefix}data/1"));
-    let prepared = prepare::run(
+    let prepared = prepare::reconcile(
         &mut fs,
         &mut bucket,
         options(&destination(), false),
-        |_, _| Ok(()),
+        |_, _| panic!("de store is beschadigd"),
     )
     .unwrap();
     assert_eq!(prepared.reason, Reason::Repair);
-    assert_eq!(prepared.marker.value.repair_from, OLD);
+    assert!(!prepared.marker.value.complete);
     assert!(prepared.marker.value.previous.is_empty());
+    assert_eq!(&fs.data("db").unwrap()[512..], &[2; 512]);
     bucket.get_error = Some(StoreError::Denied);
     let mut empty = Fs::default();
     assert!(matches!(
-        prepare::run(
+        prepare::reconcile(
             &mut empty,
             &mut bucket,
             options(&destination(), false),
@@ -393,6 +486,45 @@ fn proven_damage_repairs_own_generation_but_transport_never_becomes_bootstrap() 
         Err(Error::Object(StoreError::Denied))
     ));
     assert!(empty.files.is_empty());
+    // Ook met een lokale kopie: een store die niet antwoordt is geen lege store.
+    let mut fs = Fs::default();
+    let _ = local(&mut fs, false);
+    let files = fs.cold().stable;
+    bucket.get_error = Some(StoreError::Transport);
+    assert!(matches!(
+        prepare::reconcile(
+            &mut fs,
+            &mut bucket,
+            options(&destination(), false),
+            |_, _| Ok(())
+        ),
+        Err(Error::Object(StoreError::Transport))
+    ));
+    assert_eq!(fs.cold().stable, files);
+}
+#[test]
+fn rule_4_a_store_behind_us_in_our_own_generation_is_repaired_from_local() {
+    // De marker staat op 3, de store heeft van onze generatie nog 1 en 2
+    // (het nieuwste manifest ging verloren): lokaal is de bron.
+    let mut fs = Fs::default();
+    let (mut marker, _) = published(&mut fs, true, 1);
+    marker.value.sequence = 3;
+    marker.value.at = at(3);
+    marker.save(&mut fs).unwrap();
+    let mut tracking = Tracking::new(Name::new("db").unwrap(), 100).unwrap();
+    tracking.reset_confirmed(&mut fs, OLD, 3, 512).unwrap();
+    let mut bucket = Bucket::default();
+    remote_by(&mut bucket, OLD, 1, 2, 1);
+    remote_by(&mut bucket, OLD, 2, 9, 1);
+    let objects = bucket.data.clone();
+    let (result, verified, cold) = reopen(&fs, &mut bucket);
+    assert_eq!(result, Ok((Reason::Repair, None)));
+    assert!(!verified);
+    assert_eq!(&cold.data("db").unwrap()[512..], &[2; 512]);
+    assert_eq!(bucket.data, objects);
+    let marker = LocalMarker::load(&mut cold.cold(), Name::new("db").unwrap()).unwrap();
+    assert!(!marker.value.complete);
+    assert_eq!(marker.value.repair_from, OLD);
 }
 /// Een lokale database op OLD sequence 1, gepubliceerd onder token `lease`.
 fn published(fs: &mut Fs, clean: bool, lease: u64) -> (LocalMarker, Tracking) {
@@ -401,20 +533,24 @@ fn published(fs: &mut Fs, clean: bool, lease: u64) -> (LocalMarker, Tracking) {
     marker.save(fs).unwrap();
     (marker, tracking)
 }
-/// Prepare op de koude bestanden, met de verificatie als bewijs van een herstel.
-fn reopen(fs: &Fs, bucket: &mut Bucket) -> (Result<Reason, Error>, bool, Fs) {
+/// Reconcile op de koude bestanden, met de verificatie als bewijs van een
+/// herstel: de reden en hoeveel lokale pagina's vervielen.
+#[allow(clippy::type_complexity)]
+fn reopen(fs: &Fs, bucket: &mut Bucket) -> (Result<(Reason, Option<u64>), Error>, bool, Fs) {
     let mut cold = fs.cold();
     let mut verified = false;
-    let result = prepare::run(&mut cold, bucket, options(&destination(), false), |_, _| {
+    let result = prepare::reconcile(&mut cold, bucket, options(&destination(), false), |_, _| {
         verified = true;
         Ok(())
     })
-    .map(|p| p.reason);
+    .map(|p| (p.reason, p.dropped));
     (result, verified, cold)
 }
 #[test]
-fn the_work_of_another_writer_is_restored_over_a_clean_volume_and_never_over_own_work() {
+fn rule_5_the_work_of_another_writer_is_restored_also_over_own_unpublished_work() {
     // A publiceerde sequence 1 onder token 1; B (token 2) publiceerde 2 en 3.
+    // v3 opende met eigen ongepubliceerd werk niet (`ForeignAhead`); v4: de
+    // store wint en zegt hoeveel pagina's vervielen. In beide: B's werk blijft.
     for dirty_writes in [false, true] {
         for clean in [true, false] {
             let mut fs = Fs::default();
@@ -427,28 +563,29 @@ fn the_work_of_another_writer_is_restored_over_a_clean_volume_and_never_over_own
             remote_by(&mut bucket, OLD, 2, 9, 2);
             remote_by(&mut bucket, OLD, 3, 7, 2);
             let objects = bucket.data.clone();
-            let files = fs.cold().stable;
             let (result, verified, cold) = reopen(&fs, &mut bucket);
             assert_eq!(bucket.data, objects, "de store onaangeroerd");
-            if clean && !dirty_writes {
-                assert_eq!(result, Ok(Reason::Restored));
-                assert!(verified);
-                assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
-                let marker = LocalMarker::load(&mut cold.cold(), Name::new("db").unwrap()).unwrap();
-                assert_eq!(
-                    (marker.value.generation.as_str(), marker.value.sequence),
-                    (OLD, 3)
-                );
-            } else {
-                assert_eq!(result, Err(Error::ForeignAhead));
-                assert!(!verified);
-                assert_eq!(cold.cold().stable, files, "lokale bestanden onaangeroerd");
-            }
+            assert_eq!(
+                result,
+                Ok((Reason::Restored, Some(u64::from(dirty_writes))))
+            );
+            assert!(verified);
+            assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
+            let marker = LocalMarker::load(&mut cold.cold(), Name::new("db").unwrap()).unwrap();
+            assert_eq!(
+                (
+                    marker.value.generation.as_str(),
+                    marker.value.sequence,
+                    marker.value.lease
+                ),
+                (OLD, 3, 2)
+            );
+            assert!(marker.value.complete && marker.value.clean);
         }
     }
 }
 #[test]
-fn a_restored_old_volume_never_overrides_later_work_of_the_same_lease() {
+fn rule_5_a_restored_old_volume_never_overrides_later_work_of_the_same_lease() {
     // Een teruggezet volume uit hetzelfde leven van A: de marker staat op 1,
     // A zelf publiceerde daarna nog 2 en 3 onder hetzelfde token. Hetzelfde
     // token bewijst dus niets; alleen het ene onzekere manifest is van ons.
@@ -459,28 +596,26 @@ fn a_restored_old_volume_never_overrides_later_work_of_the_same_lease() {
         for seq in 1..=3 {
             remote_by(&mut bucket, OLD, seq, seq as u8 + 4, 1);
         }
+        let objects = bucket.data.clone();
         let (result, verified, cold) = reopen(&fs, &mut bucket);
-        if clean {
-            assert_eq!(result, Ok(Reason::Restored));
-            assert!(verified);
-            assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
-        } else {
-            assert_eq!(result, Err(Error::ForeignAhead));
-            assert_eq!(&cold.data("db").unwrap()[512..], &[2; 512]);
-        }
+        assert_eq!(result, Ok((Reason::Restored, Some(0))));
+        assert!(verified);
+        assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
+        assert_eq!(bucket.data, objects, "de store onaangeroerd");
     }
 }
 #[test]
-fn only_our_own_uncertain_manifest_lets_the_local_source_republish() {
-    // (token van het onzekere manifest in de marker, token in de store, verwacht)
-    for (ours, theirs, expected) in [
+fn rule_3_only_our_own_pending_manifest_is_acknowledged() {
+    // (token van het onzekere manifest in de marker, token in de store, van ons?)
+    for (ours, theirs, own) in [
         // Crash midden in onze publicatie: ons manifest landde.
-        (1, 1, Ok(Reason::NewSnapshot)),
-        // Een marker van vóór deze versie: de oude regel voor zijn sequence.
-        (0, 1, Ok(Reason::NewSnapshot)),
-        (0, 0, Ok(Reason::NewSnapshot)),
+        (1, 1, true),
+        // Beide van vóór de tokens: de oude regel voor zijn sequence.
+        (0, 0, true),
+        // Een marker zonder token tegenover een manifest met: niet bewezen.
+        (0, 1, false),
         // Ons manifest landde niet (of viel af); B publiceerde dezelfde sequence.
-        (1, 2, Err(Error::ForeignAhead)),
+        (1, 2, false),
     ] {
         let mut fs = Fs::default();
         let (mut marker, mut tracking) = published(&mut fs, true, 1);
@@ -490,11 +625,25 @@ fn only_our_own_uncertain_manifest_lets_the_local_source_republish() {
         marker.save(&mut fs).unwrap();
         let mut bucket = Bucket::default();
         remote_by(&mut bucket, OLD, 1, 2, 1);
-        remote_by(&mut bucket, OLD, 2, 9, theirs);
+        // Het manifest van een ander draagt andere pagina's dan onze write.
+        remote_by(&mut bucket, OLD, 2, if own { 9 } else { 6 }, theirs);
+        let objects = bucket.data.clone();
         let (result, verified, cold) = reopen(&fs, &mut bucket);
-        assert_eq!(result, expected, "ons token {ours}, in de store {theirs}");
-        assert!(!verified, "nooit een herstel over eigen werk heen");
-        assert_eq!(&cold.data("db").unwrap()[512..], &[9; 512]);
+        let case = format!("ons token {ours}, in de store {theirs}");
+        assert_eq!(bucket.data, objects, "de store onaangeroerd; {case}");
+        let marker = LocalMarker::load(&mut cold.cold(), Name::new("db").unwrap()).unwrap();
+        assert_eq!((marker.value.sequence, marker.value.uncertain), (2, 0));
+        assert_eq!(marker.value.lease, theirs);
+        if own {
+            assert_eq!(result, Ok((Reason::Continued, None)), "{case}");
+            assert!(!verified, "geen herstel over eigen werk heen; {case}");
+            assert_eq!(&cold.data("db").unwrap()[512..], &[9; 512]);
+        } else {
+            // v3: `ForeignAhead`. v4: de store wint, onze pagina vervalt.
+            assert_eq!(result, Ok((Reason::Restored, Some(1))), "{case}");
+            assert!(verified);
+            assert_eq!(&cold.cold().data("db").unwrap()[512..], &[6; 512]);
+        }
     }
     // Onzeker op 2, maar de store is verder dan dat ene manifest: B bouwde verder.
     let mut fs = Fs::default();
@@ -506,10 +655,15 @@ fn only_our_own_uncertain_manifest_lets_the_local_source_republish() {
     remote_by(&mut bucket, OLD, 1, 2, 1);
     remote_by(&mut bucket, OLD, 2, 9, 1);
     remote_by(&mut bucket, OLD, 3, 7, 2);
-    assert_eq!(reopen(&fs, &mut bucket).0, Err(Error::ForeignAhead));
+    let objects = bucket.data.clone();
+    let (result, verified, cold) = reopen(&fs, &mut bucket);
+    assert_eq!(result.map(|r| r.0), Ok(Reason::Restored));
+    assert!(verified);
+    assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
+    assert_eq!(bucket.data, objects, "de store onaangeroerd");
 }
 #[test]
-fn our_own_volume_reopens_as_before() {
+fn rule_2_our_own_volume_reopens_as_before() {
     // Dezelfde stand als de store, met of zonder lokale writes, met of zonder
     // token (een marker van vóór deze versie): gewoon doorgaan.
     for lease in [0, 1] {
@@ -522,7 +676,7 @@ fn our_own_volume_reopens_as_before() {
             let mut bucket = Bucket::default();
             remote_by(&mut bucket, OLD, 1, 2, lease);
             let (result, verified, cold) = reopen(&fs, &mut bucket);
-            assert_eq!(result, Ok(Reason::Continued));
+            assert_eq!(result, Ok((Reason::Continued, None)));
             assert!(!verified);
             let expected = if dirty { 8 } else { 2 };
             assert_eq!(&cold.data("db").unwrap()[512..], &[expected; 512]);
@@ -535,7 +689,7 @@ fn our_own_volume_reopens_as_before() {
     let mut bucket = Bucket::default();
     remote_by(&mut bucket, OLD, 1, 2, 1);
     let mut cold = fs.cold();
-    let first = prepare::run(
+    let first = prepare::reconcile(
         &mut cold,
         &mut bucket,
         options(&destination(), false),
@@ -544,27 +698,37 @@ fn our_own_volume_reopens_as_before() {
     .unwrap();
     assert_eq!(first.reason, Reason::Continued);
     assert_eq!(first.marker.value.lease, 1);
-    assert_eq!(reopen(&cold, &mut bucket).0, Ok(Reason::Continued));
+    assert_eq!(reopen(&cold, &mut bucket).0, Ok((Reason::Continued, None)));
 }
 #[test]
-fn a_confirmed_manifest_that_lost_to_the_fencing_is_own_unpublished_work() {
+fn rule_5_a_confirmed_manifest_that_lost_to_the_fencing_gives_way_to_the_store() {
     // A bevestigde sequence 1 onder token 1, maar zijn PUT landde na B's
     // overname en viel af: in de keten staat B's sequence 1 (token 2).
+    // v3: `ForeignAhead`. v4: de store wint; B's manifest blijft de tip.
     for clean in [true, false] {
         let mut fs = Fs::default();
         let _ = published(&mut fs, clean, 1);
         let mut bucket = Bucket::default();
         remote_by(&mut bucket, OLD, 1, 9, 2);
-        assert_eq!(reopen(&fs, &mut bucket).0, Err(Error::ForeignAhead));
+        let objects = bucket.data.clone();
+        let (result, verified, cold) = reopen(&fs, &mut bucket);
+        assert_eq!(result, Ok((Reason::Restored, Some(0))));
+        assert!(verified);
+        assert_eq!(&cold.cold().data("db").unwrap()[512..], &[9; 512]);
+        assert_eq!(bucket.data, objects, "de store onaangeroerd");
         // Ook als B daarna verder publiceerde.
         remote_by(&mut bucket, OLD, 2, 7, 2);
-        assert_eq!(reopen(&fs, &mut bucket).0, Err(Error::ForeignAhead));
+        let (result, _, cold) = reopen(&fs, &mut bucket);
+        assert_eq!(result, Ok((Reason::Restored, Some(0))));
+        assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
     }
 }
 #[test]
-fn an_interrupted_renewal_never_falls_back_past_another_writer() {
+fn rule_5_an_interrupted_renewal_never_falls_back_past_another_writer() {
     // A begon een nieuwe generatie (vorige: OLD op 1) en stopte midden in de
-    // snapshot; B ging in OLD verder. Terugvallen of hervatten zou B verdringen.
+    // snapshot; B ging in OLD verder. Terugvallen of een nieuwe snapshot zou B
+    // verdringen. v3: `ForeignAhead`; v4: de store wint, de hele lokale kopie
+    // telt als vervallen (er is geen bevestigde stand om tegen te tellen).
     let mut fs = Fs::default();
     let (mut marker, mut tracking) = published(&mut fs, true, 1);
     replication::renew(&mut fs, &mut marker, at(20)).unwrap();
@@ -572,11 +736,18 @@ fn an_interrupted_renewal_never_falls_back_past_another_writer() {
     let mut bucket = Bucket::default();
     remote_by(&mut bucket, OLD, 1, 2, 1);
     remote_by(&mut bucket, OLD, 2, 9, 2);
-    let files = fs.cold().stable;
+    let objects = bucket.data.clone();
     let (result, verified, cold) = reopen(&fs, &mut bucket);
-    assert_eq!(result, Err(Error::ForeignAhead));
-    assert!(!verified);
-    assert_eq!(cold.cold().stable, files);
+    assert_eq!(result, Ok((Reason::Restored, Some(2))));
+    assert!(verified);
+    assert_eq!(&cold.cold().data("db").unwrap()[512..], &[9; 512]);
+    assert_eq!(bucket.data, objects, "de store onaangeroerd");
+    let marker = LocalMarker::load(&mut cold.cold(), Name::new("db").unwrap()).unwrap();
+    assert_eq!(
+        (marker.value.generation.as_str(), marker.value.sequence),
+        (OLD, 2)
+    );
+    assert!(marker.value.complete && marker.value.previous.is_empty());
 }
 #[test]
 fn the_marker_keeps_its_tokens_and_reads_older_markers() {

@@ -332,7 +332,7 @@ fn gc_preserves_current_unknown_recent_and_complete_within_retention() {
             1,
             &mut Open(0)
         ),
-        Err(Error::Unproven)
+        Err(Error::State)
     ));
     assert_eq!(bucket.deleted.len(), count);
 }

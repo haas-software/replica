@@ -2,8 +2,8 @@
 //!
 //! Een host gebruikt één van twee niveaus: [`owner::Replica`] voor één
 //! database (met [`writer`] voor de lease), of [`group::Group`] voor meer
-//! databases onder één lease, bovenop `owner::Replica` (met [`lanes`],
-//! [`publications`] en [`follow`]). De modules eronder (`prepare`,
+//! databases onder één lease, bovenop `owner::Replica` (met [`lanes`] en
+//! [`publications`]). De modules eronder (`prepare`,
 //! `replication`, `capture`, `restore`, `compact`, `maintenance`, `tracking`,
 //! `manifest`, `segment`, ...) zijn de bouwstenen van die twee: publiek voor
 //! de toetsen, de formaattoetsen en de proefapps, maar intern; hun vorm kan
@@ -57,16 +57,8 @@ pub enum Error {
     State,
     /// De database veranderde buiten de tracking-VFS; een nieuw snapshot is vereist.
     ForeignWrite,
-    /// Lokale en remote gegevens hebben geen bewezen gezamenlijke herkomst.
-    Unproven,
     /// De schrijverlease is niet meer bevestigd; de eigenaar moet stoppen met schrijven.
     LeaseLost,
-    /// De store is in deze generatie verder door een andere schrijver, terwijl
-    /// de lokale database eigen werk heeft dat nooit in de store kwam (of een
-    /// bevestigd manifest dat door de fencing afviel). Prepare opent niet en
-    /// laat de lokale bestanden en de store onaangeroerd: wie dit ziet, kiest
-    /// tussen de twee. Zie [`prepare`] ("Werk van een ander").
-    ForeignAhead,
     /// De gedeelde staat van eigenaar en VFS is op dit moment geleend: de
     /// SQL-kant staat midden in een callback. Het rustprotocol van
     /// [`owner`] is geschonden; niets is gewijzigd, probeer het in rust opnieuw.

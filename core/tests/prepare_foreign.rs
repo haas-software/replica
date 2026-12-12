@@ -1,16 +1,18 @@
-//! B1: een oud volume mag het werk van een andere schrijver nooit verdringen
-//! (één SQLite-test per binary).
+//! Rule 5, "the store wins", and rules 2 and 3 beside it, with real SQLite
+//! (one SQLite test per binary).
 //!
-//! Een tenant draait op A (sequence 1 en 2), dan op B (B herstelt uit de
-//! store en publiceert sequence 3), dan weer op A met A's oude bestanden en
-//! marker. De store is in dezelfde generatie verder dan A's marker. Vóór de
-//! fix publiceerde Prepare A's lokale bron als nieuwe snapshot: A's oude stand
-//! werd `current` en B's sequence 3 verdween stil uit beeld.
+//! A tenant runs on A (sequence 1 and 2), then on B (B restores from the
+//! store and publishes sequence 3), then on A again with A's old files and
+//! marker. The store is ahead of A's marker in the same generation, by
+//! another writer.
 //!
-//! Nu: is A lokaal schoon, dan herstelt A uit de store (B's werk blijft). Heeft
-//! A eigen ongepubliceerd werk, dan opent A niet ([`Error::ForeignAhead`]) en
-//! blijven zijn bestanden onaangeroerd. Ons eigen volume (een nette stop, of
-//! een crash midden in een publicatie) gaat door zoals altijd.
+//! v3 restored A only when it was clean and refused to open otherwise
+//! (`Error::ForeignAhead`). v4 (Derek, 12 Dec 2026: "a backup; we accept
+//! loss"): the store always wins. A is restored to B's state, its own
+//! unpublished rows are dropped and counted (`Status::dropped`), and B's
+//! confirmed commit is never replaced. Our own volume (a clean stop: rule 2;
+//! a crash in the middle of a publication: rule 3) continues without a
+//! restore and without a new snapshot.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
@@ -55,7 +57,7 @@ fn items<B: Storage>(heap: &mut [u64], b: &mut B, name: &Name) -> String {
     let mut engine = unsafe { Engine::initialize(heap, b) }.unwrap();
     let mut db = engine.open(name.cstr().unwrap()).unwrap();
     let mut q = db
-        .prepare(c"SELECT group_concat(value, ',') FROM item ORDER BY id")
+        .prepare(c"SELECT group_concat(value, ',') FROM (SELECT value FROM item ORDER BY id)")
         .unwrap();
     assert!(q.step().unwrap());
     match q.column(0).unwrap() {
@@ -146,19 +148,37 @@ fn a_then_b(
     rb.right().revoke();
     fa.cold()
 }
+/// What a node without local files restores from the store.
+fn restored(heap: &mut [u64], bucket: &mut Bucket) -> String {
+    let mut fs = Fs::default();
+    fs.clock.set(500_000);
+    let r = Replica::prepare(
+        &mut fs,
+        bucket,
+        support::writer(),
+        config(),
+        at(500_000),
+        |b, name| verify(heap, b, name),
+    )
+    .unwrap();
+    assert_eq!(r.status().reason, Reason::Restored);
+    drop(r);
+    items(heap, &mut fs.cold(), &Name::new("db").unwrap())
+}
 #[test]
-fn an_old_volume_never_replaces_the_work_of_another_writer() {
+fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
     let mut heap = vec![0u64; 512 * 1024];
     let mut run = |f: &mut dyn FnMut(&mut [u64])| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut heap))).is_ok()
     };
-    // Schoon: A herstelt uit de store en gaat door op B's sequence 3.
+    // Rule 5, clean: A is restored from the store and continues on B's sequence 3.
     let clean = run(&mut |heap| {
         let mut bucket = Bucket::default();
         let mut lease = MemBackend::new();
         let mut fa = a_then_b(heap, &mut bucket, &mut lease, false);
         let before = tip(&mut bucket);
         assert_eq!(before.1, 3);
+        let objects = bucket.data.clone();
         fa.clock.set(80_000);
         let ra = Replica::prepare(
             &mut fa,
@@ -170,44 +190,63 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
         )
         .unwrap();
         assert_eq!(ra.status().reason, Reason::Restored);
+        assert_eq!(ra.status().dropped, Some(0), "nothing unpublished");
         assert_eq!(ra.marker().generation, before.0);
         assert_eq!(ra.marker().sequence, 3);
         assert_eq!(
             items(heap, &mut fa.cold(), &Name::new("db").unwrap()),
             "a1,a2,b3"
         );
-        assert_eq!(tip(&mut bucket), before, "B's sequence 3 blijft current");
+        assert_eq!(bucket.data, objects, "the open writes nothing to the store");
+        assert_eq!(tip(&mut bucket), before, "B's sequence 3 stays current");
     });
-    // Eigen ongepubliceerd werk: A opent niet en raakt niets aan.
+    // Rule 5, own unpublished work: v3 did not open (`ForeignAhead`). v4: the
+    // store wins, a3 is dropped and counted; B's commit stays, and A goes on
+    // from B's state.
     let dirty = run(&mut |heap| {
         let mut bucket = Bucket::default();
         let mut lease = MemBackend::new();
         let mut fa = a_then_b(heap, &mut bucket, &mut lease, true);
         let before = tip(&mut bucket);
-        let files = fa.stable.clone();
         let objects = bucket.data.clone();
+        assert_eq!(
+            items(heap, &mut fa.cold(), &Name::new("db").unwrap()),
+            "a1,a2,a3"
+        );
         fa.clock.set(80_000);
-        let result = Replica::prepare(
+        let mut ra = Replica::prepare(
             &mut fa,
             &mut bucket,
             writer(&mut lease, "a", 80_000),
             config(),
             at(80_000),
-            |_, _| panic!("geen herstel over eigen werk heen"),
+            |b, name| verify(heap, b, name),
+        )
+        .unwrap();
+        assert_eq!(ra.status().reason, Reason::Restored);
+        assert!(
+            ra.status().dropped.is_some_and(|n| n > 0),
+            "the dropped pages are counted: {:?}",
+            ra.status().dropped
         );
-        match result {
-            Err(e) => assert_eq!(e, Error::ForeignAhead),
-            Ok(r) => panic!("A opende met {:?}", r.status().reason),
-        }
-        assert_eq!(fa.stable, files, "A's bestanden onaangeroerd");
-        assert_eq!(bucket.data, objects, "de store onaangeroerd");
-        assert_eq!(tip(&mut bucket), before);
+        assert_eq!(bucket.data, objects, "the open writes nothing to the store");
+        assert_eq!(tip(&mut bucket), before, "B's sequence 3 stays current");
         assert_eq!(
             items(heap, &mut fa.cold(), &Name::new("db").unwrap()),
-            "a1,a2,a3"
+            "a1,a2,b3"
         );
+        // A goes on from there: sequence 4 on top of B's 3, same generation.
+        sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a4')");
+        fa.clock.set(81_000);
+        assert!(
+            support::sync(&mut ra, &mut fa, &mut bucket, at(81_000))
+                .unwrap()
+                .published
+        );
+        assert_eq!(tip(&mut bucket), (before.0, 4));
+        assert_eq!(restored(heap, &mut bucket), "a1,a2,b3,a4");
     });
-    // Ons eigen volume na een nette stop: gewoon doorgaan, in dezelfde generatie.
+    // Rule 2, our own volume after a clean stop: continue, same generation.
     let reopen = run(&mut |heap| {
         let mut bucket = Bucket::default();
         let mut lease = MemBackend::new();
@@ -222,10 +261,11 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
             writer(&mut lease, "a", 50_000),
             config(),
             at(50_000),
-            |_, _| panic!("eigen volume"),
+            |_, _| panic!("our own volume"),
         )
         .unwrap();
         assert_eq!(ra.status().reason, Reason::Continued);
+        assert_eq!(ra.status().dropped, None);
         assert_eq!(tip(&mut bucket), before);
         sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a3')");
         fa.clock.set(51_000);
@@ -237,9 +277,10 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
         assert_eq!(tip(&mut bucket), (before.0, 3));
         assert_eq!(ra.marker().lease, ra.right().token());
     });
-    // Een crash midden in een publicatie: het manifest van a3 landde, het
-    // antwoord niet. De marker blijft onzeker met ons token; na de herstart
-    // (een nieuwe lease) is dat manifest nog steeds het onze.
+    // Rule 3, a crash in the middle of a publication: the manifest of a3
+    // landed, the reply did not. The marker stays uncertain with our token;
+    // after the restart (a new lease) that manifest is still ours. v3 took a
+    // new snapshot here; v4 acknowledges it and continues.
     let crash = run(&mut |heap| {
         let mut bucket = Bucket::default();
         let mut lease = MemBackend::new();
@@ -247,7 +288,7 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
         sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a3')");
         bucket.fail_put_match = Some("/L0/".into());
         fa.clock.set(3_000);
-        // Ook de controle-GET na de PUT faalt: de uitkomst blijft onbekend.
+        // The check GET after the PUT fails too: the outcome stays unknown.
         bucket.get_error = Some(StoreError::Transport);
         assert_eq!(
             support::sync(&mut ra, &mut fa, &mut bucket, at(3_000)).err(),
@@ -262,7 +303,9 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
             (marker.value.uncertain, marker.value.uncertain_lease),
             (3, 1)
         );
-        assert_eq!(tip(&mut bucket).1, 3, "het manifest landde");
+        let before = tip(&mut bucket);
+        assert_eq!(before.1, 3, "the manifest landed");
+        let objects = bucket.data.clone();
         fa.clock.set(70_000);
         let mut ra = Replica::prepare(
             &mut fa,
@@ -270,25 +313,34 @@ fn an_old_volume_never_replaces_the_work_of_another_writer() {
             writer(&mut lease, "a", 70_000),
             config(),
             at(70_000),
-            |_, _| panic!("eigen werk wordt niet hersteld"),
+            |_, _| panic!("our own work is not restored"),
         )
         .unwrap();
-        assert_eq!(ra.status().reason, Reason::NewSnapshot);
+        assert_eq!(ra.status().reason, Reason::Continued);
+        assert_eq!(ra.status().dropped, None);
+        assert_eq!((ra.marker().sequence, ra.marker().uncertain), (3, 0));
+        assert!(!ra.has_outstanding(), "nothing is sent again under 3");
+        assert_eq!(bucket.data, objects, "the open writes nothing to the store");
+        sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a4')");
         fa.clock.set(71_000);
         assert!(
             support::sync(&mut ra, &mut fa, &mut bucket, at(71_000))
                 .unwrap()
                 .published
         );
-        let (current, _) = tip(&mut bucket);
-        assert_eq!(current, ra.marker().generation);
+        assert_eq!(
+            tip(&mut bucket),
+            (before.0, 4),
+            "the same generation goes on"
+        );
         assert_eq!(
             items(heap, &mut fa.cold(), &Name::new("db").unwrap()),
-            "a1,a2,a3"
+            "a1,a2,a3,a4"
         );
+        assert_eq!(restored(heap, &mut bucket), "a1,a2,a3,a4");
     });
     assert!(
         clean && dirty && reopen && crash,
-        "schoon: {clean}, eigen werk: {dirty}, eigen volume: {reopen}, crash: {crash}"
+        "rule 5 clean: {clean}, rule 5 own work: {dirty}, rule 2: {reopen}, rule 3: {crash}"
     );
 }
