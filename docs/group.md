@@ -19,7 +19,8 @@ De lokale SQLite-database is de primaire kopie. Twee garanties, meer niet:
 Herontwerp naar die twee garanties (12-12-2026, na de review van v3.2.9).
 
 - **Lease.** Geen vrijgave en geen delete meer: sluiten trekt het recht
-  lokaal in, de lease verloopt. Elke claim over een verlopen lease verhoogt
+  lokaal in. Is de databaan dan leeg, dan schrijft de leasetaak de lease
+  nog één keer, verlopen; anders loopt hij af. Elke claim over een verlopen lease verhoogt
   de generatie (het token is monotoon). **v3 en v4 mogen niet samen op één
   tenant draaien** (v3 verwijdert de lease en begint weer bij token 1). Het
   formaat van het leaseobject is ongewijzigd.
@@ -107,15 +108,18 @@ die de claim in de store aantrof, dus niemand anders had de lease.
 
 `Group::settle` doet de regels zonder het herstel en zonder te openen
 (`false`: de store wint, niets is veranderd): de host herstelt zelf in
-stappen (`prepare::Restoring`, daarna `prepare::install`) en opent met
-`Group::open_local`. Een
-herstel haalt eerst de marker van de oude kopie weg; een crash erna geeft een
+stappen (`prepare::Restoring`, daarna `prepare::install`, in hetzelfde
+leven) en opent met `Group::open_local`. Een herstel gaat altijd naar een
+scratchbestand; `install` controleert het en kopieert het over het bestand,
+na het weghalen van de marker van de oude kopie: een crash erna geeft een
 nieuw herstel of een nieuwe snapshot, nooit de oude marker op nieuwe pagina's.
+Sluit het domein vóór `install`, dan begint het volgende leven het herstel
+opnieuw: een host bewaart geen herstel over een sluiting heen.
 
 **Het token:** sluit het leven aan, dan legt `take_over` het nieuwe token
 meteen vast. Anders blijft het token staan tot de host
 `writer::settled(volume, &right)` aanroept, nadat elk lokaal bestand door
-`prepare` of `settle` ging. Een leven dat eerder eindigt, laat het volume
+`settle` of een herstel ging. Een leven dat eerder eindigt, laat het volume
 zoals het was: het volgende vergelijkt opnieuw.
 
 Een **spiegel** (lezer zonder lease): `prepare::mirror` zet het bestand elke
@@ -128,13 +132,15 @@ marker, geen incrementeel volgen.
    groep. De `Lease` naar de leasetaak, `take_over` op het volume.
 2. `Group::new(config, store, lease.right(), millis, report, &lanes)`;
    `.with_publications(rc)` als iemand wacht.
-3. Per bestand `open_local` of `prepare` (zie boven).
+3. Per bestand `settle` of het herstel, dan `open_local`; `create` voor een
+   bestand dat nog nergens bestaat (zie boven).
 4. SQL via `Group::vfs(file, &mut handle)`.
 5. Tussen twee verzoeken `Group::rest` (alleen lokaal werk); alleen
    `Error::LeaseLost` betekent sluiten. `Group::phase` zegt of writes wachten.
-6. Sluiten: SQL dicht, `Group::flush`, `Group::close`. Geen vrijgave en geen
-   delete (KAM: de leasetaak schrijft bij intrekken nog één keer
-   `expires_at = nu`).
+6. Sluiten: SQL dicht, `Group::flush`, `Group::close`, dan
+   `Lanes::revoked`. Geen vrijgave en geen delete: de leasetaak schrijft de
+   lease nog één keer met `expires_at = nu` als de databaan leeg is, en laat
+   hem anders aflopen (er kan nog een PUT onderweg zijn).
 
 `Report`: `retry` (met oorzaak en `next_ms`), `failed`, `published`,
 `restored`.

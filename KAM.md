@@ -56,7 +56,7 @@ document.
 
 | Consumer | Where | Uses |
 |---|---|---|
-| EasyFlor / EasySupport server and easybase | `kernel/tenant` (`replicated.rs`), `kernel/service` (HopOS), `kernel/s3host` | `group::Group` (several files, one lease), `writer` (claim, `Lease`, `Right`, `take_over`, `settled`), `lanes`, `publications`, `open_local` / `prepare` / `settle`, `prepare::mirror` (read mode), `host::{Dir, DirLease}`, `replica-s3` with the app `Gate`, `replica-hopos` (`Files`, `Wait`, `s3`, `lanes`), `replica-sqlite` with compression, `initialize_paged`, cached statements, read-only connections |
+| EasyFlor / EasySupport server and easybase | `kernel/tenant` (`replicated.rs`), `kernel/service` (HopOS), `kernel/s3host` | `group::Group` (several files, one lease), `writer` (claim, `Lease`, `Right`, `take_over`, `settled`), `lanes`, `publications`, `settle` / `open_local` / `create`, the restore in steps (`prepare::Restoring`, `prepare::install`), `prepare::mirror` (read mode), `host::{Dir, DirLease}`, `replica-s3` with the app `Gate`, `replica-hopos` (`Files`, `Wait`, `s3`, `lanes`), `replica-sqlite` with compression, `initialize_paged`, cached statements, read-only connections |
 | seeder (`tools/seeds3` in the server repo: `seed-s3`, `inspect-s3`, `restore-bench`) | host, `std` | `owner::Replica` on a host directory to write a tenant in replica's format; `object::layout`, `manifest` to inspect; a restore to measure |
 | haasbase | `hb-tenants`, `hb-platform` | one database per tenant on `owner::Replica`, the writer lease, maintenance, `archive::points_at` and `archive::fetch` (the restore-point list and a no-lease reader), `host::{Dir, DirLease}`, `replica-hopos` `Files` and `s3` |
 | haasdrive | `hd-store` | two databases on `owner::Replica` under one lease; `replica-s3` and `object::Store` as its blob store (`get_all`, `list`, `delete`), `hash`, `replica-hopos` `Files` and `s3` |
@@ -94,9 +94,10 @@ Replica does this, concretely:
   previous life of its volume (local token equals the lease the claim found)
   opens locally without a store call. Otherwise each local file is compared
   with the store once, and no outcome keeps a database closed.
-- **Restore.** One implementation: scratch copy, mandatory verification by
-  the host (`PRAGMA integrity_check`), durable intent, publish. Steppable, so
-  a host runs it as a job.
+- **Restore.** One implementation and one mode: always to a scratch file,
+  mandatory verification by the host (`PRAGMA integrity_check`), then the
+  copy over the destination under a durable intent. Steppable, so a host
+  runs it as a job; the install is in the same life as the steps.
 - **Compaction and retention.** A separate job on the pump's lane, at most
   once a minute, fenced by a lease read before every series of DELETEs.
 - **Mirror.** A reader without a lease restores each file in full at open
@@ -111,11 +112,11 @@ host runs the lease task, the pump and the rest moments.
 
 | Area | KEEP | ADAPT | MURDER |
 |---|---|---|---|
-| core: lease (`writer`) | Hop lease with CAS; one lease task; `Phase` in the `Right`; token raised on every claim; the local token (`take_over`, `settled`); `ReadOnly` storage | write window 2/3 of the TTL on a monotonic clock; an unanswered store is `Unconfirmed`, not lost; on revoke one last conditional write with `expires_at = now` | delete, release, token reset, adopt, regain, reclaim, shared renewal, a second claimer |
-| core: publish (`owner`, `replication`, `capture`, `tracking`) | capture, send, acknowledge; the durable intent; the right before every PUT; `put_new` on fixed keys; dirty tracking durable before the database sync | sequential uploads; the whole dirty superset after a capture; an interrupted snapshot starts fresh; no capture next to a hot journal | uncertain-manifest resolve, snapshot-upload resume, the three-step publish on the owner, the inline path, inline maintenance, the shadow (off-owner capture), `Tracker` |
-| core: open and restore (`prepare`, `restore`) | `open_local` for a following life; five rules otherwise; one steppable restore with host verification; the marker removed before the first restored page | `open_local` never creates a file; the store wins over unpublished local pages and says how many were dropped; `settle` for a host that restores in steps | `Unproven`, `ForeignAhead`, any outcome that keeps a database closed, a second restore implementation, local adoption without a marker |
+| core: lease (`writer`) | Hop lease with CAS; one lease task; `Phase` in the `Right`; token raised on every claim; the local token (`take_over`, `settled`) | write window 2/3 of the TTL on a monotonic clock; an unanswered store is `Unconfirmed`, not lost; on revoke one last conditional write with `expires_at = now`, only when the data lane is idle | delete, release, token reset, adopt, regain, reclaim, shared renewal, a second claimer, `ReadOnly` storage (a reader's host has its own) |
+| core: publish (`owner`, `replication`, `capture`, `tracking`) | capture, send, acknowledge; the durable intent; the right before every PUT; `put_new` on fixed keys; dirty tracking durable before the database sync; `Tracker` (haasbase) | sequential uploads; the whole dirty superset after a capture; an interrupted snapshot starts fresh; a snapshot read in steps follows a database that grows and is not published with a hole; no capture next to a hot journal | uncertain-manifest resolve, snapshot-upload resume, the three-step publish on the owner, the inline path, inline maintenance, the shadow (off-owner capture), the publish without a right (`Batch::capture`, `Batch::publish`, `Capture::read`), `Marker::repair_from` |
+| core: open and restore (`prepare`, `restore`) | `open_local` for a following life; five rules otherwise; one steppable restore with host verification, always to scratch; the marker removed before the first restored page; a chain that ends at a raw manifest with a lower token than its predecessor; `adopt_local` (seeder, Spin) | `open_local` never creates a file; the store wins over unpublished local pages and says so; `settle` for a host that restores in steps; the install is a copy, not a rename | `Unproven`, `ForeignAhead`, any outcome that keeps a database closed, a second restore implementation, a second restore mode (straight into the destination), the count of dropped pages, a restore installed in a later life |
 | core: maintenance (`maintenance`, `compact`) | compaction windows, retention schedule, generation cleanup, bounded deletes, the lease read before deletes, `current` moved back by the holder | at most once a minute; a late `current` of a dead writer is repaired here, not prevented | `current` with `If-Match`, maintenance inside a publish |
-| core: group, lanes, publications | several databases under one lease; per database its own interval and backoff; `flush` says what is not published; capture numbers | not atomic across databases; `flush` waits 1.5 s at most | `keep_lease`, `adopt`, `standing`, a registry lease beside the writer lease, `Publications::hold` |
+| core: group, lanes, publications | several databases under one lease; per database its own interval and backoff; `flush` says what is not published; capture numbers; `Publications::hold` (the server's year drill) | not atomic across databases; `flush` waits 1.5 s at most | `keep_lease`, `adopt`, `standing`, a registry lease beside the writer lease, `Group::prepare` (the host opens with `settle` / `open_local` / `create`) |
 | core: reader | `prepare::mirror`: full restore at open (undecided, see below) | never follows | incremental `follow` |
 | core: catalogue (`archive`) | `points_at` and `fetch` (haasbase, Spin) | at most 4,096 points; `fetch` refuses the live database | `points` without a caller, restore-point features beyond list and fetch |
 | sqlite | SQLite 3.53.4 on a Rust VFS, one owner, `EXCLUSIVE`, `DELETE` journal, `synchronous=EXTRA`; fixed heap; many databases on one engine; page compression; read-only connections; cancellation | one core (`SQLITE_THREADSAFE=0`); locks kept in the VFS, no I/O | WAL, shared-cache, locks between owners, a second storage path |
@@ -141,19 +142,28 @@ The table is a summary; the sections below are normative.
   the generation.
 - Every manifest carries the token. Two raw manifests on one sequence are
   never `Corrupt`: the highest token wins, then the latest `at`.
+- **Read-side fencing.** The token never goes down along a chain. A raw
+  manifest with a lower token than its predecessor (the snapshot or the raw
+  before it) was written on a history the holder no longer had; the chain
+  ends before it (`Layout::new`), so a restore gives the last holder's
+  database and never a mix of two (guarantee 2). Token 0 (before tokens) is
+  not compared.
 - `take_over` says whether this life follows the volume's previous one. The
   local token moves at once when it follows, otherwise only at `settled`,
-  after every local file passed `prepare` or `settle`.
+  after every local file passed `settle` or a restore.
 
 ### ADAPT
 
 - **The write deadline runs on a monotonic clock.** The wall clock is used
   only for `expires_at` in the lease object.
-- **Revoke writes once.** On close the lease task writes the lease one more
-  time with `expires_at = now`: conditional, same generation, no delete. A
-  successor claims at once; if the write fails the lease simply runs out.
-  This is not a release state: nothing waits for it and nothing reads it
-  back.
+- **Revoke writes once, when nothing is in flight.** On close the lease task
+  writes the lease one more time with `expires_at = now`: conditional, same
+  generation, no delete. Only when the data lane is idle at that moment (no
+  job runs or waits, so no PUT of this writer can be in flight); otherwise,
+  and if the write fails, the lease simply runs out (30 s). A successor
+  claims at once after the write. This is not a release state: nothing
+  waits for it and nothing reads it back. A host without lanes calls
+  `Lease::expire` under the same rule.
 - **A failed renewal** is tried again after 1 s and logs one line.
 - **`replica-token`** holds the generation and the owner suffix, so the same
   generation claimed by another instance does not count as following.
@@ -164,7 +174,8 @@ Deleting the lease; `release` and `release_named`; the token that restarted
 at 1; `Writer`, `renew_shared`, `renew_or_reclaim`, `reclaim_*`, `Held`,
 `succeeds`; `Group::keep_lease`, `adopt`, `standing`; `Keeper`, `KeepLease`,
 `replica_hopos::keep`; a lease of the host's registry beside the writer
-lease. v3 and v4 never run on one tenant: v3 deletes the lease.
+lease; `writer::ReadOnly` (the server has its own read-only storage; nothing
+else used it). v3 and v4 never run on one tenant: v3 deletes the lease.
 
 ## Publish
 
@@ -172,6 +183,8 @@ lease. v3 and v4 never run on one tenant: v3 deletes the lease.
 
 - `Replica::capture` at rest, `Publication::send` on the pump,
   `Replica::acknowledge` at rest. There is no other way to the store.
+- `Tracker`: the SQL side of an owner for a host whose SQL task and sync
+  task are two (haasbase).
 - The intent (`.replica-pending`, version 2) is durable before the first
   PUT. Parts go before the manifest; `current` moves only for a snapshot.
 - Fixed keys use `put_new`. An existing key with a higher token is
@@ -190,11 +203,25 @@ lease. v3 and v4 never run on one tenant: v3 deletes the lease.
 - Writes after a capture keep the whole dirty superset for the next one.
 - An interrupted snapshot starts fresh; within one life a retry continues
   after the confirmed parts. No listing decides anything.
+- **A snapshot read in steps is complete or not published.** Its first pass
+  follows the page count of a database that grows meanwhile (SQLite does not
+  write every page it adds, so the tracking does not know every new page),
+  and `Plan::finish` refuses (`Gap`) a snapshot that did not read every page
+  up to the final size: the previous restore point stays (guarantee 2).
 - **No capture while a hot rollback journal exists.**
 - `invalidate` keeps the last confirmed marker in `previous`.
-- **Accepted loss:** a `current` PUT of a dead writer that lands more than
-  one TTL late points restores at that writer's complete snapshot until the
-  holder's next maintenance moves it back. No `If-Match`.
+- **Accepted loss:** a late `current` PUT of a writer that is gone points
+  restores at that writer's complete snapshot until the holder's next
+  maintenance moves it back; the holder's publications since are missing
+  from a restore meanwhile. No `If-Match`. The bound on "late":
+  - after a kill, or a close with a job still on the data lane: the lease
+    runs out, so the PUT must land more than one TTL after the last renewal
+    (a data call stays under a third of it);
+  - after a close that found the data lane idle (the lease is written
+    expired at once): only a PUT whose answer was lost earlier (its call
+    timed out, its job ended) and that the store still commits after the
+    successor's claim. A PUT in flight at the close no longer qualifies: it
+    keeps the lane busy and the lease stands.
 
 ### MURDER
 
@@ -203,9 +230,13 @@ lease. v3 and v4 never run on one tenant: v3 deletes the lease.
 `replication::look`, `settle`, `resolve`; inline maintenance and
 `Config::background_maintenance`; snapshot-upload resume. Decided in the v4
 review: the shadow (`shadow.rs`, `Tracking::arm`/`disarm`, the VFS hook,
-`.replica-shadow`), `Tracker`, `Replica::marker()` (it can panic;
-`try_marker` stays), and the unreachable overwrite-with-other-bytes branch
-of `put_manifest`.
+`.replica-shadow`), `Replica::marker()` (it can panic; `try_marker` stays),
+and the unreachable overwrite-with-other-bytes branch of `put_manifest`.
+Decided in the second review: the publish without a write right
+(`Batch::capture`, `Batch::publish`, `Capture::read`: a second path beside
+the owner's), `Tracking::acknowledge`, `take`, `put_back` and
+`resume_capture`, `Intent::is_tried`, and `Marker::repair_from` (`previous`
+says it; an older marker with the key still parses).
 
 ## Open and restore
 
@@ -220,9 +251,16 @@ The five rules of `prepare::reconcile`, in an open job or a year job:
    snapshot from local;
 5. otherwise the store wins: restore, and report the dropped local pages.
 
-One restore: `restore::stage`, `verify`, `publish`, with fault injection at
-every local change. A crash gives a new restore or a new snapshot, never an
-old marker on new pages.
+One restore, one mode: `restore::Restore` (begin, step, finish) always
+writes a scratch file; `verify`, then `install` copies it over the
+destination under a durable intent. `prepare::Restoring` (begin, step, seal)
+and `prepare::install` are the same with the marker, for a host that
+restores in steps; `restore::stage` is the steps in one call (mirror,
+archive). Fault injection at every local change. A crash gives a new restore
+or a new snapshot, never an old marker on new pages.
+
+`adopt_local`: a local file without a marker may take over an existing
+replica, by explicit configuration (the server's seeder, Spin).
 
 ### ADAPT
 
@@ -231,14 +269,26 @@ old marker on new pages.
   else goes through `prepare`.
 - A host opens a year on attach only.
 - Rule 5 drops local pages that were never published. That is the accepted
-  loss, counted and logged in one line.
+  loss, logged in one line (`Settled::Restore`, `Report::restored`); they
+  are not counted.
+- **The install is a copy, not a rename.** The storage contract and HopFS
+  below it have no rename (the HopOS system client has read, write,
+  truncate, sync, stat, list and remove), so a restore is written twice
+  locally, also on an empty node. A rename (file and directory synced) would
+  replace the copy the day HopFS has one; nothing else changes.
+- **A restore is installed in the life that began it.** Its seal carries the
+  tip of that moment. A host does not keep a fetched file across a close of
+  the domain: the next life begins the restore again (`Restoring::begin`
+  drops an earlier seal). The read-side fencing is the net under that rule.
 
 ### MURDER
 
 `Error::Unproven` and `Error::ForeignAhead`; any open in a request; a second
 restore implementation (the server's `FileRestore` / `SlotFetch` copy goes;
-the library's steps are the only restore); `adopt_local` once the seeder
-proves it does not need it (candidate).
+the library's steps are the only restore); a second restore mode (pages
+straight into a destination with nothing complete, with its own seal and its
+own branch in `install`); the count of dropped pages (`Tracking::peek`,
+`Prepared::dropped`, `Status::dropped`).
 
 ## Maintenance
 
@@ -262,10 +312,12 @@ Maintenance on the owner; `current` with `If-Match` (see the accepted loss).
 
 ### KEEP
 
-`Group` for several databases of one domain, each its own namespace; `rest`
-(local work only), `phase`, `flush`, `close`; `Report` with `retry`,
-`failed`, `published`, `restored`; `Publications` (`begun`, `confirmed`) for
-a host that waits until a write is in the store.
+`Group` for several databases of one domain, each its own namespace;
+`settle`, `open_local`, `create`; `rest` (local work only), `phase`,
+`flush`, `close`; `Report` with `retry`, `failed`, `published`, `restored`;
+`Publications` (`begun`, `confirmed`) for a host that waits until a write
+is in the store, and `Publications::hold` for the server's year-file drill
+(it goes when that drill goes).
 
 ### ADAPT
 
@@ -275,8 +327,9 @@ published; that stays durable locally.
 
 ### MURDER
 
-`Publications::hold` (a test hook in production code); every group path that
-touched the lease.
+`Group::prepare` and `group::Verify` (the open with the restore in one call:
+the host restores in steps itself); every group path that touched the
+lease.
 
 ## Reader and catalogue
 
@@ -286,7 +339,7 @@ touched the lease.
   local files. Until then it does not grow.
 - **Catalogue: KEEP, narrow.** `archive::points_at` and `archive::fetch` have
   consumers (haasbase's restore-point list and reader, Spin). The server
-  does not use them. `archive::points` has tests only: MURDER candidate.
+  does not use them. `archive::points` had tests only and is gone.
 - **MURDER:** incremental `follow`.
 
 ## sqlite, s3, hopos, tools
@@ -300,9 +353,10 @@ app `Gate`, and the lease outside the gate. The backend must give strong
 GET/LIST consistency, atomic PUT and honoured conditions; replica does not
 invent them on a weaker store.
 
-`replica-hopos` keeps one async storage path and two lanes. The forced dial
-of the lease (`lease_store`, `Dial::Forced`) has no caller outside this
-crate: MURDER candidate.
+`replica-hopos` keeps one async storage path and two lanes; the lease task
+reads the data lane before it writes a revoked lease expired. The forced
+dial of the lease (`lease_store`, `Dial::Forced`) had no caller outside this
+crate and is gone.
 
 Tools: the gate is the release gate. A tool that writes the bucket goes
 through `owner::Replica`.
@@ -353,48 +407,69 @@ What v4 removed, one line each:
 - **The per-call fence in the VFS.** Refused a write mid-transaction and
   left the local file to a rollback.
 - **The shadow.** Off-owner capture; nothing arms it.
-- **`Tracker`, `Publications::hold`, `Replica::marker()`, the dead
-  `put_manifest` branch.** Test-only, test hook, can panic, unreachable.
+- **`Replica::marker()`, the dead `put_manifest` branch.** Can panic,
+  unreachable.
 - **The second restore.** One restore in the library, steppable.
+- **The second restore mode.** Pages straight into a destination with
+  nothing complete: a second seal location and a second `install` branch for
+  the same job.
+- **The second publish path.** `Batch::capture` / `Batch::publish` sent
+  without a write right; only tests used it.
+- **`Group::prepare`, the dropped-pages count, `writer::ReadOnly`,
+  `Marker::repair_from`, `Tracking::acknowledge` / `take` / `put_back` /
+  `resume_capture`, `Intent::is_tried`.** No consumer.
 
 ## Pending in code
 
-The v4 review round landed on `lean-v4-fix` (12-12-2026). In code now:
+Nothing: the code on `lean-v4-fix2` (12-12-2026, after the second review) is
+the scope above. What the two review rounds landed:
 
 - the monotonic write deadline (`Storage::monotonic_millis`; the wall clock
   only for `expires_at`, and it never runs back for the lease); the token
   with the owner suffix; the revoke write (`Lease::expire`,
-  `Lanes::revoked`); the 1 s renewal retry;
+  `Lanes::revoked`), only when the data lane is idle; the 1 s renewal retry;
 - `invalidate`, and every other path that starts a snapshot again, keeping
   the last confirmed publication in `previous` (`Marker::restart`);
 - `open_local` without bootstrap (`prepare::create` is the explicit
   bootstrap); `settle` settles without opening;
 - no capture next to a journal with a header (`capture::has_journal`);
-- one steppable restore: `restore::Restore` under `prepare::Restoring`
-  (begin, step, seal) and `prepare::install`; a complete local file is not
-  changed before the restored copy is complete and verified (scratch, then
-  the copy under the intent; straight into the file only when nothing
-  complete stands there);
+- one steppable restore, always to scratch: `restore::Restore` under
+  `prepare::Restoring` (begin, step, seal) and `prepare::install`; nothing
+  at the destination changes before the restored copy is complete and
+  verified;
 - the generation lever: the generation stays 7 d and the snapshot is read in
   steps over rest moments (`owner::STEP_MS`), pages written meanwhile are
-  read again as later parts of the same manifest. Measured on an M4 Pro,
-  3 GiB: whole on the owner 9.0 s (19.6 s compressed); in steps 42 ms per
-  4 MiB segment on average, 62 ms at most (compressed, an `fsync` per
-  segment). This replaced the shadow;
-- removed: the shadow (`shadow.rs`, `arm`/`disarm`, the VFS hook,
-  `.replica-shadow`), `Replica::marker()`, `Replica::settle`, the dead
-  `put_manifest` branch, `archive::points`, `Lease::previous()`,
-  `lease_store`, `Dial::Forced`, `transport_with`.
+  read again as later parts of the same manifest, the first pass follows a
+  database that grows, and a snapshot with a hole is not published. Measured
+  on an M4 Pro, 3 GiB: whole on the owner 9.0 s (19.6 s compressed); in
+  steps 42 ms per 4 MiB segment on average, 62 ms at most (compressed, an
+  `fsync` per segment). This replaced the shadow;
+- read-side fencing: the chain ends at a raw manifest with a lower token
+  than its predecessor (`Layout::new`);
+- removed in the first round: the shadow (`shadow.rs`, `arm`/`disarm`, the
+  VFS hook, `.replica-shadow`), `Replica::marker()`, `Replica::settle`, the
+  dead `put_manifest` branch, `archive::points`, `Lease::previous()`,
+  `lease_store`, `Dial::Forced`, `transport_with`;
+- removed in the second round: `Group::prepare` and `group::Verify`;
+  `Batch::capture`, `Batch::publish`, `Capture::read`; the direct restore
+  mode (`restore::is_complete`, the `direct` flag); the dropped-pages count
+  (`Tracking::peek`, `Prepared::dropped`, `Status::dropped`);
+  `writer::ReadOnly`; `Marker::repair_from`; `Tracking::acknowledge`, `take`,
+  `put_back`, `resume_capture`; `Intent::is_tried`.
 
-Decided above but not done, each for a consumer that turned up:
+Kept for a measured consumer:
 
-- `Tracker` stays: haasbase hands it to its SQL task while the `Replica`
-  lives with its sync task (`Replica::vfs` needs the `Replica` at hand).
-- `Publications::hold` stays: the server's year-file drill
-  (`EASYFLOR_YEAR_DRILL`, ring `qemu-easyflor-years.sh`) holds `main.db`
-  back with it. It goes when that drill goes.
-- `adopt_local` stays: the server's seeder (`tools/seeds3`) adopts a migrated
-  file that has no marker.
+- `Tracker`: haasbase hands it to its SQL task while the `Replica` lives
+  with its sync task (`Replica::vfs` needs the `Replica` at hand).
+- `Publications::hold`: the server's year-file drill (`EASYFLOR_YEAR_DRILL`,
+  ring `qemu-easyflor-years.sh`) holds `main.db` back with it. It goes when
+  that drill goes.
+- `adopt_local`: the server's seeder (`tools/seeds3`) adopts a migrated file
+  that has no marker; Spin has it as a setting.
+- `Synced::expired_objects`: the server does not read it; Spin logs it in
+  its maintenance line.
+- `archive::points_at` and `archive::fetch` (haasbase), `Schedule::parse`
+  (Spin).
 
 Not yet decided: the mirror (Derek).
 
@@ -402,8 +477,12 @@ Not yet decided: the mirror (Derek).
 
 - The host runs the lease task on its own stack, connections and timer. It
   never waits behind an upload or a request.
-- The host calls `settled` only after every local file passed `prepare` or
-  `settle`.
+- The host calls `settled` only after every local file passed `settle` or a
+  restore.
+- The host installs a restore in the life that began it and drops a fetch
+  under way when the domain closes.
+- The host writes the lease expired at a close (`Lanes::revoked`,
+  `Lease::expire`) only when none of its store calls can be in flight.
 - The host verifies every restore with real SQLite.
 - The host never opens in a request and never calls the store from a rest
   moment.

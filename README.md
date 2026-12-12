@@ -178,8 +178,8 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    mono)` (the wall clock for `expires_at`, the monotonic clock for the write
    deadline) returns `Role::Writer(Lease)` or `Role::Reader`; an unreachable store is an
    error, not a role. A reader opens SQLite with `Engine::open_read_only` on
-   `writer::ReadOnly`. A claim over an expired lease raises the generation, so
-   the fencing token never repeats.
+   storage of its own that refuses writes. A claim over an expired lease
+   raises the generation, so the fencing token never repeats.
 
    **The lease task.** The `Lease` belongs to one task of the host. It calls
    `Lease::renew` every `Lease::every_ms()` (a sixth of the TTL) with a store
@@ -234,7 +234,10 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
 
    No outcome keeps a database closed. `prepare::settle` (`Group::settle`)
    applies the rules without the restore and without opening, for a host
-   that restores in steps (`prepare::Restoring`, then `prepare::install`). After a takeover
+   that restores in steps (`prepare::Restoring`, then `prepare::install`, in
+   the same life). A restore always goes to a scratch file beside the
+   database; the install checks it and copies it over (the storage contract
+   has no rename). After a takeover
    that does not follow, the local token stays as it was until the host calls
    `writer::settled(volume, &right)`, once every local file passed `prepare`
    or `settle`: a life that ends before that leaves the volume to be compared
@@ -266,9 +269,11 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
 7. **Close.** Close SQL, give the pump a moment (`Group::flush` says honestly
    what is not published), then `Replica::close` / `Group::close`: the right
    is revoked locally, also for jobs still on a lane. Nothing is released
-   or deleted: the lease runs out and the next holder claims it at most one
-   TTL later (sooner once the lease task writes `expires_at = now` on revoke;
-   KAM, pending in code).
+   or deleted. When the data lane is idle at that moment, the lease task
+   writes the lease once more with `expires_at = now` (`Lanes::revoked`,
+   `Lease::expire`) and the next holder claims at once; while a job still
+   runs or waits there (a PUT may be in flight) the lease runs out, and the
+   next holder claims at most one TTL later.
    What was not published stays durable locally for the next life of this
    volume; another node gets the previous restore point.
 
