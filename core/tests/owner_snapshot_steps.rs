@@ -210,6 +210,25 @@ fn over_many_quiet_moments_it_is_the_database_of_its_last_moment(heap: &mut [u64
     assert!(moment(&mut r, &mut fs, &mut bucket, t));
     assert_eq!(r.try_marker().unwrap().sequence, 2);
     assert_eq!(restored(heap, &mut bucket), rows(heap, &fs));
+    // The maintenance compacts the increments on top of that snapshot (its
+    // parts overlap: later parts carry the pages read again), and every
+    // restore is still the local database.
+    let mut compacted = 0;
+    for n in 0..24 {
+        sql(
+            &r,
+            &mut fs,
+            heap,
+            &format!("INSERT INTO item VALUES ({}, 'm{n}')", 10_000 + n),
+        );
+        t += 5 * 60_000;
+        fs.clock.set(t);
+        let synced = support::sync(&mut r, &mut fs, &mut bucket, at(t)).unwrap();
+        assert!(synced.published);
+        compacted += synced.maintenance.merged;
+    }
+    assert!(compacted > 0, "the maintenance compacted nothing");
+    assert_eq!(restored(heap, &mut bucket), rows(heap, &fs));
 }
 /// A write in every quiet moment of the catch-up: the snapshot still ends,
 /// because one moment reads more than one moment's writes.
