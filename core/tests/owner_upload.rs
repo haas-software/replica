@@ -61,7 +61,7 @@ fn capture_and_acknowledge_let_sql_write_while_the_parts_upload() {
     let synced = r.acknowledge(&mut fs, pending, uploaded, at(21)).unwrap();
     assert!(synced.published);
     assert!(
-        r.marker().complete && !r.marker().clean,
+        r.try_marker().unwrap().complete && !r.try_marker().unwrap().clean,
         "the write during the upload stays dirty"
     );
     // De volgende beurt neemt precies die write mee.
@@ -75,7 +75,7 @@ fn capture_and_acknowledge_let_sql_write_while_the_parts_upload() {
             .unwrap()
             .published
     );
-    assert!(r.marker().clean);
+    assert!(r.try_marker().unwrap().clean);
     assert!(r.capture(&mut fs, at(60)).unwrap().is_none());
     // A failed upload is the error of that turn, not a blockade: the intent
     // stays with the owner and the next capture hands out the same
@@ -121,7 +121,7 @@ fn capture_and_acknowledge_let_sql_write_while_the_parts_upload() {
     assert!(bucket.data.contains_key(&key));
     assert!(!r.has_outstanding() && r.status().error.is_none());
     // The write between the attempts was not in that image: it is the next.
-    assert!(!r.marker().clean);
+    assert!(!r.try_marker().unwrap().clean);
     let pending = r.capture(&mut fs, at(120)).unwrap().expect("fourth");
     assert_ne!(pending.key(), key);
     let uploaded = pending.send(&mut fs, &mut bucket);
@@ -130,5 +130,5 @@ fn capture_and_acknowledge_let_sql_write_while_the_parts_upload() {
             .unwrap()
             .published
     );
-    assert!(r.marker().clean && r.capture(&mut fs, at(140)).unwrap().is_none());
+    assert!(r.try_marker().unwrap().clean && r.capture(&mut fs, at(140)).unwrap().is_none());
 }

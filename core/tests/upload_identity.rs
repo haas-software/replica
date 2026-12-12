@@ -81,7 +81,10 @@ fn a_failed_manifest_put_is_retried_with_the_same_key_and_bytes() {
     );
     assert!(manifests(&store).is_empty());
     assert_eq!(
-        (replica.marker().sequence, replica.marker().uncertain),
+        (
+            replica.try_marker().unwrap().sequence,
+            replica.try_marker().unwrap().uncertain
+        ),
         (1, 2)
     );
     let parts = store.puts.len();
@@ -100,7 +103,7 @@ fn a_failed_manifest_put_is_retried_with_the_same_key_and_bytes() {
     let sent = retry.send(&mut fs, &mut store);
     assert!(replica.acknowledge(&mut fs, retry, sent, at(41)).is_err());
     assert_eq!(store.puts.len(), parts);
-    assert_eq!(replica.marker().uncertain, 2);
+    assert_eq!(replica.try_marker().unwrap().uncertain, 2);
 
     // The reply of the next attempt is lost, but the PUT landed: the bytes in
     // the store are ours, so the publication is confirmed.
@@ -119,11 +122,14 @@ fn a_failed_manifest_put_is_retried_with_the_same_key_and_bytes() {
     assert_eq!(manifests(&store), *std::slice::from_ref(&key));
     let landed = store.data[&key].clone();
     assert_eq!(
-        (replica.marker().sequence, replica.marker().uncertain),
+        (
+            replica.try_marker().unwrap().sequence,
+            replica.try_marker().unwrap().uncertain
+        ),
         (2, 0)
     );
     // The write between the attempts was not acknowledged with it.
-    assert!(!replica.marker().clean);
+    assert!(!replica.try_marker().unwrap().clean);
 
     // It is the next sequence, under its own key; the first manifest is untouched.
     let third = replica.capture(&mut fs, at(80)).unwrap().unwrap();
@@ -137,7 +143,7 @@ fn a_failed_manifest_put_is_retried_with_the_same_key_and_bytes() {
     );
     assert_eq!(manifests(&store).len(), 2);
     assert_eq!(store.data[&key], landed);
-    assert_eq!(replica.marker().sequence, 3);
-    assert!(replica.marker().clean);
+    assert_eq!(replica.try_marker().unwrap().sequence, 3);
+    assert!(replica.try_marker().unwrap().clean);
     assert!(replica.capture(&mut fs, at(100)).unwrap().is_none());
 }

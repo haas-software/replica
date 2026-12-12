@@ -135,7 +135,7 @@ fn a_manifest_put_that_lands_after_the_timeout_keeps_the_archive_restorable() {
         support::sync(&mut ra, &mut fa, &mut store, at(3_000)).err(),
         Some(Error::Object(StoreError::Transport))
     );
-    assert_eq!(ra.marker().uncertain, 3);
+    assert_eq!(ra.try_marker().unwrap().uncertain, 3);
     // The next round: the same intent goes out again, same key, same bytes (v4).
     let first = store.flying.as_ref().unwrap().clone();
     fa.clock.set(5_000);
@@ -144,7 +144,13 @@ fn a_manifest_put_that_lands_after_the_timeout_keeps_the_archive_restorable() {
             .unwrap()
             .published
     );
-    assert_eq!((ra.marker().sequence, ra.marker().uncertain), (3, 0));
+    assert_eq!(
+        (
+            ra.try_marker().unwrap().sequence,
+            ra.try_marker().unwrap().uncertain
+        ),
+        (3, 0)
+    );
     assert_eq!(
         store.inner.data.get(&first.0),
         Some(&first.1),

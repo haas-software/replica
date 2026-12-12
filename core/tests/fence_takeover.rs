@@ -121,7 +121,7 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
         fa.clock.set(t);
         assert!(support::sync(&mut ra, &mut fa, &mut store, at(t)).unwrap().published);
     }
-    let generation = ra.marker().generation.clone();
+    let generation = ra.try_marker().unwrap().generation.clone();
     sql(
         &ra,
         &mut fa,
@@ -171,7 +171,7 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
                     .unwrap()
                     .published
             );
-            assert_eq!(rb.marker().sequence, 3);
+            assert_eq!(rb.try_marker().unwrap().sequence, 3);
             *node_b.borrow_mut() = Some((rb, fb));
         })
     });

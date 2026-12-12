@@ -172,7 +172,7 @@ impl Batch {
             .max(local.value.at.next()?)
             .max(local.value.sealed_at.next()?);
         let manifest = Manifest {
-            min_size: self.capture.size,
+            min_size: self.capture.min_size,
             first: seq,
             sequence: seq,
             at,
@@ -438,13 +438,7 @@ impl Intent {
         )?;
         check(b)?;
         self.tried.set(true);
-        put_manifest(
-            store,
-            &self.key,
-            &self.encoded,
-            &self.manifest,
-            &self.prefix,
-        )?;
+        put_manifest(store, &self.key, &self.encoded)?;
         if self.snapshot {
             check(b)?;
             let current = object::key(&self.namespace, "/current")?;
@@ -526,31 +520,20 @@ impl Intent {
 }
 /// Het manifest op zijn sleutel: aanmaken (`put_new`), en staat er al iets,
 /// dan is dat goed als het dezelfde bytes zijn (onze eigen eerdere PUT, die
-/// landde nadat wij hem opgaven). Andere bytes met een hoger token: een
-/// nieuwere schrijver, [`Error::LeaseLost`].
-fn put_manifest<S: Store>(
-    store: &mut S,
-    key: &str,
-    bytes: &[u8],
-    manifest: &Manifest,
-    prefix: &str,
-) -> Result {
+/// landde nadat wij hem opgaven). Andere bytes op deze sleutel zijn van een
+/// andere schrijver (elke poging van ons stuurt dezelfde bytes, en een
+/// snapshot krijgt een verse generatie): [`Error::LeaseLost`]. Er wordt nooit
+/// over een bestaand manifest heen geschreven.
+fn put_manifest<S: Store>(store: &mut S, key: &str, bytes: &[u8]) -> Result {
     let original = match store.put_new(key, bytes) {
         Ok(()) => return Ok(()),
-        Err(StoreError::Exists) => match store.get(key, crate::manifest::MAX_MANIFEST_BYTES) {
-            Ok(found) if found == bytes => return Ok(()),
-            Ok(found) => {
-                let lease = Manifest::decode(&found, prefix).map_or(0, |m| m.lease);
-                if lease > manifest.lease {
-                    return Err(Error::LeaseLost);
-                }
-                match store.put(key, bytes) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => e,
-                }
-            }
-            Err(e) => return Err(e.into()),
-        },
+        Err(StoreError::Exists) => {
+            return match store.get(key, crate::manifest::MAX_MANIFEST_BYTES) {
+                Ok(found) if found == bytes => Ok(()),
+                Ok(_) => Err(Error::LeaseLost),
+                Err(e) => Err(e.into()),
+            };
+        }
         Err(e) => e,
     };
     match store.get(key, bytes.len()) {

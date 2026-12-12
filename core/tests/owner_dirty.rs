@@ -66,7 +66,10 @@ fn a_write_during_the_upload_keeps_only_its_own_pages_dirty() {
             .unwrap()
             .published
     );
-    assert!(!r.marker().clean, "the write during the upload stays dirty");
+    assert!(
+        !r.try_marker().unwrap().clean,
+        "the write during the upload stays dirty"
+    );
     // De volgende capture neemt alleen die write mee, niet de eerste capture opnieuw.
     let pending = r.capture(&mut fs, at(40)).unwrap().unwrap();
     let second = pending.pages();
@@ -80,6 +83,6 @@ fn a_write_during_the_upload_keeps_only_its_own_pages_dirty() {
             .unwrap()
             .published
     );
-    assert!(r.marker().clean);
+    assert!(r.try_marker().unwrap().clean);
     assert!(r.capture(&mut fs, at(60)).unwrap().is_none());
 }

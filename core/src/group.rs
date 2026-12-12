@@ -296,19 +296,6 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
         }));
         slot
     }
-    fn replica_config(&self, file: &str) -> Result<ReplicaConfig> {
-        let (endpoint, bucket) = self.store.borrow().identity();
-        let destination = self.config.destination(&endpoint, &bucket, file)?;
-        let mut c = ReplicaConfig::new(
-            &self.config.namespace(file),
-            &destination,
-            Name::new(file)?,
-            self.config.pages,
-        )?;
-        c.interval = self.config.interval;
-        c.compress = self.config.compress;
-        Ok(c)
-    }
     /// Opent `file` eenmaal op zijn sync-handvat `sync`, vergeleken met de
     /// store (de vijf regels van [`crate::prepare`]): hersteld als de store
     /// wint of hij lokaal ontbreekt, anders voortgezet, aangemaakt als geen
@@ -343,12 +330,15 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     }
     /// Opent `file` zonder de store: het lokale bestand is de waarheid
     /// ([`crate::prepare::open_local`]). Voor een leven dat aansluit op het
-    /// vorige van dit volume ([`crate::writer::take_over`]), een bestand dat
-    /// nog nergens bestaat, of een dat de host zelf net uit de store
-    /// herstelde. Mag in een verzoek. Al geopend: de reden van toen.
+    /// vorige van dit volume ([`crate::writer::take_over`]), of een bestand
+    /// dat in dit leven al vergeleken ([`Group::settle`]) of hersteld
+    /// ([`crate::prepare::install`]) is. Mag in een verzoek. Al geopend: de
+    /// reden van toen.
     ///
-    /// [`Error::State`] voor een bestand dat niet zonder de store kan (een
-    /// herstel bleef halverwege): dat hoort bij [`Group::prepare`].
+    /// Maakt nooit een bestand: [`Error::State`] voor een bestand dat er
+    /// lokaal niet compleet is. Dat komt uit de store ([`Group::prepare`], of
+    /// het herstel in stappen van de host), of het bestaat nog nergens
+    /// ([`Group::create`]).
     pub fn open_local(&self, file: &str, mut sync: D) -> Result<Reason> {
         if let Some(f) = self.files.borrow().iter().find(|f| f.name == file) {
             return Ok(f.replica.status().reason);
@@ -362,32 +352,67 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
         self.add(file, replica, sync)?;
         Ok(reason)
     }
-    /// Als [`Group::prepare`], zonder het herstel, voor een host die zelf in
-    /// stappen herstelt: `None` als `file` lokaal verdergaat (en nu geopend
-    /// is), `Some(dropped)` als de store wint: dan is er niets veranderd, de
-    /// host herstelt het bestand en opent het met [`Group::open_local`];
-    /// `dropped` lokale pagina's vervallen daarbij. Roept de store aan.
-    pub fn settle(&self, file: &str, mut sync: D) -> Result<Option<u64>> {
+    /// Begint `file` als nieuwe, lege database ([`crate::prepare::create`]):
+    /// alleen als de host weet dat de store dit bestand niet heeft. Mag in
+    /// een verzoek. Al geopend: niets.
+    pub fn create(&self, file: &str, mut sync: D) -> Result {
         if self.has(file) {
-            return Ok(None);
+            return Ok(());
         }
         let config = self.replica_config(file)?;
         let now = self.now()?;
-        let settled = Replica::settle(
-            &mut sync,
-            &mut *self.store.borrow_mut(),
-            self.right.clone(),
-            config,
-            now,
-        )
-        .map_err(|e| self.failed(file, "prepare", e))?;
-        match settled {
-            Ok(replica) => {
-                self.add(file, replica, sync)?;
-                Ok(None)
-            }
-            Err(dropped) => Ok(Some(dropped)),
+        let replica = Replica::create(&mut sync, self.right.clone(), config, now)
+            .map_err(|e| self.failed(file, "create", e))?;
+        self.add(file, replica, sync)
+    }
+    /// De vijf regels voor een lokaal bestand, zonder het herstel en zonder
+    /// het te openen ([`crate::prepare::settle`]), voor een host die zelf in
+    /// stappen herstelt. `true`: `file` gaat lokaal verder; de host opent het
+    /// met [`Group::open_local`] wanneer SQLite het nodig heeft. `false`: de
+    /// store wint en er is niets veranderd ([`Report::restored`] als er een
+    /// lokale kopie vervalt); de host herstelt het bestand
+    /// ([`crate::prepare::Restoring`], [`crate::prepare::install`]) en opent
+    /// het daarna.
+    ///
+    /// Het bestand wordt hier niet geopend: een eigenaar in de groep neemt in
+    /// het eerstvolgende rustmoment een beeld, ook van een bestand dat SQLite
+    /// nog niet opende (een jaar buiten het venster, met misschien een heet
+    /// journal ernaast; 12-12-2026, review van v4). Roept de store aan.
+    pub fn settle(&self, file: &str, mut sync: D) -> Result<bool> {
+        if self.has(file) {
+            return Ok(true);
         }
+        let config = self.replica_config(file)?;
+        let options = Replica::options(&config, self.now()?);
+        self.right
+            .check(&mut sync)
+            .map_err(|e| self.failed(file, "prepare", e))?;
+        let settled = crate::prepare::settle(&mut sync, &mut *self.store.borrow_mut(), &options)
+            .map_err(|e| self.failed(file, "prepare", e))?;
+        match settled {
+            crate::prepare::Settled::Local(_) => Ok(true),
+            crate::prepare::Settled::Restore { dropped } => {
+                if let Some(dropped) = dropped {
+                    self.report.restored(file, dropped);
+                }
+                Ok(false)
+            }
+        }
+    }
+    /// De opties van [`crate::prepare`] voor `file` in deze groep (namespace,
+    /// bestemming, budget), voor een host die zelf in stappen herstelt.
+    pub fn replica_config(&self, file: &str) -> Result<ReplicaConfig> {
+        let (endpoint, bucket) = self.store.borrow().identity();
+        let destination = self.config.destination(&endpoint, &bucket, file)?;
+        let mut c = ReplicaConfig::new(
+            &self.config.namespace(file),
+            &destination,
+            Name::new(file)?,
+            self.config.pages,
+        )?;
+        c.interval = self.config.interval;
+        c.compress = self.config.compress;
+        Ok(c)
     }
     fn add(&self, file: &str, replica: Replica, sync: D) -> Result {
         crate::reserve(&mut self.files.borrow_mut(), 1)?;
@@ -456,10 +481,6 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
         let valid = self.phase() != Phase::Unconfirmed;
         let mut files = self.files.borrow_mut();
         for f in files.iter_mut() {
-            if self.publications.is_held(&f.name) {
-                // Een toets houdt hem tegen: niets ervan bereikt de store.
-                continue;
-            }
             match f.flight.as_ref().map(|s| s.borrow_mut().take()) {
                 // Onderweg.
                 Some(None) => continue,

@@ -25,7 +25,7 @@ use replica_core::{
     marker::LocalMarker,
     object::{self, Object, Store, StoreError},
     owner::{Config, Replica, Synced},
-    prepare::Reason,
+    prepare::{self, Reason, Settled},
     replication,
     time::Time,
     writer::{Backend, MemBackend, Right, Role, claim, take_over},
@@ -319,7 +319,13 @@ fn start<S: Store>(heap: &mut [u64], store: &mut S, lease: &mut MemBackend) -> (
         insert(&ra, &mut fa, heap, value);
         assert!(sync_at(&mut ra, &mut fa, store, t).unwrap().published);
     }
-    assert_eq!((ra.marker().sequence, ra.marker().lease), (2, 1));
+    assert_eq!(
+        (
+            ra.try_marker().unwrap().sequence,
+            ra.try_marker().unwrap().lease
+        ),
+        (2, 1)
+    );
     (ra, fa)
 }
 /// The manifest PUT of the next publication never reaches the store.
@@ -350,7 +356,7 @@ fn a_then_b(heap: &mut [u64], bucket: &mut Bucket, lease: &mut MemBackend) -> Fs
     assert_eq!(rb.status().reason, Reason::Restored);
     insert(&rb, &mut fb, heap, "b3");
     assert!(sync_at(&mut rb, &mut fb, bucket, 41_000).unwrap().published);
-    assert_eq!(rb.marker().sequence, 3);
+    assert_eq!(rb.try_marker().unwrap().sequence, 3);
     rb.right().revoke();
     fa.cold()
 }
@@ -379,7 +385,13 @@ fn continuity(heap: &mut [u64]) {
     assert_eq!(ra.status().reason, Reason::Continued);
     assert_eq!(ra.status().dropped, None);
     assert!(!ra.has_outstanding() && !ra.has_changes());
-    assert_eq!((ra.marker().sequence, ra.marker().lease), (2, 1));
+    assert_eq!(
+        (
+            ra.try_marker().unwrap().sequence,
+            ra.try_marker().unwrap().lease
+        ),
+        (2, 1)
+    );
     insert(&ra, &mut fa, heap, "a3");
     assert_eq!(bucket.data, objects);
     assert!(
@@ -387,9 +399,17 @@ fn continuity(heap: &mut [u64]) {
             .unwrap()
             .published
     );
-    assert_eq!((ra.marker().sequence, ra.marker().lease), (3, 2));
+    assert_eq!(
+        (
+            ra.try_marker().unwrap().sequence,
+            ra.try_marker().unwrap().lease
+        ),
+        (3, 2)
+    );
     assert_eq!(restored(heap, &mut bucket), "a1,a2,a3");
-    // A file that exists nowhere yet starts empty, without the store.
+    // A file that exists nowhere yet: `open_local` never makes it, `create`
+    // (the host knows the store does not have it) starts it empty, without
+    // the store.
     let mut other = Config::new(
         "replica/other",
         &"2".repeat(64),
@@ -398,9 +418,17 @@ fn continuity(heap: &mut [u64]) {
     )
     .unwrap();
     other.interval = 1;
-    let new = Replica::open_local(&mut fa, right, other, at(41_000))
-        .unwrap()
-        .expect("a new file opens without the store");
+    let config = |c: &Config| {
+        let mut again = Config::new(&c.namespace, &c.destination, c.path, c.pages).unwrap();
+        again.interval = c.interval;
+        again
+    };
+    assert!(
+        Replica::open_local(&mut fa, right.clone(), config(&other), at(41_000))
+            .unwrap()
+            .is_none()
+    );
+    let new = Replica::create(&mut fa, right, other, at(41_000)).unwrap();
     assert_eq!(new.status().reason, Reason::Bootstrap);
     assert!(!new.has_outstanding());
 }
@@ -453,7 +481,13 @@ fn continuity_resends_the_pending_intent(heap: &mut [u64]) {
         .cloned()
         .collect();
     assert_eq!(again, first, "the same key and the same bytes");
-    assert_eq!((ra.marker().sequence, ra.marker().uncertain), (3, 0));
+    assert_eq!(
+        (
+            ra.try_marker().unwrap().sequence,
+            ra.try_marker().unwrap().uncertain
+        ),
+        (3, 0)
+    );
     assert!(!ra.has_outstanding());
     assert_eq!(restored(heap, &mut store), "a1,a2,a3");
     // The PUT of the first attempt lands after all: the object it writes is
@@ -499,8 +533,11 @@ fn continuity_starts_an_interrupted_snapshot_fresh(heap: &mut [u64]) {
         sync_at(&mut ra, &mut fa, &mut bucket, 9_000).err(),
         Some(Error::Object(StoreError::Transport))
     );
-    assert!(!ra.marker().complete, "a snapshot is on its way");
-    assert_ne!(ra.marker().generation, old.0);
+    assert!(
+        !ra.try_marker().unwrap().complete,
+        "a snapshot is on its way"
+    );
+    assert_ne!(ra.try_marker().unwrap().generation, old.0);
     drop(ra);
     assert_eq!(
         tip(&mut bucket),
@@ -517,7 +554,7 @@ fn continuity_starts_an_interrupted_snapshot_fresh(heap: &mut [u64]) {
         .expect("opens without the store");
     assert_eq!(ra.status().reason, Reason::NewSnapshot);
     assert!(!ra.has_outstanding(), "a snapshot is not sent again");
-    assert!(!ra.marker().complete && ra.has_changes());
+    assert!(!ra.try_marker().unwrap().complete && ra.has_changes());
     assert_eq!(rows(heap, &fa), "a1,a2,a3", "the local rows stay");
     assert_eq!(
         sync_at(&mut ra, &mut fa, &mut bucket, 41_000).err(),
@@ -537,8 +574,11 @@ fn continuity_starts_an_interrupted_snapshot_fresh(heap: &mut [u64]) {
             .unwrap()
             .published
     );
-    assert!(ra.marker().complete);
-    assert_eq!(tip(&mut bucket), (ra.marker().generation.clone(), 1));
+    assert!(ra.try_marker().unwrap().complete);
+    assert_eq!(
+        tip(&mut bucket),
+        (ra.try_marker().unwrap().generation.clone(), 1)
+    );
     assert_ne!(tip(&mut bucket).0, old.0);
     assert_eq!(restored(heap, &mut bucket), "a1,a2,a3");
 }
@@ -635,9 +675,9 @@ fn rule_3_the_tip_is_our_pending_manifest(heap: &mut [u64]) {
     assert_eq!(ra.status().dropped, None);
     assert_eq!(
         (
-            ra.marker().sequence,
-            ra.marker().uncertain,
-            ra.marker().lease
+            ra.try_marker().unwrap().sequence,
+            ra.try_marker().unwrap().uncertain,
+            ra.try_marker().unwrap().lease
         ),
         (3, 0, 1)
     );
@@ -708,7 +748,10 @@ fn rule_4_the_store_is_behind_empty_or_damaged(heap: &mut [u64]) {
         .unwrap_or_else(|e| panic!("{case}: {e:?}"));
         assert_eq!(ra.status().reason, Reason::Repair, "{case}");
         assert_eq!(ra.status().dropped, None, "{case}");
-        assert!(!ra.marker().complete && ra.has_changes(), "{case}");
+        assert!(
+            !ra.try_marker().unwrap().complete && ra.has_changes(),
+            "{case}"
+        );
         assert_eq!(rows(heap, &fa), "a1,a2,a3,a4", "{case}");
         assert!(
             sync_at(&mut ra, &mut fa, &mut bucket, 81_000)
@@ -717,7 +760,11 @@ fn rule_4_the_store_is_behind_empty_or_damaged(heap: &mut [u64]) {
             "{case}"
         );
         let new = tip(&mut bucket);
-        assert_eq!(new, (ra.marker().generation.clone(), 1), "{case}");
+        assert_eq!(
+            new,
+            (ra.try_marker().unwrap().generation.clone(), 1),
+            "{case}"
+        );
         assert_ne!(new.0, old, "{case}: a new generation");
         assert_eq!(restored(heap, &mut bucket), "a1,a2,a3,a4", "{case}");
     }
@@ -753,7 +800,13 @@ fn rule_5_the_store_wins(heap: &mut [u64]) {
     assert_eq!(bucket.data, objects, "the open writes nothing");
     assert_eq!(tip(&mut bucket), before, "b's sequence 3 stays the tip");
     assert_eq!(rows(heap, &fa), "a1,a2,b3");
-    assert_eq!((ra.marker().sequence, ra.marker().uncertain), (3, 0));
+    assert_eq!(
+        (
+            ra.try_marker().unwrap().sequence,
+            ra.try_marker().unwrap().uncertain
+        ),
+        (3, 0)
+    );
     assert!(!ra.has_outstanding() && !ra.has_changes());
     insert(&ra, &mut fa, heap, "a4");
     assert!(
@@ -764,9 +817,9 @@ fn rule_5_the_store_wins(heap: &mut [u64]) {
     assert_eq!(tip(&mut bucket), (before.0, 4));
     assert_eq!(restored(heap, &mut bucket), "a1,a2,b3,a4");
 }
-/// `Replica::settle`: the rules without the restore. When the store wins it
+/// `prepare::settle`: the rules without the restore. When the store wins it
 /// says how much would be dropped and changes nothing, neither locally nor in
-/// the store; for rule 2 it opens.
+/// the store; for rule 2 the file goes on.
 fn settle_changes_nothing_when_the_store_wins(heap: &mut [u64]) {
     let mut bucket = Bucket::default();
     let mut lease = MemBackend::new();
@@ -775,10 +828,11 @@ fn settle_changes_nothing_when_the_store_wins(heap: &mut [u64]) {
     assert!(!follows);
     let local = files(&fa);
     let objects = bucket.data.clone();
-    let settled = Replica::settle(&mut fa, &mut bucket, right.clone(), config(), at(80_000));
-    let dropped = match settled.unwrap() {
-        Err(dropped) => dropped,
-        Ok(r) => panic!("opened with {:?}", r.status().reason),
+    let cfg = config();
+    let options = Replica::options(&cfg, at(80_000));
+    let dropped = match prepare::settle(&mut fa, &mut bucket, &options).unwrap() {
+        Settled::Restore { dropped } => dropped.expect("a local copy goes"),
+        Settled::Local(p) => panic!("goes on with {:?}", p.reason),
     };
     assert!(dropped > 0, "a3 was never published");
     assert_eq!(files(&fa), local, "not one local byte changed");
@@ -797,21 +851,21 @@ fn settle_changes_nothing_when_the_store_wins(heap: &mut [u64]) {
     assert_eq!(ra.status().reason, Reason::Restored);
     assert_eq!(ra.status().dropped, Some(dropped));
     assert_eq!(rows(heap, &fa), "a1,a2,b3");
-    // Rule 2: settle opens.
+    // Rule 2: the file goes on.
     let mut bucket = Bucket::default();
     let mut lease = MemBackend::new();
     let (ra, fa) = start(heap, &mut bucket, &mut lease);
     drop(ra);
     let mut fa = fa.cold();
     take(&mut Fs::default(), &mut lease, "b", 40_000);
-    let (right, follows) = take(&mut fa, &mut lease, "a", 80_000);
+    let (_, follows) = take(&mut fa, &mut lease, "a", 80_000);
     assert!(!follows);
     let objects = bucket.data.clone();
-    let ra = match Replica::settle(&mut fa, &mut bucket, right, config(), at(80_000)).unwrap() {
-        Ok(r) => r,
-        Err(dropped) => panic!("the store wins, {dropped} pages"),
+    let reason = match prepare::settle(&mut fa, &mut bucket, &options).unwrap() {
+        Settled::Local(p) => p.reason,
+        Settled::Restore { dropped } => panic!("the store wins, {dropped:?} pages"),
     };
-    assert_eq!(ra.status().reason, Reason::Continued);
+    assert_eq!(reason, Reason::Continued);
     assert_eq!(bucket.data, objects);
 }
 /// A restore over an existing local copy, with power failing at every
@@ -937,9 +991,12 @@ fn a_restore_over_a_local_copy_is_crash_safe(heap: &mut [u64]) {
             let old_copy = {
                 let mut now = files(&crashed).1;
                 let mut then = untouched.1.clone();
-                // The spool of the restore is no part of the copy.
-                now.remove("db.replica-restore-data");
-                then.remove("db.replica-restore-data");
+                // The scratch file of the restore and its seal are no part
+                // of the copy.
+                for scratch in ["db.replica-restore-data", "db.replica-restore-data.replica"] {
+                    now.remove(scratch);
+                    then.remove(scratch);
+                }
                 now == then
             };
             match Replica::open_local(&mut volume, right, config(), at(120_000)).unwrap() {

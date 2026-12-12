@@ -8,7 +8,6 @@ use crate::{
     object::{self, Store},
     reserve,
     segment::{self, Segments},
-    shadow::{Shadow, Shared},
     tracking::Tracking,
 };
 use alloc::vec::Vec;
@@ -31,8 +30,7 @@ pub struct Stats {
     pub bytes: u64,
 }
 fn millis<B: replica_sqlite::Storage>(b: &mut B) -> u64 {
-    b.unix_millis()
-        .map_or(0, |ms| u64::try_from(ms).unwrap_or(0))
+    b.monotonic_millis().unwrap_or(0)
 }
 /// Eén consistent databasebeeld of dirty-setbeeld, los van de actieve SQLite-engine.
 /// De eigenaar laat maximaal één capture tegelijk publiceren; een nieuwere spool
@@ -42,6 +40,10 @@ pub struct Capture {
     chunks: Vec<Chunk>,
     /// Databasegrootte van dit beeld.
     pub size: u64,
+    /// De kleinste grootte die de database tijdens het lezen had (bij een
+    /// beeld uit één rustmoment gelijk aan `size`): het manifest belooft dat
+    /// elk deel minstens zo groot is.
+    pub min_size: u64,
     /// SQLite-paginamaten.
     pub page_size: u32,
     /// Revisie op het moment van capture; latere writes blijven dirty bij bevestiging.
@@ -86,6 +88,7 @@ impl Capture {
             spool: path.suffix(".replica-capture")?,
             chunks: Vec::new(),
             size: 0,
+            min_size: 0,
             page_size: 0,
             revision: tracking.revision(),
             snapshot: false,
@@ -166,26 +169,69 @@ pub fn send_parts<B: replica_sqlite::Storage, S: Store>(
     }
     Ok(())
 }
-/// Een capture in stappen: de kop, de broncontrole en de paginalijst op de
-/// eigenaar (SQLite dicht), het lezen van de segmenten waar dan ook, met de
-/// [`Shadow`] als beeld van het begin. Eén segment per [`Plan::step`].
+/// Staat er een rollbackjournal met een kop naast de database? Dan liep een
+/// transactie toen het vorige proces stopte (of SQLite ruimde het journal van
+/// een gecommitte transactie over meer bestanden nog niet op): de database
+/// kan half geschreven pagina's bevatten tot SQLite haar opent en het journal
+/// terugspeelt of weggooit. Zolang wordt er geen beeld genomen: een beeld
+/// naast een heet journal publiceerde een pagina 1 van een transactie die
+/// nooit commitde (12-12-2026, review van v4).
+pub fn has_journal<B: replica_sqlite::Storage>(b: &mut B, path: Name) -> Result<bool> {
+    let journal = path.suffix("-journal")?;
+    if !b.exists(journal.cstr()?)? {
+        return Ok(false);
+    }
+    let mut file = File::open(b, &journal, false)?;
+    let mut header = [0u8; 8];
+    let hot = file.size()? >= header.len() as u64 && {
+        file.read(0, &mut header)?;
+        header != [0; 8]
+    };
+    file.close()?;
+    Ok(hot)
+}
+/// Een capture in stappen, zonder dat de eigenaar er lang voor stilstaat.
+///
+/// Een increment en een kleine snapshot lezen in één rustmoment
+/// ([`Plan::run`]). Een grote snapshot leest de eigenaar over meer
+/// rustmomenten: per moment een paar segmenten ([`Plan::step`]), en SQL
+/// schrijft ertussen gewoon door. Wat intussen opnieuw geschreven werd, weet
+/// de tracking; [`Plan::catch_up`] leest die pagina's opnieuw, als latere
+/// delen van hetzelfde manifest. Een herstel past de delen op volgorde toe,
+/// dus de laatste lezing van een pagina wint, en het laatste deel draagt de
+/// grootte van het einde. De laatste stap leest in één rustmoment alles wat
+/// nog over was: het beeld is precies de database van dat moment.
+///
+/// GEMETEN 12-12-2026 (M4 Pro, 3 GiB, 4 KiB-pagina's): een hele snapshot in
+/// één rustmoment hield de eigenaar 9,0 s vast, gecomprimeerd 19,6 s. In
+/// stappen: 768 segmenten van 4 MiB, gecomprimeerd gemiddeld 42 ms per stap
+/// (hoogstens 62 ms), met een `fsync` per segment. De kopie-vóór-schrijven
+/// (`shadow`) die hetzelfde wilde bereiken, is hiermee vervallen: de dirty
+/// tracking weet al welke pagina's opnieuw moeten.
 pub struct Plan {
     path: Name,
     spool: Name,
+    /// De grootte bij de laatste stap, en de kleinste tot nu toe.
     size: u64,
+    min_size: u64,
     page_size: u32,
     revision: u64,
     snapshot: bool,
     counter: u32,
     per_segment: usize,
     compress: bool,
-    chunk_count: usize,
-    index: usize,
+    limit: u32,
+    /// Een snapshot leest `1..=count`, een increment `pages`; `next` is hoe
+    /// ver de eerste lezing is.
+    count: u32,
+    pages: Vec<u32>,
+    next: usize,
+    /// Pagina's die na hun lezing opnieuw geschreven zijn en nog eens moeten.
+    again: Vec<u32>,
     offset: u64,
     witness: Option<(u32, [u8; 32])>,
     chunks: Vec<Chunk>,
     stats: Stats,
-    shadow: Shared,
 }
 impl Plan {
     /// `None`: niets veranderde en de grootte bleef gelijk, of een snapshot
@@ -208,33 +254,19 @@ impl Plan {
         if tracking.needs_snapshot() && !snapshot {
             return Err(Error::State);
         }
-        let mut file = File::open(b, &path, false)?;
-        let size = file.size()?;
-        if size == 0 && snapshot {
+        let Some((size, page_size, counter)) = header(b, &path, tracking.page_limit())? else {
             // Nog nooit geschreven (SQLite maakt een bijgevoegd bestand leeg
             // aan): geen database en niets te publiceren, geen schade.
-            file.close()?;
-            return Ok(None);
-        }
-        let mut header = [0u8; 100];
-        file.read(0, &mut header)?;
-        file.close()?;
-        if &header[..16] != b"SQLite format 3\0" {
-            return Err(Error::Corrupt);
-        }
-        let raw = u16::from_be_bytes([header[16], header[17]]);
-        let page_size = if raw == 1 { 65536 } else { u32::from(raw) };
-        if !segment::valid_page_size(page_size) || !size.is_multiple_of(u64::from(page_size)) {
-            return Err(Error::Corrupt);
-        }
+            return if snapshot {
+                Ok(None)
+            } else {
+                Err(Error::Corrupt)
+            };
+        };
         let count = size / u64::from(page_size);
-        if count > u64::from(tracking.page_limit()) {
-            return Err(Error::Limit);
-        }
         if !snapshot && tracking.page_size() != 0 && tracking.page_size() != page_size {
             return Err(Error::State);
         }
-        let counter = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
         if !snapshot {
             if tracking.source_counter.is_some_and(|old| old != counter)
                 && tracking.pending()?.is_empty()
@@ -279,67 +311,122 @@ impl Plan {
             return Ok(None);
         }
         let per_segment = segment_bytes / page_size as usize;
-        let page_count = if snapshot {
+        let first = if snapshot {
             count as usize
         } else {
             pages.len()
         };
-        let chunk_count = page_count.div_ceil(per_segment).max(1);
-        if chunk_count > MAX_PARTS {
+        if first.div_ceil(per_segment) > MAX_PARTS {
             return Err(Error::Limit);
         }
         let spool = path.suffix(".replica-capture")?;
         let mut output = File::open(b, &spool, true)?;
         output.truncate(0)?;
         output.close()?;
-        let shadow_name = path.suffix(".replica-shadow")?;
-        let mut output = File::open(b, &shadow_name, true)?;
-        output.truncate(0)?;
-        output.close()?;
-        let mut chunks = Vec::new();
-        reserve(&mut chunks, chunk_count)?;
         Ok(Some(Self {
             path,
             spool,
             size,
+            min_size: size,
             page_size,
             revision: tracking.revision(),
             snapshot,
             counter,
             per_segment,
             compress,
-            chunk_count,
-            index: 0,
+            limit: tracking.page_limit(),
+            count: count as u32,
+            pages,
+            next: 0,
+            again: Vec::new(),
             offset: 0,
             witness: None,
-            chunks,
+            chunks: Vec::new(),
             stats: Stats::default(),
-            shadow: Shadow::new(shadow_name, page_size, count as u32, pages, snapshot),
         }))
     }
-    /// Het handvat dat de eigenaar in zijn tracking zet zolang dit beeld leest.
-    pub fn shadow(&self) -> Shared {
-        self.shadow.clone()
+    /// Is dit een snapshot (de eigenaar leest die over meer rustmomenten)?
+    pub fn is_snapshot(&self) -> bool {
+        self.snapshot
     }
-    /// Alle segmenten achter elkaar.
+    /// Alles achter elkaar, voor een beeld uit één rustmoment: er wordt
+    /// intussen niets geschreven, dus er valt niets in te halen.
     pub fn run<B: replica_sqlite::Storage>(mut self, b: &mut B) -> Result<Capture> {
         while self.step(b)? {}
         self.finish(b)
     }
-    /// Eén segment: lezen uit de database, de schaduw eroverheen, coderen,
-    /// hashen, naar de spool. `false` als alle segmenten gelezen zijn.
+    /// Eén segment van de eerste lezing: lezen uit de database, coderen,
+    /// hashen, naar de spool. `false` als die lezing klaar is; dan volgt
+    /// [`Plan::catch_up`] (of, in hetzelfde rustmoment, [`Plan::finish`]).
     pub fn step<B: replica_sqlite::Storage>(&mut self, b: &mut B) -> Result<bool> {
-        if self.index >= self.chunk_count {
+        let total = if self.snapshot {
+            self.count as usize
+        } else {
+            self.pages.len()
+        };
+        if self.next >= total {
             return Ok(false);
         }
-        let page_size = self.page_size;
-        let numbers = {
-            let shadow = self.shadow.borrow();
-            if shadow.is_broken() {
-                return Err(Error::Gap);
-            }
-            shadow.segment(self.index, self.per_segment)
+        let through = (self.next + self.per_segment).min(total);
+        let numbers: Vec<u32> = if self.snapshot {
+            ((self.next as u32 + 1)..=through as u32).collect()
+        } else {
+            self.pages[self.next..through].to_vec()
         };
+        self.next = through;
+        self.segment(b, numbers)?;
+        Ok(self.next < total)
+    }
+    /// Na de eerste lezing van een beeld over meer rustmomenten: leest de
+    /// pagina's die sinds hun lezing opnieuw geschreven zijn (de tracking
+    /// weet welke, sinds [`Tracking::captured`]). `true`: dat was alles, in
+    /// dit ene rustmoment, en het beeld is de database van nu. `false`: het
+    /// waren er meer dan één segment; dit las er één van, de rest en wat
+    /// intussen bijkomt volgt het volgende rustmoment.
+    pub fn catch_up<B: replica_sqlite::Storage>(
+        &mut self,
+        b: &mut B,
+        tracking: &mut Tracking,
+    ) -> Result<bool> {
+        let rewritten = tracking.rewritten()?;
+        tracking.captured();
+        reserve(&mut self.again, rewritten.len())?;
+        self.again.extend(rewritten);
+        self.again.sort_unstable();
+        self.again.dedup();
+        let last = self.again.len() <= self.per_segment;
+        let numbers: Vec<u32> = self
+            .again
+            .drain(..self.again.len().min(self.per_segment))
+            .collect();
+        self.segment(b, numbers)?;
+        if last {
+            self.revision = tracking.revision();
+        }
+        Ok(last)
+    }
+    /// Leest `numbers` (oplopend) uit de database zoals zij nu is en zet ze
+    /// als één segment in de spool. Pagina's voorbij het einde van nu vallen
+    /// weg: de database kromp, en het segment draagt de grootte van nu.
+    fn segment<B: replica_sqlite::Storage>(&mut self, b: &mut B, mut numbers: Vec<u32>) -> Result {
+        let page_size = self.page_size;
+        let Some((size, found, counter)) = header(b, &self.path, self.limit)? else {
+            return Err(Error::Gap);
+        };
+        if found != page_size {
+            // Een andere paginamaat halverwege (VACUUM): dit beeld kan niet meer.
+            return Err(Error::Gap);
+        }
+        self.size = size;
+        self.min_size = self.min_size.min(size);
+        self.counter = counter;
+        numbers.retain(|&page| u64::from(page) <= size / u64::from(page_size));
+        if numbers.is_empty() && !self.chunks.is_empty() {
+            return Ok(());
+        }
+        if self.chunks.len() >= MAX_PARTS {
+            return Err(Error::Limit);
+        }
         let mut data = Vec::new();
         reserve(&mut data, numbers.len() * page_size as usize)?;
         data.resize(numbers.len() * page_size as usize, 0);
@@ -358,33 +445,6 @@ impl Plan {
             start = end;
         }
         source.close()?;
-        // Wat de eigenaar sinds het begin overschreef, staat oud in de schaduw;
-        // ook als de write landde terwijl wij hierboven lazen.
-        let slots: Vec<(usize, u32)> = {
-            let shadow = self.shadow.borrow();
-            if shadow.is_broken() {
-                return Err(Error::Gap);
-            }
-            numbers
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &page)| shadow.slot(page).map(|slot| (i, slot)))
-                .collect()
-        };
-        if !slots.is_empty() {
-            let name = *self.shadow.borrow().file();
-            let mut file = File::open(b, &name, false)?;
-            for (i, slot) in slots {
-                file.read(
-                    u64::from(slot) * u64::from(page_size),
-                    &mut data[i * page_size as usize..(i + 1) * page_size as usize],
-                )?;
-            }
-            file.close()?;
-        }
-        if let Some(&last) = numbers.last() {
-            self.shadow.borrow_mut().advance(last);
-        }
         let t1 = millis(b);
         if let Some(&last) = numbers.last() {
             self.witness = Some((last, hash(&data[data.len() - page_size as usize..])));
@@ -394,55 +454,86 @@ impl Plan {
         for (&page, bytes) in numbers.iter().zip(data.chunks_exact(page_size as usize)) {
             records.push((page, bytes));
         }
-        let encoded = segment::encode_with(page_size, self.size, &records, self.compress)?;
+        let encoded = segment::encode_with(page_size, size, &records, self.compress)?;
         let checksum = hash(&encoded);
         let len = encoded.len();
         let t2 = millis(b);
+        // Elk segment meteen duurzaam: de laatste stap wacht dan niet op de
+        // hele spool.
         let mut output = File::open(b, &self.spool, false)?;
         output.write(self.offset, &encoded)?;
+        output.sync()?;
         output.close()?;
         let t3 = millis(b);
         self.stats.read_ms = self.stats.read_ms.saturating_add(t1.saturating_sub(t0));
         self.stats.hash_ms = self.stats.hash_ms.saturating_add(t2.saturating_sub(t1));
         self.stats.write_ms = self.stats.write_ms.saturating_add(t3.saturating_sub(t2));
         self.stats.bytes = self.stats.bytes.saturating_add(len as u64);
+        reserve(&mut self.chunks, 1)?;
         self.chunks.push(Chunk {
             len,
             hash: checksum,
         });
         self.offset = self.offset.checked_add(len as u64).ok_or(Error::Limit)?;
-        self.index += 1;
-        Ok(true)
+        Ok(())
     }
-    /// De spool duurzaam; de schaduw hoeft niets meer te bewaren.
+    /// Het beeld is gelezen: de capture.
     pub fn finish<B: replica_sqlite::Storage>(mut self, b: &mut B) -> Result<Capture> {
-        if self.index < self.chunk_count {
+        let total = if self.snapshot {
+            self.count as usize
+        } else {
+            self.pages.len()
+        };
+        if self.next < total || !self.again.is_empty() {
             return Err(Error::State);
         }
-        let t4 = millis(b);
-        let mut output = File::open(b, &self.spool, false)?;
-        output.sync()?;
-        output.close()?;
-        self.stats.write_ms = self
-            .stats
-            .write_ms
-            .saturating_add(millis(b).saturating_sub(t4));
-        self.shadow.borrow_mut().finished();
-        let pages = {
-            let mut shadow = self.shadow.borrow_mut();
-            core::mem::take(&mut shadow.pages)
-        };
+        if self.chunks.is_empty() {
+            // Geen pagina's (alleen de grootte veranderde): één leeg segment
+            // draagt de grootte.
+            self.segment(b, Vec::new())?;
+        }
         Ok(Capture {
             spool: self.spool,
             chunks: self.chunks,
             size: self.size,
+            min_size: self.min_size,
             page_size: self.page_size,
             revision: self.revision,
             snapshot: self.snapshot,
             counter: self.counter,
             witness: self.witness,
-            pages,
+            pages: self.pages,
             stats: self.stats,
         })
     }
+}
+/// De kop van de database zoals zij nu is: grootte, paginamaat en de
+/// wijzigingsteller. `None`: 0 bytes.
+fn header<B: replica_sqlite::Storage>(
+    b: &mut B,
+    path: &Name,
+    limit: u32,
+) -> Result<Option<(u64, u32, u32)>> {
+    let mut file = File::open(b, path, false)?;
+    let size = file.size()?;
+    if size == 0 {
+        file.close()?;
+        return Ok(None);
+    }
+    let mut header = [0u8; 100];
+    file.read(0, &mut header)?;
+    file.close()?;
+    if &header[..16] != b"SQLite format 3\0" {
+        return Err(Error::Corrupt);
+    }
+    let raw = u16::from_be_bytes([header[16], header[17]]);
+    let page_size = if raw == 1 { 65536 } else { u32::from(raw) };
+    if !segment::valid_page_size(page_size) || !size.is_multiple_of(u64::from(page_size)) {
+        return Err(Error::Corrupt);
+    }
+    if size / u64::from(page_size) > u64::from(limit) {
+        return Err(Error::Limit);
+    }
+    let counter = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
+    Ok(Some((size, page_size, counter)))
 }

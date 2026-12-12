@@ -52,7 +52,7 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
             .unwrap()
             .published
     );
-    assert!(r.marker().complete && r.marker().clean);
+    assert!(r.try_marker().unwrap().complete && r.try_marker().unwrap().clean);
     let ops = fs.ops;
     assert!(
         support::tick(&mut r, &mut fs, &mut bucket, at(2))
@@ -72,15 +72,15 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
         support::tick(&mut r, &mut fs, &mut bucket, at(16)),
         Err(Error::Object(StoreError::Transport))
     ));
-    let generation = r.marker().generation.clone();
-    assert_eq!(r.marker().uncertain, 2);
+    let generation = r.try_marker().unwrap().generation.clone();
+    assert_eq!(r.try_marker().unwrap().uncertain, 2);
     assert_eq!(r.status().attempted, Some(at(16)));
     assert!(
         support::tick(&mut r, &mut fs, &mut bucket, at(17))
             .unwrap()
             .is_none()
     );
-    assert_eq!(r.marker().generation, generation);
+    assert_eq!(r.try_marker().unwrap().generation, generation);
     bucket.fail_put_match = None;
     bucket.fail_before_put = false;
     assert!(
@@ -89,8 +89,8 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
             .unwrap()
             .published
     );
-    assert_eq!(r.marker().sequence, 2);
-    assert_eq!(r.marker().uncertain, 0);
+    assert_eq!(r.try_marker().unwrap().sequence, 2);
+    assert_eq!(r.try_marker().unwrap().uncertain, 0);
     // Een buitenstaander verandert de SQLite change-counter: geen stille lege sync.
     let id = fs.open(c"db", OpenFlags(2)).unwrap();
     fs.write(id, 24, &99u32.to_be_bytes()).unwrap();
@@ -101,16 +101,16 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
         Err(Error::ForeignWrite)
     ));
     assert_eq!(r.status().reason, Reason::NewSnapshot);
-    assert!(!r.marker().complete);
+    assert!(!r.try_marker().unwrap().complete);
     assert!(
         support::tick(&mut r, &mut fs, &mut bucket, at(61))
             .unwrap()
             .unwrap()
             .published
     );
-    assert_ne!(r.marker().generation, generation);
+    assert_ne!(r.try_marker().unwrap().generation, generation);
     // Bewezen remote schade wordt voor de volgende beurt gepland, niet als netwerkretry.
-    let damaged = r.marker().generation.clone();
+    let damaged = r.try_marker().unwrap().generation.clone();
     let prefix = replication::generation_prefix("replica/test", &damaged).unwrap();
     bucket
         .data
@@ -120,15 +120,15 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
         Err(Error::Corrupt)
     ));
     assert_eq!(r.status().reason, Reason::Repair);
-    assert_eq!(r.marker().repair_from, damaged);
+    assert_eq!(r.try_marker().unwrap().repair_from, damaged);
     assert!(
         support::tick(&mut r, &mut fs, &mut bucket, at(136))
             .unwrap()
             .unwrap()
             .published
     );
-    assert!(r.marker().repair_from.is_empty());
-    let generation = r.marker().generation.clone();
+    assert!(r.try_marker().unwrap().repair_from.is_empty());
+    let generation = r.try_marker().unwrap().generation.clone();
     r.close();
     assert!(r.vfs(&mut fs).is_err());
     assert!(support::tick(&mut r, &mut fs, &mut bucket, at(151)).is_err());

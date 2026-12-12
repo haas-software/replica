@@ -80,6 +80,38 @@ impl Marker {
         out.validate(0)?;
         Ok(out)
     }
+    /// De marker van een nieuwe snapshotpoging vanaf de lokale database, nog
+    /// zonder generatie: de laatste bevestigde publicatie (deze marker als hij
+    /// compleet is, anders zijn `previous`) blijft als `previous` staan, en
+    /// het herkomstbewijs gaat mee.
+    ///
+    /// Zonder die basis kan een volgend leven dat niet aansluit niet meer
+    /// zien dat de tip van de store onze eigen publicatie is, en wint de
+    /// store van een database waar niemand anders in schreef (12-12-2026,
+    /// review van v4: een invalidatie schreef alleen `repair_from`).
+    pub fn restart(&self) -> Result<Self> {
+        let mut next = Self::new(&self.destination, "", Time::ZERO)?;
+        let base = if self.complete {
+            Some(self)
+        } else {
+            self.previous.first()
+        };
+        next.repair_from = string(if self.complete {
+            &self.generation
+        } else {
+            &self.repair_from
+        })?;
+        if let Some(base) = base {
+            let mut base = base.duplicate()?;
+            base.previous.clear();
+            // De basis is wat bevestigd is: niets onderweg.
+            base.uncertain = 0;
+            base.uncertain_lease = 0;
+            reserve(&mut next.previous, 1)?;
+            next.previous.push(base);
+        }
+        Ok(next)
+    }
     fn validate(&self, depth: usize) -> Result {
         if depth > 1 || self.previous.len() > 1 {
             return Err(Error::Limit);

@@ -232,7 +232,7 @@ fn a_late_current(heap: &mut [u64]) {
         );
         assert_eq!(bucket.flying.len(), 1, "current is on its way");
         assert_eq!(current(&mut bucket), old);
-        assert_ne!(ra.marker().generation, old);
+        assert_ne!(ra.try_marker().unwrap().generation, old);
         assert_eq!(
             restored(heap, &mut bucket),
             "a1,a2",
@@ -252,7 +252,7 @@ fn a_late_current(heap: &mut [u64]) {
     assert_eq!(restored(heap, &mut bucket), "a1,a2,a3");
     // The writer is gone; B went on in the old generation.
     let (mut bucket, mut lease, ra, _, old) = begin(heap);
-    let zombie = ra.marker().generation.clone();
+    let zombie = ra.try_marker().unwrap().generation.clone();
     drop(ra);
     let sequence = tip(&mut bucket).1;
     let (mut rb, mut fb, mut held) = b_takes_over(heap, &mut bucket, &mut lease, "a1,a2,b3");

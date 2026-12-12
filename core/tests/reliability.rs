@@ -50,7 +50,7 @@ fn prepare(fs: &mut Fs, store: &mut FaultStore, heap: &mut [u64], time: i64) -> 
     .unwrap()
 }
 fn assert_restore(fs: &Fs, store: &mut FaultStore, r: &Replica, heap: &mut [u64]) {
-    let prefix = replication::generation_prefix(NS, &r.marker().generation).unwrap();
+    let prefix = replication::generation_prefix(NS, &r.try_marker().unwrap().generation).unwrap();
     let layout = object::layout(store, &prefix).unwrap();
     let mut target = Fs::default();
     restore::stage(
@@ -64,7 +64,7 @@ fn assert_restore(fs: &Fs, store: &mut FaultStore, r: &Replica, heap: &mut [u64]
     .unwrap()
     .verify(&mut target, |b, name| verify(b, name, heap))
     .unwrap()
-    .publish(&mut target, &r.marker().generation)
+    .publish(&mut target, &r.try_marker().unwrap().generation)
     .unwrap();
     assert_eq!(
         target.cold().data("copy").unwrap(),
@@ -194,7 +194,10 @@ fn every_local_and_remote_publication_fault_preserves_committed_sql() {
                         } else {
                             retry.unwrap_or_else(|e| panic!("phase={phase} remote={remote} step={step} after={after} restart={restart}: {e:?}"));
                         }
-                        assert!(r.marker().complete && r.marker().uncertain == 0);
+                        assert!(
+                            r.try_marker().unwrap().complete
+                                && r.try_marker().unwrap().uncertain == 0
+                        );
                         assert_eq!(
                             fs.cold().data("db").unwrap(),
                             source.cold().data("db").unwrap(),

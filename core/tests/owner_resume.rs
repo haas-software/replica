@@ -71,7 +71,7 @@ fn a_retry_sends_only_the_missing_parts_and_a_restart_starts_the_snapshot_fresh(
     assert!(sent.is_err());
     assert!(r.acknowledge(&mut fs, publication, sent, at(2)).is_err());
     assert_eq!(segment_puts(&bucket).len(), 9);
-    assert!(r.has_outstanding() && !r.marker().complete);
+    assert!(r.has_outstanding() && !r.try_marker().unwrap().complete);
 
     // Within this life: the same publication again, and only the parts the
     // store did not confirm go out. A second failure (part 12) counts the same.
@@ -99,7 +99,9 @@ fn a_retry_sends_only_the_missing_parts_and_a_restart_starts_the_snapshot_fresh(
     unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), total);
-    assert!(r.marker().complete && r.marker().clean && !r.has_outstanding());
+    assert!(
+        r.try_marker().unwrap().complete && r.try_marker().unwrap().clean && !r.has_outstanding()
+    );
     r.close();
 
     // A second volume: the snapshot is interrupted, and then the app restarts.
@@ -151,7 +153,7 @@ fn a_retry_sends_only_the_missing_parts_and_a_restart_starts_the_snapshot_fresh(
     .unwrap();
     // Nothing is resumed: no intent waits, and the snapshot is a new capture
     // of the database as it is now, the later write included.
-    assert!(!r.has_outstanding() && !r.marker().complete);
+    assert!(!r.has_outstanding() && !r.try_marker().unwrap().complete);
     assert_eq!((r.begun(), r.confirmed()), (0, 0));
     let publication = r.capture(&mut fs, at(131)).unwrap().unwrap();
     assert_eq!(publication.capture(), 1);
@@ -170,9 +172,9 @@ fn a_retry_sends_only_the_missing_parts_and_a_restart_starts_the_snapshot_fresh(
         (synced.published, synced.capture, r.confirmed()),
         (true, 1, 1)
     );
-    assert!(r.marker().complete && r.marker().clean);
+    assert!(r.try_marker().unwrap().complete && r.try_marker().unwrap().clean);
     assert!(r.capture(&mut fs, at(150)).unwrap().is_none());
-    let generation = r.marker().generation.clone();
+    let generation = r.try_marker().unwrap().generation.clone();
     r.close();
     archive::fetch(
         &mut fs,

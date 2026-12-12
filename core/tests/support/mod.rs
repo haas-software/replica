@@ -331,8 +331,7 @@ impl Storage for Fs {
     fn unix_millis(&mut self) -> Result<i64> {
         Ok(1_790_765_296_000 + self.clock.get())
     }
-    /// De monotone klok van deze node: dezelfde `clock`, zonder de epoch. Een
-    /// toets die de wandklok laat verspringen, zet `wall_step`.
+    /// De monotone klok van deze node: dezelfde `clock`, zonder de epoch.
     fn monotonic_millis(&mut self) -> Result<u64> {
         Ok(u64::try_from(self.clock.get()).unwrap_or(0))
     }

@@ -54,7 +54,7 @@ fn prepare(fs: &mut Fs, store: &mut Bucket, heap: &mut [u64], time: i64) -> Repl
     .unwrap()
 }
 fn restore_exact(fs: &Fs, store: &mut Bucket, r: &Replica, heap: &mut [u64]) {
-    let prefix = replication::generation_prefix(NS, &r.marker().generation).unwrap();
+    let prefix = replication::generation_prefix(NS, &r.try_marker().unwrap().generation).unwrap();
     let layout = object::layout(store, &prefix).unwrap();
     let mut target = Fs::default();
     restore::stage(
@@ -68,7 +68,7 @@ fn restore_exact(fs: &Fs, store: &mut Bucket, r: &Replica, heap: &mut [u64]) {
     .unwrap()
     .verify(&mut target, |b, name| integrity(b, name, heap))
     .unwrap()
-    .publish(&mut target, &r.marker().generation)
+    .publish(&mut target, &r.try_marker().unwrap().generation)
     .unwrap();
     assert_eq!(
         target.cold().data("copy").unwrap(),
@@ -84,7 +84,7 @@ fn catch_up(r: &mut Replica, fs: &mut Fs, store: &mut Bucket, time: i64) {
         support::sync(r, fs, store, at(time + 1)).unwrap_or_else(|e| {
             panic!(
                 "retry time={time}, first={result:?}, error={e:?}, marker={:?}, status={:?}",
-                r.marker(),
+                r.try_marker().unwrap(),
                 r.status()
             )
         });
@@ -152,7 +152,7 @@ fn sql_and_upload_failures_never_lose_commits_across_restart_and_compaction() {
                 }
                 2 => {
                     store.fail_put_match = Some(
-                        if r.marker().complete {
+                        if r.try_marker().unwrap().complete {
                             "/L0/"
                         } else {
                             "snapshot"
@@ -181,7 +181,11 @@ fn sql_and_upload_failures_never_lose_commits_across_restart_and_compaction() {
                 assert_eq!(fs.cold().data("db").unwrap(), committed);
             }
             catch_up(&mut r, &mut fs, &mut store, now + 4);
-            assert!(r.marker().complete && r.marker().clean && r.marker().uncertain == 0);
+            assert!(
+                r.try_marker().unwrap().complete
+                    && r.try_marker().unwrap().clean
+                    && r.try_marker().unwrap().uncertain == 0
+            );
             restore_exact(&fs, &mut store, &r, &mut heap);
         }
         // Restore -> opnieuw schrijven -> opnieuw repliceren, zoals Litestream's

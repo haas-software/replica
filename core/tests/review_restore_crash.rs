@@ -134,7 +134,9 @@ fn a_crash_between_restore_and_marker_does_not_close_the_database_for_good() {
         "the restored database is durable"
     );
     assert!(!fb.exists(c"db.replica").unwrap());
-    assert!(!fb.exists(c"db.replica-restoring").unwrap());
+    // v4 fix: the marker is written before the intent goes, so a crash at the
+    // marker leaves the intent and the file does not count as complete.
+    assert!(fb.exists(c"db.replica-restoring").unwrap());
     // B starts again.
     fb.clock.set(80_000);
     let second = Replica::prepare(

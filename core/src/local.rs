@@ -9,6 +9,12 @@ pub struct Name {
     bytes: [u8; 256],
     len: usize,
 }
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes[..self.len] == other.bytes[..other.len]
+    }
+}
+impl Eq for Name {}
 impl Name {
     /// Nulbytes en een naam van meer dan 255 bytes worden geweigerd.
     pub fn new(name: &str) -> Result<Self> {

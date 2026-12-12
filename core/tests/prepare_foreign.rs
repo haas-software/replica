@@ -106,8 +106,8 @@ fn a_publishes(heap: &mut [u64], bucket: &mut Bucket, lease: &mut MemBackend) ->
         fa.clock.set(t);
         assert!(support::sync(&mut ra, &mut fa, bucket, at(t)).unwrap().published);
     }
-    assert_eq!(ra.marker().sequence, 2);
-    assert_eq!(ra.marker().lease, 1);
+    assert_eq!(ra.try_marker().unwrap().sequence, 2);
+    assert_eq!(ra.try_marker().unwrap().lease, 1);
     (ra, fa)
 }
 /// A publiceert 1 en 2 en stopt (met `unpublished`: met een write die nooit de
@@ -147,7 +147,7 @@ fn a_then_b(
             .unwrap()
             .published
     );
-    assert_eq!(rb.marker().sequence, 3);
+    assert_eq!(rb.try_marker().unwrap().sequence, 3);
     // B stops; its lease (claimed at 40 s) expires at 70 s.
     rb.right().revoke();
     fa.cold()
@@ -195,8 +195,8 @@ fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
         .unwrap();
         assert_eq!(ra.status().reason, Reason::Restored);
         assert_eq!(ra.status().dropped, Some(0), "nothing unpublished");
-        assert_eq!(ra.marker().generation, before.0);
-        assert_eq!(ra.marker().sequence, 3);
+        assert_eq!(ra.try_marker().unwrap().generation, before.0);
+        assert_eq!(ra.try_marker().unwrap().sequence, 3);
         assert_eq!(
             items(heap, &mut fa.cold(), &Name::new("db").unwrap()),
             "a1,a2,b3"
@@ -279,7 +279,7 @@ fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
                 .published
         );
         assert_eq!(tip(&mut bucket), (before.0, 3));
-        assert_eq!(ra.marker().lease, ra.right().token());
+        assert_eq!(ra.try_marker().unwrap().lease, ra.right().token());
     });
     // Rule 3, a crash in the middle of a publication: the manifest of a3
     // landed, the reply did not. The marker stays uncertain with our token;
@@ -322,7 +322,13 @@ fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
         .unwrap();
         assert_eq!(ra.status().reason, Reason::Continued);
         assert_eq!(ra.status().dropped, None);
-        assert_eq!((ra.marker().sequence, ra.marker().uncertain), (3, 0));
+        assert_eq!(
+            (
+                ra.try_marker().unwrap().sequence,
+                ra.try_marker().unwrap().uncertain
+            ),
+            (3, 0)
+        );
         assert!(!ra.has_outstanding(), "nothing is sent again under 3");
         assert_eq!(bucket.data, objects, "the open writes nothing to the store");
         sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a4')");

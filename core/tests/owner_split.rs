@@ -243,7 +243,7 @@ fn sync_runs_between_statements_while_the_vfs_stays_open() {
         // Buiten het protocol: wie de staat leent terwijl SQL schrijft, laat
         // de VFS SQLITE_BUSY geven, zonder schade; daarna gaat alles door.
         {
-            let marker = r.marker();
+            let marker = r.try_marker().unwrap();
             let error = db
                 .execute(c"INSERT INTO item(value) VALUES('busy')")
                 .unwrap_err();
@@ -293,9 +293,9 @@ fn sync_runs_between_statements_while_the_vfs_stays_open() {
         assert!(check.step().unwrap());
         assert_eq!(check.column(0).unwrap(), Value::Text("ok"));
         drop(check);
-        generation = r.marker().generation.clone();
-        assert!(r.marker().complete);
-        assert!(r.marker().sequence >= 9);
+        generation = r.try_marker().unwrap().generation.clone();
+        assert!(r.try_marker().unwrap().complete);
+        assert!(r.try_marker().unwrap().sequence >= 9);
         // De verbinding dicht: de opslag komt terug voor een volgende VFS.
         drop(db);
         let back = vfs.into_storage();

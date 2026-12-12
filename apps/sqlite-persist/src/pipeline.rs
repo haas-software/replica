@@ -94,8 +94,12 @@ pub(super) unsafe fn run<B: Storage>(b: &mut B, heap: &mut [u64], restored: bool
     if repairing {
         applib::log!("REPLICA_PIPELINE_REPAIR_OK");
     }
-    let points =
-        archive::points(&mut bucket, "replica/qemu", &replica.marker(), 32).map_err(error)?;
+    let (generation, complete) = {
+        let marker = replica.try_marker().map_err(error)?;
+        (marker.generation.clone(), marker.complete)
+    };
+    let points = archive::points_at(&mut bucket, "replica/qemu", &generation, complete, 32)
+        .map_err(error)?;
     if points.is_empty() || !points[0].current {
         return Err(Error::MISUSE);
     }
@@ -105,7 +109,7 @@ pub(super) unsafe fn run<B: Storage>(b: &mut B, heap: &mut [u64], restored: bool
         &mut bucket,
         Fetch {
             namespace: "replica/qemu",
-            generation: &replica.marker().generation,
+            generation: &generation,
             at: None,
             live: path,
             destination: Name::new("replica-restored.db").map_err(error)?,

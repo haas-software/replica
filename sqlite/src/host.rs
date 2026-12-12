@@ -209,8 +209,13 @@ impl Storage for Dir {
         i64::try_from(since.as_millis()).map_err(|_| Error::IO)
     }
     fn monotonic_millis(&mut self) -> Result<u64> {
-        // Eén beginpunt per proces: elk handvat op elke map leest dezelfde klok.
-        static START: OnceLock<Instant> = OnceLock::new();
-        u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).map_err(|_| Error::IO)
+        Ok(monotonic_millis())
     }
+}
+/// De monotone klok van dit proces in milliseconden, zoals elke [`Dir`] hem
+/// leest: één beginpunt per proces, zodat een deadline die op het ene handvat
+/// gezet is op elk ander handvat hetzelfde betekent.
+pub fn monotonic_millis() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }

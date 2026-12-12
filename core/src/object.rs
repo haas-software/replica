@@ -185,7 +185,7 @@ pub fn committed<S: Store>(store: &mut S, key: &str, limit: usize) -> Result<Vec
 }
 /// Het oordeel over één antwoord op een committed object, met herkansingen na
 /// een transportfout: een gestroomde body die halverwege breekt, komt zo terug.
-fn settle<S: Store>(
+pub(crate) fn settle<S: Store>(
     store: &mut S,
     key: &str,
     limit: usize,

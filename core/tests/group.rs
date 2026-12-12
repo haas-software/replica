@@ -1180,10 +1180,9 @@ fn a_life_that_follows_the_previous_one_opens_without_the_store() {
         group.open_local("main.db", bed.local("a")).unwrap(),
         Reason::Continued
     );
-    assert_eq!(
-        group.open_local("2026.db", bed.local("a")).unwrap(),
-        Reason::Bootstrap
-    );
+    // A file that is not there is never made by `open_local`; the host says
+    // that the store does not have it either.
+    group.create("2026.db", bed.local("a")).unwrap();
     assert_eq!(calls.get(), 0, "the owner called the store");
     assert_eq!(bed.faults.put_count(), puts);
     assert_eq!(lanes.queued(), 0);
@@ -1278,21 +1277,19 @@ fn a_volume_that_another_writer_passed_is_restored_and_reported() {
     assert!(!writer::take_over(&mut bed.local("a"), &keeper.lease).unwrap());
     let (group, _) = group_of(&bed, &keeper, &lines, &lanes);
     let keys = bed.keys("replica/demo/");
-    let dropped = group.settle("main.db", bed.local("a")).unwrap();
-    assert!(dropped.is_some_and(|n| n > 0), "{dropped:?}");
-    assert!(
-        !group.has("main.db"),
-        "settle opens nothing when the store wins"
-    );
-    assert_eq!(lines.since(0), NONE);
+    assert!(!group.settle("main.db", bed.local("a")).unwrap());
+    assert!(!group.has("main.db"), "settle opens nothing, whoever wins");
+    // The local copy that goes is reported once here, and once by the restore.
+    let reported = lines.since(0);
+    assert_eq!(reported.len(), 1);
+    let dropped: u64 = reported[0]
+        .strip_prefix("restored file=main.db dropped=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(dropped > 0, "{reported:?}");
     assert!(group.prepare("main.db", bed.local("a"), &verify).unwrap());
-    assert_eq!(
-        lines.since(0),
-        [format!(
-            "restored file=main.db dropped={}",
-            dropped.unwrap()
-        )]
-    );
+    assert_eq!(lines.since(1), reported);
     assert_eq!(bed.keys("replica/demo/"), keys, "the open writes nothing");
     let mut handle = bed.local("a");
     let mut vfs = group.vfs("main.db", &mut handle).unwrap();
@@ -1322,7 +1319,6 @@ fn a_mirror_restores_fully_every_time_it_opens() {
             path: Name::new("main.db").unwrap(),
             page_limit: 1 << 25,
             now: group::time_at(millis()).unwrap(),
-            adopt_local: false,
         };
         let puts = bed.faults.put_count();
         let restored = prepare::mirror(copy, reader, options, |b, n| verify(b, n)).unwrap();

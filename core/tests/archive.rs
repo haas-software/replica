@@ -58,7 +58,8 @@ fn fixture() -> (Bucket, Marker) {
 #[test]
 fn points_are_newest_first_exact_nanos_bounded_and_ignore_damaged_old_generation() {
     let (mut store, marker) = fixture();
-    let points = archive::points(&mut store, NS, &marker, 10).unwrap();
+    let points =
+        archive::points_at(&mut store, NS, &marker.generation, marker.complete, 10).unwrap();
     assert_eq!(points.len(), 3);
     assert_eq!(
         points.iter().map(|p| p.at).collect::<Vec<_>>(),
@@ -70,12 +71,12 @@ fn points_are_newest_first_exact_nanos_bounded_and_ignore_damaged_old_generation
     );
     assert!(points.iter().all(|p| p.current && p.generation == GEN));
     assert!(matches!(
-        archive::points(&mut store, NS, &marker, 2),
+        archive::points_at(&mut store, NS, &marker.generation, marker.complete, 2),
         Err(Error::Limit)
     ));
     store.get_error = Some(StoreError::Transport);
     assert!(matches!(
-        archive::points(&mut store, NS, &marker, 10),
+        archive::points_at(&mut store, NS, &marker.generation, marker.complete, 10),
         Err(Error::Object(StoreError::Transport))
     ));
     store.get_error = None;
@@ -84,7 +85,7 @@ fn points_are_newest_first_exact_nanos_bounded_and_ignore_damaged_old_generation
         .data
         .insert(format!("{prefix}snapshot"), b"bad".to_vec());
     assert!(matches!(
-        archive::points(&mut store, NS, &marker, 10),
+        archive::points_at(&mut store, NS, &marker.generation, marker.complete, 10),
         Err(Error::Corrupt)
     ));
 }
@@ -146,7 +147,8 @@ fn discovery_omits_a_point_behind_a_sequence_gap() {
     store
         .data
         .remove(&replication::raw_key(&prefix, 2, at(2)).unwrap());
-    let points = archive::points(&mut store, NS, &marker, 10).unwrap();
+    let points =
+        archive::points_at(&mut store, NS, &marker.generation, marker.complete, 10).unwrap();
     assert_eq!(points.len(), 1);
     assert_eq!(points[0].at, at(1));
 }
@@ -180,7 +182,8 @@ fn catalog_uses_generation_prefixes_instead_of_listing_all_data_objects() {
     }
     let (store, marker) = fixture();
     let mut store = Inventory(store);
-    let points = archive::points(&mut store, NS, &marker, 10).unwrap();
+    let points =
+        archive::points_at(&mut store, NS, &marker.generation, marker.complete, 10).unwrap();
     assert_eq!(points.len(), 3);
     assert!(
         points

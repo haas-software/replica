@@ -26,14 +26,13 @@ fn at(n: i64) -> Time {
 fn destination() -> String {
     marker::destination("e", "b", "replica", "test").unwrap()
 }
-fn options(destination: &str, adopt_local: bool) -> Options<'_> {
+fn options(destination: &str, _: bool) -> Options<'_> {
     Options {
         namespace: NS,
         destination,
         path: Name::new("db").unwrap(),
         page_limit: 100,
         now: at(20),
-        adopt_local,
     }
 }
 fn header() -> [u8; 512] {
@@ -177,25 +176,13 @@ fn rule_1_nothing_local_bootstraps_only_when_the_store_has_no_current() {
     assert_eq!(&fs.cold().data("db").unwrap()[512..], &[2; 512]);
 }
 #[test]
-fn rule_1_a_local_file_without_marker_is_replaced_unless_adopted() {
+fn rule_1_a_local_file_without_marker_is_replaced() {
     // v3 gaf `Unproven` en bleef dicht; v4: zonder marker weet de lokale kopie
-    // niets van de store, dus de store wint. Alleen een expliciete adoptie
-    // (migratie) maakt van het lokale bestand de bron.
+    // niets van de store, dus de store wint. (De expliciete adoptie van een
+    // lokaal bestand is vervallen: geen host gebruikte haar.)
     let mut bucket = Bucket::default();
     remote(&mut bucket, OLD, 1, 2);
     let objects = bucket.data.clone();
-    let mut fs = Fs::default();
-    local::write(&mut fs, &Name::new("db").unwrap(), b"local truth").unwrap();
-    let prepared = prepare::reconcile(
-        &mut fs,
-        &mut bucket,
-        options(&destination(), true),
-        |_, _| panic!("adoptie herstelt niet"),
-    )
-    .unwrap();
-    assert_eq!(prepared.reason, Reason::Bootstrap);
-    assert_eq!(fs.data("db").unwrap(), b"local truth");
-    assert_eq!(bucket.data, objects);
     let mut fs = Fs::default();
     local::write(&mut fs, &Name::new("db").unwrap(), b"local truth").unwrap();
     let prepared = prepare::reconcile(
@@ -298,7 +285,9 @@ fn rules_2_and_3_with_a_broken_dirty_log_give_a_new_snapshot_from_the_local_data
             // Zonder betrouwbaar log is niet te zeggen wat veranderde.
             assert_eq!(prepared.reason, Reason::NewSnapshot);
             assert!(!prepared.marker.value.complete);
-            assert!(prepared.marker.value.previous.is_empty());
+            // De laatste bevestigde publicatie blijft de basis (v4-fix).
+            assert_eq!(prepared.marker.value.previous.len(), 1);
+            assert_eq!(prepared.marker.value.previous[0].generation, OLD);
         } else {
             // Regel 3: bevestigd; de dirty set blijft als veilige superset.
             assert_eq!(prepared.reason, Reason::Continued);
@@ -340,11 +329,14 @@ fn rules_2_and_3_with_a_broken_dirty_log_give_a_new_snapshot_from_the_local_data
     }
 }
 #[test]
-fn rule_5_an_interrupted_snapshot_of_a_volume_that_lost_the_lease_loses_to_the_store() {
+fn rule_2_an_interrupted_snapshot_keeps_the_local_database_while_the_tip_is_ours() {
     // Een nieuwe snapshot (kapot log) die niet afkwam, en dan een open zonder
-    // aansluiting (een ander had de lease): `current` wijst nog naar OLD, de
-    // store wint en de lokale writes vervallen. Met aansluiting begint
-    // dezelfde snapshot opnieuw vanaf lokaal (`open_local`, open_rules.rs).
+    // aansluiting (een ander had de lease, maar schreef niets): `current`
+    // wijst nog naar OLD en de tip daar is onze laatste bevestigde
+    // publicatie. De lokale database blijft de waarheid en de snapshot begint
+    // opnieuw. Vóór de v4-fix verloor de nieuwe marker die basis: de store
+    // won dan en de lokale writes vervielen, hoewel niemand anders schreef
+    // (12-12-2026, review van v4, dezelfde fout als bij een invalidatie).
     for accepted in [false, true] {
         let mut fs = Fs::default();
         let (mut marker, mut tracking) = local(&mut fs, true);
@@ -397,9 +389,9 @@ fn rule_5_an_interrupted_snapshot_of_a_volume_that_lost_the_lease_loses_to_the_s
         bucket.get_error = None;
         let objects = bucket.data.clone();
         let (result, verified, cold) = reopen(&cold, &mut bucket);
-        assert_eq!(result, Ok((Reason::Restored, Some(2))));
-        assert!(verified);
-        assert_eq!(&cold.cold().data("db").unwrap()[512..], &[2; 512]);
+        assert_eq!(result, Ok((Reason::NewSnapshot, None)));
+        assert!(!verified, "er is niets hersteld");
+        assert_eq!(&cold.cold().data("db").unwrap()[512..], &[9; 512]);
         assert_eq!(bucket.data, objects, "de store onaangeroerd");
         assert_eq!(bucket.data[&format!("{NS}/current")], OLD.as_bytes());
     }
@@ -472,7 +464,7 @@ fn rule_4_proven_damage_repairs_from_local_but_transport_never_becomes_bootstrap
     .unwrap();
     assert_eq!(prepared.reason, Reason::Repair);
     assert!(!prepared.marker.value.complete);
-    assert!(prepared.marker.value.previous.is_empty());
+    assert_eq!(prepared.marker.value.previous.len(), 1);
     assert_eq!(&fs.data("db").unwrap()[512..], &[2; 512]);
     bucket.get_error = Some(StoreError::Denied);
     let mut empty = Fs::default();
@@ -772,4 +764,195 @@ fn the_marker_keeps_its_tokens_and_reads_older_markers() {
     // Een token voor een onzekere sequence die er niet is: beschadigd.
     value.uncertain = 0;
     assert_eq!(value.encode(), Err(Error::Corrupt));
+}
+/// Het ene herstel in stappen, zoals een host met een job-rij het doet:
+/// `Restoring` in de job, `install` op de eigenaar, dan `open_local`.
+/// Zonder lokaal bestand gaan de pagina's rechtstreeks in het bestand, onder
+/// de intentie; het telt pas als lokaal na `install`.
+#[test]
+fn a_restore_in_steps_without_a_local_file_goes_straight_into_the_file() {
+    let mut bucket = Bucket::default();
+    remote(&mut bucket, OLD, 1, 2);
+    remote(&mut bucket, OLD, 2, 3);
+    let objects = bucket.data.clone();
+    let dest = destination();
+    let mut fs = Fs::default();
+    // De store heeft niets onder een andere namespace: er verandert niets.
+    let mut other = options(&dest, false);
+    other.namespace = "replica/none";
+    assert!(
+        prepare::Restoring::begin(&mut fs, &mut bucket, &other)
+            .unwrap()
+            .is_none()
+    );
+    assert!(fs.data("db").is_none() && fs.data("db.replica-restoring").is_none());
+    let mut restoring = prepare::Restoring::begin(&mut fs, &mut bucket, &options(&dest, false))
+        .unwrap()
+        .unwrap();
+    assert!(
+        fs.data("db.replica-restoring").is_some(),
+        "de intentie eerst"
+    );
+    assert!(fs.data("db.replica-restore-data").is_none(), "geen scratch");
+    assert!(
+        prepare::open_local(&mut fs, options(&dest, false))
+            .unwrap()
+            .is_none(),
+        "een half bestand opent niet"
+    );
+    // Eén deel per ronde (de toetsstore haalt er één tegelijk).
+    let mut rounds = 0;
+    while restoring.step(&mut fs, &mut bucket, 4).unwrap() {
+        rounds += 1;
+    }
+    let progress = restoring.progress();
+    assert_eq!((rounds, progress.parts, progress.rounds), (1, 2, 2));
+    assert_eq!(progress.bytes, progress.total);
+    restoring.seal(&mut fs, &options(&dest, false)).unwrap();
+    // Verzegeld, maar nog niet lokaal: de controle van de eigenaar ontbreekt.
+    assert!(
+        prepare::open_local(&mut fs.cold(), options(&dest, false))
+            .unwrap()
+            .is_none()
+    );
+    // Een controle die faalt, laat de intentie staan.
+    assert_eq!(
+        prepare::install(&mut fs, &options(&dest, false), |_, _| Err(Error::Corrupt)),
+        Err(Error::Corrupt)
+    );
+    assert!(fs.data("db.replica-restoring").is_some());
+    let mut checked = Vec::new();
+    assert!(
+        prepare::install(&mut fs, &options(&dest, false), |_, name| {
+            checked.push(name.cstr().unwrap().to_owned());
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(checked, [c"db".to_owned()]);
+    assert!(
+        !prepare::install(&mut fs, &options(&dest, false), |_, _| panic!("al gedaan")).unwrap()
+    );
+    let mut cold = fs.cold();
+    assert!(cold.data("db.replica-restoring").is_none());
+    let opened = prepare::open_local(&mut cold, options(&dest, false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.reason, Reason::Continued);
+    assert_eq!(
+        (
+            opened.marker.value.generation.as_str(),
+            opened.marker.value.sequence
+        ),
+        (OLD, 2)
+    );
+    assert_eq!(&cold.data("db").unwrap()[512..], &[3; 512]);
+    assert_eq!(
+        bucket.data, objects,
+        "een herstel schrijft niets in de store"
+    );
+}
+/// Met een compleet lokaal bestand: de pagina's gaan naar scratch, en het
+/// lokale bestand blijft byte voor byte staan tot de herstelde kopie compleet
+/// en gecontroleerd is, ook als een GET of de controle faalt.
+#[test]
+fn a_restore_in_steps_never_destroys_a_complete_local_file_before_the_copy_is_checked() {
+    let mut bucket = Bucket::default();
+    remote(&mut bucket, NEW, 1, 7);
+    let dest = destination();
+    let mut fs = Fs::default();
+    let (mut marker, mut tracking) = local(&mut fs, true);
+    write(&mut fs, &mut marker, &mut tracking, 9);
+    let before = fs.cold();
+    let kept = |fs: &Fs| {
+        ["db", "db.replica", "db.replica-dirty-a"]
+            .iter()
+            .all(|f| fs.cold().data(f) == before.data(f))
+            && fs.cold().data("db.replica-restoring").is_none()
+    };
+    // De GET van het deel faalt: er is lokaal niets veranderd.
+    let mut restoring = prepare::Restoring::begin(&mut fs, &mut bucket, &options(&dest, false))
+        .unwrap()
+        .unwrap();
+    bucket.get_error = Some(StoreError::Denied);
+    assert!(restoring.step(&mut fs, &mut bucket, 4).is_err());
+    bucket.get_error = None;
+    assert!(kept(&fs));
+    drop(restoring);
+    // Opnieuw, nu tot het zegel; de controle van de eigenaar faalt.
+    let mut restoring = prepare::Restoring::begin(&mut fs, &mut bucket, &options(&dest, false))
+        .unwrap()
+        .unwrap();
+    while restoring.step(&mut fs, &mut bucket, 4).unwrap() {}
+    restoring.seal(&mut fs, &options(&dest, false)).unwrap();
+    assert!(kept(&fs));
+    let mut checked = Vec::new();
+    assert_eq!(
+        prepare::install(&mut fs, &options(&dest, false), |_, name| {
+            checked.push(name.cstr().unwrap().to_owned());
+            Err(Error::Corrupt)
+        }),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(checked, [c"db.replica-restore-data".to_owned()]);
+    assert!(kept(&fs), "een afgekeurde kopie vervangt niets");
+    // De controle slaagt: nu pas wordt het lokale bestand vervangen.
+    assert!(prepare::install(&mut fs, &options(&dest, false), |_, _| Ok(())).unwrap());
+    let mut cold = fs.cold();
+    for gone in [
+        "db.replica-restoring",
+        "db.replica-restore-data",
+        "db.replica-restore-data.replica",
+    ] {
+        assert!(cold.data(gone).is_none(), "{gone}");
+    }
+    assert_eq!(&cold.data("db").unwrap()[512..], &[7; 512]);
+    let opened = prepare::open_local(&mut cold, options(&dest, false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.marker.value.generation, NEW);
+    assert!(opened.tracking.pending().unwrap().is_empty());
+}
+/// Een verzegelde scratchkopie van een leven dat vóór `install` stopte, hoort
+/// niet meer bij een bestand dat daarna lokaal verderging.
+#[test]
+fn a_local_file_that_goes_on_drops_the_scratch_of_an_earlier_restore() {
+    let mut bucket = Bucket::default();
+    remote(&mut bucket, OLD, 1, 2);
+    let dest = destination();
+    let mut fs = Fs::default();
+    let _ = local(&mut fs, true);
+    let mut restoring = prepare::Restoring::begin(&mut fs, &mut bucket, &options(&dest, false))
+        .unwrap()
+        .unwrap();
+    while restoring.step(&mut fs, &mut bucket, 4).unwrap() {}
+    restoring.seal(&mut fs, &options(&dest, false)).unwrap();
+    assert!(fs.data("db.replica-restore-data.replica").is_some());
+    let opened = prepare::open_local(&mut fs, options(&dest, false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.reason, Reason::Continued);
+    assert!(fs.data("db.replica-restore-data.replica").is_none());
+    assert!(fs.data("db.replica-restore-data").is_none());
+    assert!(!prepare::install(&mut fs, &options(&dest, false), |_, _| panic!("niets")).unwrap());
+}
+/// `open_local` maakt nooit een bestand; `create` alleen waar niets staat.
+#[test]
+fn open_local_never_creates_and_create_never_replaces() {
+    let dest = destination();
+    let mut fs = Fs::default();
+    assert!(
+        prepare::open_local(&mut fs, options(&dest, false))
+            .unwrap()
+            .is_none()
+    );
+    assert!(fs.files.iter().all(|e| e.name.is_empty()), "niets gemaakt");
+    let created = prepare::create(&mut fs, options(&dest, false)).unwrap();
+    assert_eq!(created.reason, Reason::Bootstrap);
+    let mut fs = Fs::default();
+    let _ = local(&mut fs, true);
+    assert_eq!(
+        prepare::create(&mut fs, options(&dest, false)).err(),
+        Some(Error::State)
+    );
 }

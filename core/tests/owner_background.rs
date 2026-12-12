@@ -76,7 +76,7 @@ fn maintenance_runs_beside_the_owner_and_the_archive_stays_exact() {
         .maintenance_begin(&mut fs, at(5000))
         .unwrap()
         .expect("maintenance is due");
-    assert!(r.marker().sealed_at >= Time::unix(at(5000).seconds(), 0).unwrap());
+    assert!(r.try_marker().unwrap().sealed_at >= Time::unix(at(5000).seconds(), 0).unwrap());
     // Een tweede taak start niet, en een capture wacht tot de taak klaar is.
     assert!(r.maintenance_begin(&mut fs, at(5001)).unwrap().is_none());
     sql(
@@ -93,7 +93,7 @@ fn maintenance_runs_beside_the_owner_and_the_archive_stays_exact() {
     // Binnen een minuut geen nieuw onderhoud; de write van tijdens de taak gaat mee.
     assert!(r.maintenance_begin(&mut fs, at(5030)).unwrap().is_none());
     sync(&mut r, &mut fs, &mut bucket, 5040);
-    let generation = r.marker().generation.clone();
+    let generation = r.try_marker().unwrap().generation.clone();
     r.close();
     archive::fetch(
         &mut fs,

@@ -152,7 +152,7 @@ fn a_reused_token_lets_an_old_volume_replace_another_writers_commit() {
             .unwrap()
             .published
     );
-    assert_eq!(rb.marker().sequence, 3);
+    assert_eq!(rb.try_marker().unwrap().sequence, 3);
     drop(rb);
     let before = tip(&mut bucket);
     assert_eq!(before.1, 3);

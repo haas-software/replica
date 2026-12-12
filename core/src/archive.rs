@@ -52,26 +52,12 @@ fn ids<S: Store>(store: &mut S, namespace: &str) -> Result<Vec<String>> {
     }
     Ok(ids)
 }
-/// De eigenaar sluit gelijktijdige compactie/pruning uit met de exclusieve storelening.
+/// De herstelpunten van `namespace`, met alleen wat van de marker telt: de
+/// huidige generatie en of die compleet is. Zo draait een host dit buiten de
+/// eigenaar (één listing per generatie; GEMETEN 07-10 bij 55 generaties:
+/// minuten). De aanroeper sluit gelijktijdige compactie/pruning uit.
 /// Beschadigde oude generaties worden overgeslagen; schade aan current blijft een fout.
 /// `limit` is een harde bovengrens: te veel punten geeft Limit, nooit een afgekapt succes.
-pub fn points<S: Store>(
-    store: &mut S,
-    namespace: &str,
-    current: &marker::Marker,
-    limit: usize,
-) -> Result<Vec<Point>> {
-    points_at(
-        store,
-        namespace,
-        &current.generation,
-        current.complete,
-        limit,
-    )
-}
-/// Als [`points`], met alleen wat van de marker telt: de huidige generatie en
-/// of die compleet is. Zo draait een host dit buiten de eigenaar (één listing
-/// per generatie; GEMETEN 07-10 bij 55 generaties: minuten).
 pub fn points_at<S: Store>(
     store: &mut S,
     namespace: &str,

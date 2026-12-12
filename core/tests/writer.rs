@@ -398,8 +398,10 @@ fn take_over_needs_the_same_owner_not_only_the_same_generation() {
     // and reaches generation 1 as well.
     let mut lease = MemBackend::new();
     // (The test volume's entropy is a counter: another node has other bits.)
-    let mut elsewhere = Fs::default();
-    elsewhere.random_calls = 100;
+    let mut elsewhere = Fs {
+        random_calls: 100,
+        ..Fs::default()
+    };
     let other = writer(claim(&mut elsewhere, &mut lease, "b", TTL, at(1_000), 1_000).unwrap());
     assert_eq!(other.generation(), 1);
     let again = writer(claim(&mut volume, &mut lease, "a", TTL, at(40_000), mono(40_000)).unwrap());
@@ -621,7 +623,7 @@ fn owner_refuses_sql_and_publication_after_the_deadline() {
             .unwrap()
             .published
     );
-    assert_eq!(r.marker().lease, 1);
+    assert_eq!(r.try_marker().unwrap().lease, 1);
     // Another owner in the lease: lost for good. No transaction begins, no
     // capture, no PUT; the store is untouched from here on.
     foreign(&mut lease);

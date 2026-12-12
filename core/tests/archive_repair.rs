@@ -55,7 +55,7 @@ fn repair_missing_metadata(compacted: bool, current: bool) {
             support::sync(&mut r, &mut fs, &mut store, at(600)).unwrap();
             assert!(!store.data.keys().any(|key| key.contains("/L0/")));
         }
-        let old = r.marker().generation.clone();
+        let old = r.try_marker().unwrap().generation.clone();
         let prefix = replication::generation_prefix(NS, &old).unwrap();
         let key = if current {
             format!("{NS}/current")
@@ -87,23 +87,24 @@ fn repair_missing_metadata(compacted: bool, current: bool) {
             )
             .unwrap();
             assert_eq!(r.status().reason, Reason::Repair);
-            assert!(!r.marker().complete);
+            assert!(!r.try_marker().unwrap().complete);
         } else {
             assert!(matches!(
                 support::sync(&mut r, &mut fs, &mut store, at(720)),
                 Err(Error::Gap | Error::Corrupt)
             ));
             assert_eq!(r.status().reason, Reason::Repair);
-            assert!(!r.marker().complete);
+            assert!(!r.try_marker().unwrap().complete);
         }
         support::sync(&mut r, &mut fs, &mut store, at(721)).unwrap();
-        assert_ne!(r.marker().generation, old);
-        assert!(r.marker().complete && r.marker().clean);
+        assert_ne!(r.try_marker().unwrap().generation, old);
+        assert!(r.try_marker().unwrap().complete && r.try_marker().unwrap().clean);
         assert_eq!(
             store.data[&format!("{NS}/current")],
-            r.marker().generation.as_bytes()
+            r.try_marker().unwrap().generation.as_bytes()
         );
-        let prefix = replication::generation_prefix(NS, &r.marker().generation).unwrap();
+        let prefix =
+            replication::generation_prefix(NS, &r.try_marker().unwrap().generation).unwrap();
         let layout = object::layout(&mut store, &prefix).unwrap();
         let mut restored = Fs::default();
         restore::stage(
@@ -117,7 +118,7 @@ fn repair_missing_metadata(compacted: bool, current: bool) {
         .unwrap()
         .verify(&mut restored, |_, _| Ok(()))
         .unwrap()
-        .publish(&mut restored, &r.marker().generation)
+        .publish(&mut restored, &r.try_marker().unwrap().generation)
         .unwrap();
         assert_eq!(
             restored.cold().data("copy").unwrap(),
@@ -159,7 +160,7 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
             header[16..18].copy_from_slice(&512u16.to_be_bytes());
             write(&mut r, &mut fs, 0, &header);
             support::sync(&mut r, &mut fs, &mut store, at(1)).unwrap();
-            let old = r.marker().generation.clone();
+            let old = r.try_marker().unwrap().generation.clone();
             if damaged {
                 let prefix = replication::generation_prefix(NS, &old).unwrap();
                 store
@@ -185,16 +186,25 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
             store.fail_before_put = !accepted;
             store.get_error = Some(replica_core::object::StoreError::Transport);
             assert!(support::sync(&mut r, &mut fs, &mut store, at(122)).is_err());
-            assert_eq!(r.marker().uncertain, 1);
-            assert!(r.marker().previous.is_empty());
+            assert_eq!(r.try_marker().unwrap().uncertain, 1);
+            // The last confirmed publication stays as the base (v4 fix): a
+            // life that does not follow this one still sees whose tip it is.
+            assert_eq!(
+                r.try_marker()
+                    .unwrap()
+                    .previous
+                    .first()
+                    .map(|m| m.generation.clone()),
+                Some(old.clone())
+            );
             assert_eq!(store.data[&format!("{NS}/current")], old.as_bytes());
             store.fail_put_match = None;
             store.fail_before_put = false;
             store.get_error = None;
             support::sync(&mut r, &mut fs, &mut store, at(123)).unwrap();
-            assert!(r.marker().complete && r.marker().clean);
-            assert_eq!(r.marker().uncertain, 0);
-            assert_ne!(r.marker().generation, old);
+            assert!(r.try_marker().unwrap().complete && r.try_marker().unwrap().clean);
+            assert_eq!(r.try_marker().unwrap().uncertain, 0);
+            assert_ne!(r.try_marker().unwrap().generation, old);
         }
     }
 }

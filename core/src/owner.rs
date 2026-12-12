@@ -4,7 +4,9 @@
 //!
 //! 1. **Capture** ([`Replica::capture`], in rust): het beeld naar de spool en
 //!    de intentie duurzaam (het manifest ligt vast, de marker staat onzeker).
-//!    Lokaal; geen store-call.
+//!    Lokaal; geen store-call. Een snapshot leest de eigenaar over meer
+//!    rustmomenten, hoogstens [`STEP_MS`] per moment ([`crate::capture::Plan`]);
+//!    naast een rollbackjournal met een kop wordt geen beeld genomen.
 //! 2. **Versturen** ([`Publication::send`], zonder rust, op de stack van de
 //!    pomp): de delen, het manifest, bij een snapshot `current`. Vlak vóór
 //!    elke PUT het schrijfrecht ([`Right`]). Mislukt het, dan gaat later
@@ -35,7 +37,7 @@
 //!
 //! - **De VFS** leent de staat alleen binnen één callback (open, write,
 //!   truncate, sync, remove), en houdt die lening wél vast over de opslag-I/O
-//!   van die callback heen (de dirty log, de marker, de schaduw). Een callback
+//!   van die callback heen (de dirty log, de marker). Een callback
 //!   die de staat niet kan lenen, geeft `SQLITE_BUSY` zonder I/O.
 //! - **De eigenaar** leent de staat in [`Replica::capture`],
 //!   [`Replica::acknowledge`], [`Replica::maintenance_begin`] en
@@ -50,7 +52,7 @@
 //!   eindigen binnen hun functie.
 use crate::{
     Error, Result,
-    capture::Plan,
+    capture::{Capture, Plan},
     local::Name,
     maintenance::{self, Budget, Fence, Report, Schedule},
     marker::{LocalMarker, Marker},
@@ -90,8 +92,6 @@ pub struct Config {
     pub retention: u64,
     /// Bewaarschema voor incrementen binnen één generatie.
     pub schedule: Schedule,
-    /// Expliciete toestemming voor lokale adoptie zonder bestaande marker.
-    pub adopt_local: bool,
 }
 impl Config {
     /// Standaardwaarden, met expliciet databasebudget en bestemming.
@@ -107,7 +107,6 @@ impl Config {
             generation: 7 * 86400,
             retention: 28 * 86400,
             schedule: Schedule::defaults()?,
-            adopt_local: false,
         };
         out.validate()?;
         Ok(out)
@@ -132,6 +131,16 @@ impl Config {
         Ok(())
     }
 }
+/// Na zoveel milliseconden (monotone klok) begint de eigenaar in hetzelfde
+/// rustmoment geen volgend segment van een snapshot meer: het volgende
+/// rustmoment gaat verder. Eén segment wordt altijd afgemaakt, dus een stap
+/// duurt hoogstens dit plus één segment.
+///
+/// GEMETEN 12-12-2026 (M4 Pro, 3 GiB op een USB-SSD, segmenten van 4 MiB,
+/// elk met zijn eigen `fsync`): gecomprimeerd gemiddeld 42 ms per segment,
+/// hoogstens 62 ms; ongecomprimeerd gemiddeld 23 ms, één uitschieter van
+/// 168 ms (de `fsync`).
+pub const STEP_MS: u64 = 25;
 /// Eén afgeronde beurt; onderhoud kan ook bij een ongewijzigde database plaatsvinden.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Synced {
@@ -201,6 +210,9 @@ pub struct Replica {
     /// write komt. Een jaarbestand dat SQLite alleen aanmaakte, hield de
     /// lease anders vast bij het sluiten (een host-app, 10-12-2026).
     empty: Option<u64>,
+    /// Een snapshot die over meer rustmomenten gelezen wordt: zolang gaat elk
+    /// rustmoment ermee verder.
+    capturing: Option<Plan>,
 }
 /// Een onderhoudsbeurt als losse taak: alleen de store (en willekeur voor
 /// poging-id's), nooit SQLite, marker of tracking. De frontier is bij
@@ -537,8 +549,10 @@ impl Replica {
     }
     /// Opent vóór SQLite zonder de store ([`prepare::open_local`]), voor een
     /// leven dat aansluit op het vorige van dit volume
-    /// ([`crate::writer::take_over`]) of een bestand dat de host zelf net uit
-    /// de store herstelde. `None`: dit bestand kan niet zonder de store.
+    /// ([`crate::writer::take_over`]) of een bestand dat in dit leven al met
+    /// de store vergeleken of eruit hersteld is. Maakt nooit een bestand.
+    /// `None`: dit bestand is er lokaal niet compleet; het komt uit de store
+    /// ([`Replica::prepare`]) of bestaat nog nergens ([`Replica::create`]).
     pub fn open_local<B: Storage>(
         b: &mut B,
         right: Right,
@@ -550,31 +564,24 @@ impl Replica {
         let prepared = prepare::open_local(b, Self::options(&config, now))?;
         Ok(prepared.map(|p| Self::opened(config, right, p)))
     }
-    /// Als [`Replica::prepare`], zonder het herstel: wint de store, dan is
-    /// er niets veranderd en komt terug hoeveel lokale pagina's zouden
-    /// vervallen; de host herstelt zelf en opent met [`Replica::open_local`].
-    pub fn settle<B: Storage, S: Store>(
-        b: &mut B,
-        store: &mut S,
-        right: Right,
-        config: Config,
-        now: Time,
-    ) -> Result<core::result::Result<Self, u64>> {
+    /// Begint een database die nog nergens bestaat ([`prepare::create`]):
+    /// alleen als de host weet dat de store haar niet heeft.
+    pub fn create<B: Storage>(b: &mut B, right: Right, config: Config, now: Time) -> Result<Self> {
         config.validate()?;
         right.check(b)?;
-        match prepare::settle(b, store, &Self::options(&config, now))? {
-            prepare::Settled::Local(p) => Ok(Ok(Self::opened(config, right, *p))),
-            prepare::Settled::Restore { dropped } => Ok(Err(dropped)),
-        }
+        let prepared = prepare::create(b, Self::options(&config, now))?;
+        Ok(Self::opened(config, right, prepared))
     }
-    fn options(config: &Config, now: Time) -> prepare::Options<'_> {
+    /// De opties van [`crate::prepare`] bij deze configuratie, voor een host
+    /// die het herstel zelf in stappen doet ([`prepare::Restoring`],
+    /// [`prepare::install`]).
+    pub fn options(config: &Config, now: Time) -> prepare::Options<'_> {
         prepare::Options {
             namespace: &config.namespace,
             destination: &config.destination,
             path: config.path,
             page_limit: config.pages,
             now,
-            adopt_local: config.adopt_local,
         }
     }
     fn opened(config: Config, right: Right, prepared: prepare::Prepared) -> Self {
@@ -607,6 +614,7 @@ impl Replica {
             begun: 0,
             confirmed: 0,
             empty: None,
+            capturing: None,
         }
     }
     /// Hoeveel captures in dit leven begonnen, gepubliceerd of onderweg. Een
@@ -648,15 +656,8 @@ impl Replica {
     pub fn right(&self) -> &Right {
         &self.right
     }
-    /// Onveranderlijke marker voor status, archiefcatalogus en diagnose.
-    ///
-    /// # Panics
-    /// Als de VFS de gedeelde staat op dit moment leent (buiten het
-    /// rustprotocol); [`Replica::try_marker`] geeft dan een fout.
-    pub fn marker(&self) -> Ref<'_, Marker> {
-        Ref::map(self.state.borrow(), |s| &s.marker.value)
-    }
-    /// Als [`Replica::marker`], met [`Error::Busy`] in plaats van een panic.
+    /// De marker voor status, archiefcatalogus en diagnose; [`Error::Busy`]
+    /// als de VFS de gedeelde staat op dit moment leent (buiten het rustprotocol).
     pub fn try_marker(&self) -> Result<Ref<'_, Marker>> {
         let state = self.state.try_borrow().map_err(|_| Error::Busy)?;
         Ok(Ref::map(state, |s| &s.marker.value))
@@ -670,6 +671,7 @@ impl Replica {
     /// trekt het recht in ([`Right::revoke`]) en de lease verloopt.
     pub fn close(&mut self) {
         self.closed.set(true);
+        self.capturing = None;
     }
     /// Is deze eigenaar dicht?
     pub fn is_closed(&self) -> bool {
@@ -682,9 +684,10 @@ impl Replica {
     }
     /// Is een volgende [`Replica::capture`] aan de beurt: het interval sinds
     /// de laatste poging voorbij, en niets onderweg? Ook een mislukte poging
-    /// krijgt een interval.
+    /// krijgt een interval. Een snapshot die gelezen wordt, is elk rustmoment
+    /// aan de beurt.
     pub fn is_due(&self, now: Time) -> bool {
-        !self.pending && !self.maintaining && self.due(now)
+        !self.pending && !self.maintaining && (self.capturing.is_some() || self.due(now))
     }
     /// Staat er een intentie te wachten op haar volgende poging (de vorige
     /// mislukte, of ze komt van vóór een herstart)?
@@ -717,9 +720,12 @@ impl Replica {
         Ok(())
     }
     /// Stap 1, in rust: het beeld van wat veranderde naar de spool en de
-    /// intentie duurzaam. `None` als niets veranderde. Lokaal; daarna mag SQL
-    /// via de [`Vfs`] doorschrijven. Tot [`Replica::acknowledge`] is een
-    /// tweede capture een fout.
+    /// intentie duurzaam. `None` als niets veranderde, als een snapshot nog
+    /// niet uitgelezen is (het volgende rustmoment gaat verder, zie
+    /// [`Replica::is_due`]) of als er een rollbackjournal met een kop naast de
+    /// database ligt ([`crate::capture::has_journal`]: eerst opent SQLite
+    /// haar). Lokaal; daarna mag SQL via de [`Vfs`] doorschrijven. Tot
+    /// [`Replica::acknowledge`] is een tweede capture een fout.
     ///
     /// Staat er nog een intentie (de vorige poging mislukte, of ze komt van
     /// vóór een herstart), dan komt díe terug, ongewijzigd: er is nooit meer
@@ -876,18 +882,13 @@ impl Replica {
         }
         result
     }
+    /// De lokale tracking of de generatie in de store is niet meer te
+    /// vertrouwen: een nieuwe snapshot vanaf de lokale database. De laatste
+    /// bevestigde publicatie blijft in de marker staan ([`Marker::restart`]):
+    /// zolang de tip van de store die nog is, blijft de lokale database bij
+    /// een volgend openen de waarheid.
     fn invalidate<B: Storage>(&mut self, st: &mut State, b: &mut B, damaged: bool) -> Result {
-        let old = &st.marker.value;
-        let mut marker = Marker::new(&self.config.destination, "", Time::ZERO)?;
-        // Behoud herkomstbewijs, ook bij onbetrouwbare lokale tracking. Deze
-        // generatie is geen fallback, maar current mag tijdens de nieuwe
-        // snapshotpoging nog naar haar wijzen.
-        marker.repair_from = string(if old.complete {
-            &old.generation
-        } else {
-            &old.repair_from
-        })?;
-        let mut local = LocalMarker::new(self.config.path, marker)?;
+        let mut local = LocalMarker::new(self.config.path, st.marker.value.restart()?)?;
         // Eerst duurzaam besluiten; pas dan de onbetrouwbare trackingstaat loslaten.
         let tracking = Tracking::new(self.config.path, self.config.pages)?;
         if let Err(e) = local.save(b) {
@@ -897,6 +898,7 @@ impl Replica {
         }
         st.marker = local;
         st.tracking = tracking;
+        self.capturing = None;
         self.status.reason = if damaged {
             Reason::Repair
         } else {
@@ -914,14 +916,83 @@ impl Replica {
         error
     }
     /// De generatie alleen op leeftijd vernieuwen, het beeld naar de spool
-    /// lezen (de SQL-kant is in rust: het beeld is dat van nu) en de intentie
-    /// vastleggen.
+    /// lezen (de SQL-kant is in rust: wat nu gelezen wordt, is gecommit) en de
+    /// intentie vastleggen. Een snapshot gaat over meer rustmomenten: `None`
+    /// zolang hij niet uitgelezen is.
     fn intend<B: Storage>(
         &mut self,
         st: &mut State,
         b: &mut B,
         now: Time,
     ) -> Result<Option<Publication>> {
+        if crate::capture::has_journal(b, self.config.path)? {
+            return Ok(None);
+        }
+        let capture = match self.read(st, b, now) {
+            Ok(Some(capture)) => capture,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                self.capturing = None;
+                if matches!(e, Error::ForeignWrite | Error::Gap | Error::State) {
+                    self.invalidate(st, b, false)?;
+                }
+                return Err(e);
+            }
+        };
+        let batch = Batch::new(
+            capture,
+            &st.marker.value.generation,
+            st.marker.value.sequence,
+        )?;
+        let intent = batch.intend(
+            b,
+            &self.config.namespace,
+            &mut st.marker,
+            now,
+            self.right.token(),
+        )?;
+        self.begun += 1;
+        Ok(Some(Publication {
+            intent,
+            right: self.right.clone(),
+            capture: self.begun,
+        }))
+    }
+    /// Het beeld: begint een capture als er geen loopt, en leest. `None`:
+    /// niets te publiceren, of een snapshot die het volgende rustmoment
+    /// verdergaat.
+    fn read<B: Storage>(
+        &mut self,
+        st: &mut State,
+        b: &mut B,
+        now: Time,
+    ) -> Result<Option<Capture>> {
+        let mut plan = match self.capturing.take() {
+            Some(plan) => plan,
+            None => match self.begin(st, b, now)? {
+                Some(plan) => plan,
+                None => return Ok(None),
+            },
+        };
+        if !plan.is_snapshot() {
+            return plan.run(b).map(Some);
+        }
+        let began = b.monotonic_millis()?;
+        let mut first = true;
+        loop {
+            if !first && b.monotonic_millis()?.saturating_sub(began) >= STEP_MS {
+                self.capturing = Some(plan);
+                return Ok(None);
+            }
+            first = false;
+            if !plan.step(b)? && plan.catch_up(b, &mut st.tracking)? {
+                return plan.finish(b).map(Some);
+            }
+        }
+    }
+    /// Het begin van een capture: de marker (een nieuwe generatie als die aan
+    /// de beurt is) en het plan. `None`: niets veranderde.
+    fn begin<B: Storage>(&mut self, st: &mut State, b: &mut B, now: Time) -> Result<Option<Plan>> {
         if st.marker.value.uncertain != 0 {
             // Een intentie die niet meer te versturen is (haar record of
             // spool ging verloren): de sequence komt vrij. Landde haar
@@ -946,7 +1017,7 @@ impl Replica {
         if local.generation.is_empty() || (!local.complete && local.sequence != 0) {
             return Err(Error::State);
         }
-        let plan = match Plan::new(
+        let plan = Plan::new(
             b,
             self.config.path,
             &st.tracking,
@@ -956,45 +1027,18 @@ impl Replica {
                 bytes: self.config.segment_bytes,
                 compress: self.config.compress,
             },
-        ) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
+        )?;
+        match plan {
+            Some(plan) => {
+                // Wat vanaf nu geschreven wordt, telt als na dit beeld geschreven.
+                st.tracking.captured();
+                Ok(Some(plan))
+            }
+            None => {
                 // Een snapshot van niets: de database is nog leeg.
                 self.empty = (!local.complete).then(|| st.tracking.revision());
-                return Ok(None);
+                Ok(None)
             }
-            Err(e @ (Error::ForeignWrite | Error::Gap | Error::State)) => {
-                self.invalidate(st, b, false)?;
-                return Err(e);
-            }
-            Err(e) => return Err(e),
-        };
-        st.tracking.captured();
-        let capture = match plan.run(b) {
-            Ok(capture) => capture,
-            Err(e @ (Error::ForeignWrite | Error::Gap | Error::State)) => {
-                self.invalidate(st, b, false)?;
-                return Err(e);
-            }
-            Err(e) => return Err(e),
-        };
-        let batch = Batch::new(
-            capture,
-            &st.marker.value.generation,
-            st.marker.value.sequence,
-        )?;
-        let intent = batch.intend(
-            b,
-            &self.config.namespace,
-            &mut st.marker,
-            now,
-            self.right.token(),
-        )?;
-        self.begun += 1;
-        Ok(Some(Publication {
-            intent,
-            right: self.right.clone(),
-            capture: self.begun,
-        }))
+        }
     }
 }
