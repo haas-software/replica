@@ -322,7 +322,7 @@ through `owner::Replica`.
 | Flush | 1.5 s (`SETTLE_MS`) | a stop on HopOS has 2.5 s |
 | Maintenance | at most once a minute, 128 DELETEs per series | housekeeping never competes with the pump |
 | Retention | 15 min for 2 h, 1 h for 24 h, 24 h for 7 d; generations 28 d | the default schedule |
-| Generation | 7 d: a full snapshot weekly | **open lever:** the snapshot is captured whole on the owner in one rest moment; the review fix chooses a longer generation or a chunked capture and records the number here |
+| Generation | 7 d: a full snapshot weekly | the snapshot is read in steps over rest moments (`owner::STEP_MS` = 25 ms before the next 4 MiB segment starts); measured 12-12-2026 on an M4 Pro, 3 GiB: 42 ms per step on average, 62 ms at most, where the whole capture held the owner 19.6 s |
 | Segment | 4 MiB of pages | the part size of the stream measurements |
 | Streams | 16 per store, 4 per app | measured 05-10-2026 (1: 10.6, 8: 53, 16: 69 MB/s) and 21-11-2026 (4, 8, 16 equal under load; the smallest within 20 %) |
 
@@ -359,19 +359,44 @@ What v4 removed, one line each:
 
 ## Pending in code
 
-Decided in the v4 review, landing on `lean-v4-fix`; this document is ahead
-of `lean-v4` on exactly these:
+The v4 review round landed on `lean-v4-fix` (12-12-2026). In code now:
 
-- removal of the shadow, `Tracker`, `Publications::hold`,
-  `Replica::marker()` and the dead `put_manifest` branch;
-- one steppable restore in the library;
-- `open_local` without bootstrap; the monotonic write deadline; the revoke
-  write; the 1 s renewal retry; no capture next to a hot journal; the token
-  with owner suffix; `invalidate` keeping `previous`;
-- the generation number (the open lever).
+- the monotonic write deadline (`Storage::monotonic_millis`; the wall clock
+  only for `expires_at`, and it never runs back for the lease); the token
+  with the owner suffix; the revoke write (`Lease::expire`,
+  `Lanes::revoked`); the 1 s renewal retry;
+- `invalidate`, and every other path that starts a snapshot again, keeping
+  the last confirmed publication in `previous` (`Marker::restart`);
+- `open_local` without bootstrap (`prepare::create` is the explicit
+  bootstrap); `settle` settles without opening;
+- no capture next to a journal with a header (`capture::has_journal`);
+- one steppable restore: `restore::Restore` under `prepare::Restoring`
+  (begin, step, seal) and `prepare::install`; a complete local file is not
+  changed before the restored copy is complete and verified (scratch, then
+  the copy under the intent; straight into the file only when nothing
+  complete stands there);
+- the generation lever: the generation stays 7 d and the snapshot is read in
+  steps over rest moments (`owner::STEP_MS`), pages written meanwhile are
+  read again as later parts of the same manifest. Measured on an M4 Pro,
+  3 GiB: whole on the owner 9.0 s (19.6 s compressed); in steps 42 ms per
+  4 MiB segment on average, 62 ms at most (compressed, an `fsync` per
+  segment). This replaced the shadow;
+- removed: the shadow (`shadow.rs`, `arm`/`disarm`, the VFS hook,
+  `.replica-shadow`), `Replica::marker()`, `Replica::settle`, the dead
+  `put_manifest` branch, `archive::points`, `Lease::previous()`,
+  `lease_store`, `Dial::Forced`, `transport_with`.
 
-MURDER candidates, not yet decided: `archive::points`, `adopt_local`,
-`lease_store` / `Dial::Forced`, and the mirror (Derek).
+Decided above but not done, each for a consumer that turned up:
+
+- `Tracker` stays: haasbase hands it to its SQL task while the `Replica`
+  lives with its sync task (`Replica::vfs` needs the `Replica` at hand).
+- `Publications::hold` stays: the server's year-file drill
+  (`EASYFLOR_YEAR_DRILL`, ring `qemu-easyflor-years.sh`) holds `main.db`
+  back with it. It goes when that drill goes.
+- `adopt_local` stays: the server's seeder (`tools/seeds3`) adopts a migrated
+  file that has no marker.
+
+Not yet decided: the mirror (Derek).
 
 ## Consumer obligations
 
