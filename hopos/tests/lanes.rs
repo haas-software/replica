@@ -416,3 +416,83 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
     drop(task);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// A close while the data lane still works (a PUT may be in flight): the
+/// lease is not written expired, it runs out. Nobody then claims before that
+/// PUT has landed or its term is over (12 Dec 2026, second review of v4).
+#[test]
+fn a_revoked_lease_runs_out_while_the_data_lane_works() {
+    let root = std::env::temp_dir().join(format!("replica-lanes-busy-{}", std::process::id()));
+    let mut local = Dir::new(&root).unwrap();
+    let lanes = Lanes::new();
+    let backend = RefCell::new(Counting::default());
+    let asked = RefCell::new(Vec::new());
+    let down = Cell::new(false);
+    let trace = RefCell::new(Vec::new());
+    let release = Cell::new(false);
+    let (lanes, backend, asked, down) = (&lanes, &backend, &asked, &down);
+    let (trace, release) = (&trace, &release);
+    let pump = move |sus: &Suspender| {
+        let mut side = Side {
+            sus,
+            trace,
+            release,
+        };
+        lanes.run(Lane::Data, sus, &mut side);
+    };
+    // SAFETY: De lus van één baan met een kant die alleen parkeert via
+    // `Suspender::wait`; geen verwijzing naar de stack na terugkeer, geen longjmp.
+    let mut pump = unsafe { Task::new(1 << 20, pump) }.unwrap();
+    let task = move |sus: &Suspender| {
+        // The timer never fires here: only a lease or a revoke wakes the task.
+        let sleep = |_: Duration| -> Sleeping<'_> { Box::pin(pending()) };
+        let millis = || (Some(T0 + 1_000), mono(T0 + 1_000));
+        let failed = |key: &str| panic!("no renewal runs here ({key})");
+        let mut side = LeaseSide {
+            backend,
+            asked,
+            down,
+        };
+        lanes.keep_lease(sus, &mut side, &sleep, &millis, &failed);
+    };
+    // SAFETY: De leasetaak parkeert alleen via `Suspender::wait`; geen
+    // verwijzing naar de stack na terugkeer, geen longjmp.
+    let mut task = unsafe { Task::new(1 << 20, task) }.unwrap();
+    let owner = move |sus: &Suspender| {
+        let never = |_: Duration| -> Sleeping<'_> { Box::pin(pending()) };
+        OwnerLanes::new(lanes, sus, &never).push(data("hang"));
+    };
+    // SAFETY: Idem; de eigenaar zet één job op de baan en keert terug.
+    let mut owner = unsafe { Task::new(1 << 20, owner) }.unwrap();
+    let mut turn = || {
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..50 {
+            let _ = Pin::new(&mut pump).poll(&mut cx);
+            assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+        }
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let lease = claimed(&mut local, backend, "node", T0);
+    let right = lease.right();
+    lanes.keep("tenant/lease", lease);
+    turn();
+    let held = backend.borrow_mut().inner.read().unwrap().0;
+    // An upload hangs on the data lane when the owner closes.
+    assert!(Pin::new(&mut owner).poll(&mut cx).is_ready());
+    turn();
+    right.revoke();
+    lanes.revoked();
+    turn();
+    release.set(true);
+    turn();
+    assert_eq!(*trace.borrow(), ["data hang"]);
+    // The lease task made no store call: the lease stands as it was claimed
+    // and runs out by itself, also after the lane went idle.
+    assert!(asked.borrow().is_empty());
+    assert_eq!(backend.borrow().writes, 1);
+    assert_eq!(backend.borrow_mut().inner.read().unwrap().0, held);
+    assert_eq!(held.expires_at, u64::try_from(T0).unwrap() + TTL);
+    drop((task, pump));
+    std::fs::remove_dir_all(&root).unwrap();
+}

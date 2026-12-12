@@ -39,11 +39,12 @@
 //! # Geen vrijgave
 //!
 //! Een schrijver die stopt, trekt zijn recht lokaal in en houdt op met
-//! vernieuwen; de leasetaak schrijft de lease dan nog één keer met
-//! `expires_at` op nu ([`Lease::expire`], voorwaardelijk, dezelfde generatie,
-//! zonder garantie), zodat de volgende houder niet de hele termijn wacht. Het
-//! leaseobject wordt nooit verwijderd: de volgende houder claimt de verlopen
-//! lease. Elke claim over een
+//! vernieuwen; is er dan geen store-call van deze schrijver meer onderweg,
+//! dan schrijft de leasetaak de lease nog één keer met `expires_at` op nu
+//! ([`Lease::expire`], voorwaardelijk, dezelfde generatie, zonder garantie),
+//! zodat de volgende houder niet de hele termijn wacht. Anders loopt de
+//! lease af. Het leaseobject wordt nooit verwijderd: de volgende houder
+//! claimt de verlopen lease. Elke claim over een
 //! verlopen lease verhoogt de generatie, dus het fencing-token is monotoon
 //! (een verwijderde lease begon weer bij 1 en gaf twee schrijvers hetzelfde
 //! token; 11-12-2026, review van v3.2.9).
@@ -366,6 +367,15 @@ impl Lease {
     /// termijn wacht. Voorwaardelijk op de laatste
     /// handle, dezelfde generatie, geen delete; lukt het niet, dan verloopt
     /// de lease vanzelf. Doet niets zolang het recht niet ingetrokken is.
+    ///
+    /// Alleen als er geen store-call van deze schrijver meer loopt (de
+    /// databaan is leeg; `replica_hopos::lanes::Lanes::revoked` toetst dat
+    /// zelf). De termijn is wat een PUT onderweg tegenhoudt: tot hij om is,
+    /// claimt niemand, en een data-call blijft onder een derde ervan. Een
+    /// lease die verlopen geschreven wordt terwijl een `current` onderweg is,
+    /// laat die na de claim van de opvolger landen en verbergt diens
+    /// publicatie tot zijn onderhoud `current` terugzet (12-12-2026, tweede
+    /// review van v4). Loopt er nog iets: niet aanroepen, de lease loopt af.
     pub fn expire<L: Backend + ?Sized>(&mut self, lease: &mut L, now: Time, mono: u64) {
         let (true, Ok(now)) = (self.right.is_lost(), millis(now)) else {
             return;

@@ -138,7 +138,12 @@ impl Lanes {
     }
     /// De eigenaar trok het recht van zijn lease in (hij sloot): de leasetaak
     /// wacht haar tik niet af en laat de lease in de store nu verlopen
-    /// ([`Lease::expire`]).
+    /// ([`Lease::expire`]), als de databaan op dat moment leeg is. Loopt of
+    /// wacht daar nog een job, dan kan een PUT van deze schrijver onderweg
+    /// zijn: de lease blijft staan en loopt vanzelf af, zodat niemand claimt
+    /// vóór die PUT geland of verlopen is (12-12-2026, tweede review van v4:
+    /// een `current` onderweg bij de sluiting landde na de claim van de
+    /// opvolger en verborg diens publicatie).
     pub fn revoked(&self) {
         self.lease.revoked.set(true);
         if let Some(w) = self.lease.worker.borrow_mut().take() {
@@ -149,8 +154,9 @@ impl Lanes {
     /// ([`Lanes::keep`]) en vernieuwt hem elke zesde termijn met de lease van
     /// `side`, tot zijn recht weg is; een vernieuwing die de store niet
     /// bevestigde, gaat na [`RETRY_MS`] opnieuw (`failed` krijgt de sleutel,
-    /// voor de ene logregel van de host). Is het recht ingetrokken, dan
-    /// schrijft zij de lease nog één keer, verlopen ([`Lease::expire`]).
+    /// voor de ene logregel van de host). Is het recht ingetrokken en de
+    /// databaan leeg, dan schrijft zij de lease nog één keer, verlopen
+    /// ([`Lease::expire`]); anders loopt hij af ([`Lanes::revoked`]).
     /// `sleep` is de timer (op HopOS het timerwiel van de executor), `clock`
     /// de wandklok (Unix-ms, `None` zolang die niet gezet is: dan geen
     /// vernieuwing, en het recht loopt af op zijn eigen deadline) en de
@@ -171,9 +177,12 @@ impl Lanes {
                 let (wall, mono) = clock();
                 Some((wall.and_then(|ms| time_at(ms).ok())?, mono))
             };
-            // Een recht dat weg is: ingetrokken laat de lease nog verlopen.
+            // Een recht dat weg is: ingetrokken laat de lease nog verlopen,
+            // maar alleen als er geen PUT meer onderweg kan zijn.
             if kept.as_ref().is_some_and(|(_, l)| l.right().is_lost()) {
-                if let (Some((key, mut lease)), Some((wall, mono))) = (kept.take(), now()) {
+                if let (true, Some((key, mut lease)), Some((wall, mono))) =
+                    (self.is_idle(), kept.take(), now())
+                {
                     let _ = side.lease(&key, lease.ttl_ms(), &mut |backend| {
                         lease.expire(backend, wall, mono);
                     });

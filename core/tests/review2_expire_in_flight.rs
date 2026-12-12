@@ -15,6 +15,13 @@
 //! until its maintenance moves `current` back (at most once a minute, and
 //! only if it lives that long). `late_put.rs` (`a_late_current`) has the
 //! same picture with a takeover after the term.
+//!
+//! Fixed (12 Dec 2026): the lease is written expired only when no store call
+//! of the writer is in flight (the data lane is idle); otherwise it runs out
+//! and nobody claims before the term is over. The test follows that rule: a
+//! library call cannot see the host's lane, so the close below asks the
+//! bucket what the lease task asks its data lane, and the successor claims
+//! when the term is over. Its publication is then never hidden.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
@@ -133,34 +140,51 @@ fn a_put_in_flight_at_the_close_does_not_hide_the_successors_publication() {
     bucket.late = Some("/current".into());
     assert!(sync_at(&mut ra, &mut fa, &mut bucket, 9_000).is_err());
     assert_eq!(bucket.flying.len(), 1, "current is on its way");
-    // The close: the right goes, the lease is written expired, now.
+    // The close: the right goes. The lease is written expired only when no
+    // PUT of this writer is in flight (the rule of `Lease::expire`; on HopOS
+    // the lease task reads the data lane). One is, so the lease runs out.
     ra.close();
     a.right().revoke();
-    a.expire(&mut lease, at(9_100), mono(9_100));
-    // B claims at that moment (no term to wait for), restores the previous
-    // restore point and publishes b3: confirmed by the store.
+    if bucket.flying.is_empty() {
+        a.expire(&mut lease, at(9_100), mono(9_100));
+    }
+    // Nobody claims while the term runs: not B at that moment.
+    let early = claim(
+        &mut Fs::default(),
+        &mut lease,
+        "b",
+        TTL,
+        at(9_100),
+        mono(9_100),
+    );
+    assert!(matches!(early, Ok(Role::Reader { .. })));
+    // A's PUT lands, 400 ms after it was sent: well inside its call budget,
+    // and so before anybody could hold the lease.
+    assert_eq!(bucket.land(), 1);
+    assert_ne!(current(&mut bucket), old);
+    // B claims when the term is over, restores what the store has by then
+    // (A's complete snapshot) and publishes b4: confirmed by the store.
     let mut fb = Fs::default();
-    fb.clock.set(9_100);
-    let b = held(&mut lease, "b", 9_100);
+    fb.clock.set(30_001);
+    let b = held(&mut lease, "b", 30_001);
     let mut rb = Replica::prepare(
         &mut fb,
         &mut bucket,
         b.right(),
         config(),
-        at(9_100),
+        at(30_001),
         |f, n| verify(&mut heap, f, n),
     )
     .unwrap();
     assert_eq!(rb.status().reason, Reason::Restored);
-    insert(&rb, &mut fb, &mut heap, "b3");
-    assert!(sync_at(&mut rb, &mut fb, &mut bucket, 9_500).unwrap());
-    assert_eq!(restored(&mut heap, &mut bucket), "a1,a2,b3");
-    assert_eq!(current(&mut bucket), old);
-    // A's PUT lands, 400 ms after it was sent: well inside its call budget.
-    assert_eq!(bucket.land(), 1);
+    insert(&rb, &mut fb, &mut heap, "b4");
+    assert!(sync_at(&mut rb, &mut fb, &mut bucket, 30_500).unwrap());
+    // Nothing of A is on its way any more: no PUT can land after the
+    // successor's publication and hide it.
+    assert!(bucket.flying.is_empty());
     assert_eq!(
         restored(&mut heap, &mut bucket),
-        "a1,a2,b3",
+        "a1,a2,a3,b4",
         "a PUT that was in flight at the close replaced the restore point of the holder"
     );
 }
