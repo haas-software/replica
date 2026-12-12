@@ -24,7 +24,7 @@
 //! 4. De store is leeg, beschadigd, of loopt in onze eigen generatie achter:
 //!    een nieuwe snapshot vanaf de lokale database.
 //! 5. Anders wint de store: herstellen. Wat lokaal nog niet gepubliceerd was,
-//!    vervalt ([`Prepared::dropped`], één logregel bij de host): verlies van
+//!    vervalt ([`Settled::Restore`], één logregel bij de host): verlies van
 //!    de laatste writes is aanvaard, een tweede geschiedenis in de store niet.
 //!
 //! Er is geen uitkomst waarbij een database dicht blijft tot iemand met de
@@ -78,9 +78,6 @@ pub struct Prepared {
     /// De intentie van een increment die onderweg was toen het vorige leven
     /// eindigde: de pomp verstuurt haar opnieuw. Alleen na [`open_local`].
     pub intent: Option<Intent>,
-    /// Bij [`Reason::Restored`] over een lokale database heen: hoeveel lokale
-    /// pagina's nog niet gepubliceerd waren en nu vervallen zijn (regel 5).
-    pub dropped: Option<u64>,
 }
 /// Reden voor status/logging zonder verborgen netwerkdetails of vrije fouttekst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,10 +108,7 @@ enum Verdict {
     /// nieuwe snapshot vanaf de lokale database.
     Snapshot(Reason),
     /// Regel 1 of 5: herstellen uit de store.
-    Restore {
-        /// Lokale pagina's die nog niet gepubliceerd waren en vervallen.
-        dropped: u64,
-    },
+    Restore,
 }
 /// De tip van de store: de generatie van `current` en haar laatste manifest.
 struct Tip {
@@ -186,7 +180,6 @@ fn fresh<B: Storage>(
         tracking: Tracking::new(options.path, options.page_limit)?,
         reason,
         intent: None,
-        dropped: None,
     })
 }
 /// De marker van een database die volledig uit `tip` is teruggezet:
@@ -240,26 +233,6 @@ fn look<B: Storage>(b: &mut B, options: &Options<'_>) -> Result<Found> {
         interrupted,
         marker,
     })
-}
-/// Hoeveel pagina's de lokale database heeft (0: leeg of geen SQLite-kop).
-fn pages<B: Storage>(b: &mut B, path: Name) -> Result<u64> {
-    if !b.exists(path.cstr()?)? {
-        return Ok(0);
-    }
-    let mut file = File::open(b, &path, false)?;
-    let size = file.size()?;
-    let mut header = [0u8; 18];
-    if size < header.len() as u64 {
-        return Ok(0);
-    }
-    file.read(0, &mut header)?;
-    file.close()?;
-    if &header[..16] != b"SQLite format 3\0" {
-        return Ok(0);
-    }
-    let raw = u64::from(u16::from_be_bytes([header[16], header[17]]));
-    let page = if raw == 1 { 65536 } else { raw.max(512) };
-    Ok(size.div_ceil(page))
 }
 /// De lokale kopie gaat door: de tracking uit het dirty log, de intentie die
 /// onderweg was (alleen `resend`), geen store.
@@ -316,7 +289,6 @@ fn continued<B: Storage>(
         tracking,
         reason: Reason::Continued,
         intent,
-        dropped: None,
     })
 }
 /// Opent `options.path` zonder de store, voor een leven dat aansluit op het
@@ -405,7 +377,7 @@ fn judge<B: Storage, S: Store>(
             return match current {
                 Some(generation) if !adopt => {
                     let tip = tip(store, options.namespace, generation)?;
-                    Ok((Verdict::Restore { dropped: 0 }, found, Some(tip)))
+                    Ok((Verdict::Restore, found, Some(tip)))
                 }
                 // Een half teruggezet bestand waarvan de bron weg is.
                 _ if found.interrupted => Err(Error::Corrupt),
@@ -458,7 +430,7 @@ fn judge<B: Storage, S: Store>(
                 // Regel 3.
                 Verdict::Acknowledge
             } else {
-                Verdict::Restore { dropped: 0 }
+                Verdict::Restore
             }
         }
         // Onze eigen snapshot werd `current` vlak vóór het vorige leven eindigde.
@@ -470,30 +442,9 @@ fn judge<B: Storage, S: Store>(
         {
             Verdict::Acknowledge
         }
-        _ => Verdict::Restore { dropped: 0 },
+        _ => Verdict::Restore,
     };
     Ok((verdict, found, Some(tip)))
-}
-/// Hoeveel lokale pagina's bij een herstel vervallen: wat het dirty log van
-/// een complete marker noemt, anders (geen bevestigde publicatie, of een log
-/// dat niet te lezen is) de hele lokale database.
-fn unpublished<B: Storage>(b: &mut B, options: &Options<'_>, found: &Found) -> Result<u64> {
-    let Some(local) = found.marker.as_ref().filter(|_| !found.interrupted) else {
-        return Ok(0);
-    };
-    let m = &local.value;
-    if m.complete {
-        let mut tracking = Tracking::new(options.path, options.page_limit)?;
-        let read = dirty_pages(b, &mut tracking, m);
-        if let Ok(n) = read {
-            return Ok(n);
-        }
-    }
-    pages(b, options.path)
-}
-/// De pagina's in het dirty log bij marker `m`, zonder het log te herschrijven.
-fn dirty_pages<B: Storage>(b: &mut B, tracking: &mut Tracking, m: &Marker) -> Result<u64> {
-    tracking.peek(b, &m.generation, m.sequence)
 }
 /// Wat [`settle`] met een bestand deed.
 pub enum Settled {
@@ -503,9 +454,9 @@ pub enum Settled {
     /// herstelt zelf ([`Restoring`] in stappen, in een job, dan [`install`])
     /// en opent daarna met [`open_local`].
     Restore {
-        /// Er staat een lokale kopie die dan vervalt: zoveel pagina's ervan
-        /// waren nog niet gepubliceerd. `None`: er was lokaal niets.
-        dropped: Option<u64>,
+        /// Er staat een complete lokale kopie die dan vervalt, met wat zij
+        /// had en de store niet (de ene logregel van de host).
+        replaces: bool,
     },
 }
 /// De vijf regels zonder het herstel: alles wat klein is, gebeurt hier; een
@@ -540,11 +491,10 @@ fn settle_or<B: Storage, S: Store>(
             acknowledge(b, &mut local, &tip)?;
             continued(b, options, local, false)?
         }
-        Verdict::Restore { .. } => {
-            let dropped = unpublished(b, options, &found)?;
-            let dropped = (found.exists && !found.interrupted).then_some(dropped);
+        Verdict::Restore => {
+            let replaces = found.exists && !found.interrupted;
             let tip = tip.ok_or(Error::State)?;
-            return Ok((Settled::Restore { dropped }, Some(tip)));
+            return Ok((Settled::Restore { replaces }, Some(tip)));
         }
     };
     drop_scratch(b, options.path)?;
@@ -692,7 +642,7 @@ pub fn reconcile<B: Storage, S: Store>(
 ) -> Result<Prepared> {
     match settle_or(b, store, &options)? {
         (Settled::Local(prepared), _) => Ok(*prepared),
-        (Settled::Restore { dropped }, tip) => {
+        (Settled::Restore { .. }, tip) => {
             let mut restoring = Restoring::from(b, &options, tip.ok_or(Error::State)?)?;
             let fetched = (|| -> Result {
                 while restoring.step(b, store, usize::MAX)? {}
@@ -708,7 +658,6 @@ pub fn reconcile<B: Storage, S: Store>(
             let local = LocalMarker::load(b, options.path)?;
             let mut prepared = continued(b, &options, local, false)?;
             prepared.reason = Reason::Restored;
-            prepared.dropped = dropped;
             Ok(prepared)
         }
     }

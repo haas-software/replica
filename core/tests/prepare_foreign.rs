@@ -9,7 +9,7 @@
 //! v3 restored A only when it was clean and refused to open otherwise
 //! (`Error::ForeignAhead`). v4 (Derek, 12 Dec 2026: "a backup; we accept
 //! loss"): the store always wins. A is restored to B's state, its own
-//! unpublished rows are dropped and counted (`Status::dropped`), and B's
+//! unpublished rows are dropped, and B's
 //! confirmed commit is never replaced. Our own volume (a clean stop: rule 2;
 //! a crash in the middle of a publication: rule 3) continues without a
 //! restore and without a new snapshot.
@@ -194,7 +194,6 @@ fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
         )
         .unwrap();
         assert_eq!(ra.status().reason, Reason::Restored);
-        assert_eq!(ra.status().dropped, Some(0), "nothing unpublished");
         assert_eq!(ra.try_marker().unwrap().generation, before.0);
         assert_eq!(ra.try_marker().unwrap().sequence, 3);
         assert_eq!(
@@ -205,7 +204,7 @@ fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
         assert_eq!(tip(&mut bucket), before, "B's sequence 3 stays current");
     });
     // Rule 5, own unpublished work: v3 did not open (`ForeignAhead`). v4: the
-    // store wins, a3 is dropped and counted; B's commit stays, and A goes on
+    // store wins, a3 is dropped; B's commit stays, and A goes on
     // from B's state.
     let dirty = run(&mut |heap| {
         let mut bucket = Bucket::default();
@@ -228,11 +227,6 @@ fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
         )
         .unwrap();
         assert_eq!(ra.status().reason, Reason::Restored);
-        assert!(
-            ra.status().dropped.is_some_and(|n| n > 0),
-            "the dropped pages are counted: {:?}",
-            ra.status().dropped
-        );
         assert_eq!(bucket.data, objects, "the open writes nothing to the store");
         assert_eq!(tip(&mut bucket), before, "B's sequence 3 stays current");
         assert_eq!(
@@ -269,7 +263,6 @@ fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
         )
         .unwrap();
         assert_eq!(ra.status().reason, Reason::Continued);
-        assert_eq!(ra.status().dropped, None);
         assert_eq!(tip(&mut bucket), before);
         sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a3')");
         fa.clock.set(51_000);
@@ -321,7 +314,6 @@ fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
         )
         .unwrap();
         assert_eq!(ra.status().reason, Reason::Continued);
-        assert_eq!(ra.status().dropped, None);
         assert_eq!(
             (
                 ra.try_marker().unwrap().sequence,

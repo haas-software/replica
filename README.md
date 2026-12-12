@@ -228,9 +228,9 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
      3. the tip is our pending manifest: acknowledge and continue;
      4. the store is empty, damaged, or behind us in our own generation: a new
         snapshot from the local database;
-     5. otherwise the store wins: restore. `Status::dropped`
-        (`Report::restored` in a group) says how many local pages that were
-        never published were dropped; the host logs one line.
+     5. otherwise the store wins: restore. What the local copy had and the
+        store did not is dropped (`Settled::Restore { replaces }`,
+        `Report::restored` in a group); the host logs one line.
 
    No outcome keeps a database closed. `prepare::settle` (`Group::settle`)
    applies the rules without the restore and without opening, for a host

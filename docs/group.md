@@ -103,7 +103,7 @@ die de claim in de store aantrof, dus niemand anders had de lease.
 | 2 | De tip is ons bevestigde manifest | Doorgaan |
 | 3 | De tip is ons manifest dat onderweg was | Bevestigen, doorgaan |
 | 4 | Store leeg, beschadigd, of achter in onze eigen generatie | Nieuwe snapshot vanaf lokaal |
-| 5 | Anders | De store wint: herstellen; `Report::restored(file, dropped)` meldt de vervallen lokale pagina's |
+| 5 | Anders | De store wint: herstellen; `Report::restored(file)` meldt dat de lokale kopie vervalt |
 
 `Group::settle` doet de regels zonder het herstel en zonder te openen
 (`false`: de store wint, niets is veranderd): de host herstelt zelf in

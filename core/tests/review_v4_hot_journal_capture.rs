@@ -147,7 +147,6 @@ fn restored<S: Store>(heap: &mut [u64], store: &mut S) -> String {
     )
     .unwrap();
     assert_eq!(r.status().reason, Reason::Restored);
-    assert_eq!(r.status().dropped, None, "an empty node drops nothing");
     drop(r);
     rows(heap, &fs)
 }
@@ -193,7 +192,6 @@ fn start<S: Store>(heap: &mut [u64], store: &mut S, lease: &mut MemBackend) -> (
     })
     .unwrap();
     assert_eq!(ra.status().reason, Reason::Bootstrap);
-    assert_eq!(ra.status().dropped, None);
     for (t, value) in [(1_000, "a1"), (2_000, "a2")] {
         insert(&ra, &mut fa, heap, value);
         assert!(sync_at(&mut ra, &mut fa, store, t).unwrap().published);

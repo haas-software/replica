@@ -143,7 +143,6 @@ fn rule_1_nothing_local_bootstraps_only_when_the_store_has_no_current() {
     )
     .unwrap();
     assert_eq!(result.reason, Reason::Bootstrap);
-    assert_eq!(result.dropped, None);
     assert!(!result.marker.value.complete);
     assert!(fs.data("db").is_none());
     // Losse objecten zonder `current` (een eerste snapshot die nooit afkwam)
@@ -173,7 +172,6 @@ fn rule_1_nothing_local_bootstraps_only_when_the_store_has_no_current() {
     )
     .unwrap();
     assert_eq!(result.reason, Reason::Restored);
-    assert_eq!(result.dropped, None, "er was lokaal niets");
     assert_eq!(&fs.cold().data("db").unwrap()[512..], &[2; 512]);
 }
 #[test]
@@ -206,11 +204,6 @@ fn rule_1_a_local_file_without_marker_is_replaced_unless_adopted() {
     )
     .unwrap();
     assert_eq!(prepared.reason, Reason::Restored);
-    assert_eq!(
-        prepared.dropped,
-        Some(0),
-        "zonder marker is er niets te tellen"
-    );
     assert_eq!(
         (
             prepared.marker.value.generation.as_str(),
@@ -248,7 +241,6 @@ fn rule_5_another_generation_in_the_store_wins_also_over_unpublished_pages() {
         )
         .unwrap();
         assert_eq!(prepared.reason, Reason::Restored);
-        assert_eq!(prepared.dropped, Some(u64::from(dirty)));
         assert_eq!(prepared.marker.value.generation, NEW);
         assert!(prepared.marker.value.complete && prepared.marker.value.clean);
         assert!(prepared.tracking.pending().unwrap().is_empty());
@@ -292,7 +284,6 @@ fn rules_2_and_3_with_a_broken_dirty_log_give_a_new_snapshot_from_the_local_data
             |_, _| panic!("must continue local lineage"),
         )
         .unwrap();
-        assert_eq!(prepared.dropped, None);
         assert_eq!(prepared.marker.value.uncertain, 0);
         if broken_log {
             // Zonder betrouwbaar log is niet te zeggen wat veranderde.
@@ -402,7 +393,7 @@ fn rule_2_an_interrupted_snapshot_keeps_the_local_database_while_the_tip_is_ours
         bucket.get_error = None;
         let objects = bucket.data.clone();
         let (result, verified, cold) = reopen(&cold, &mut bucket);
-        assert_eq!(result, Ok((Reason::NewSnapshot, None)));
+        assert_eq!(result, Ok(Reason::NewSnapshot));
         assert!(!verified, "er is niets hersteld");
         assert_eq!(&cold.cold().data("db").unwrap()[512..], &[9; 512]);
         assert_eq!(bucket.data, objects, "de store onaangeroerd");
@@ -454,7 +445,6 @@ fn an_interrupted_renewal_starts_a_fresh_snapshot_from_the_local_database() {
     )
     .unwrap();
     assert_eq!(prepared.reason, Reason::NewSnapshot);
-    assert_eq!(prepared.dropped, None);
     assert!(!prepared.marker.value.complete);
     assert_ne!(prepared.marker.value.generation, OLD);
     assert_eq!(&cold.data("db").unwrap()[512..], &[8; 512]);
@@ -523,7 +513,7 @@ fn rule_4_a_store_behind_us_in_our_own_generation_is_repaired_from_local() {
     remote_by(&mut bucket, OLD, 2, 9, 1);
     let objects = bucket.data.clone();
     let (result, verified, cold) = reopen(&fs, &mut bucket);
-    assert_eq!(result, Ok((Reason::Repair, None)));
+    assert_eq!(result, Ok(Reason::Repair));
     assert!(!verified);
     assert_eq!(&cold.data("db").unwrap()[512..], &[2; 512]);
     assert_eq!(bucket.data, objects);
@@ -539,16 +529,15 @@ fn published(fs: &mut Fs, clean: bool, lease: u64) -> (LocalMarker, Tracking) {
     (marker, tracking)
 }
 /// Reconcile op de koude bestanden, met de verificatie als bewijs van een
-/// herstel: de reden en hoeveel lokale pagina's vervielen.
-#[allow(clippy::type_complexity)]
-fn reopen(fs: &Fs, bucket: &mut Bucket) -> (Result<(Reason, Option<u64>), Error>, bool, Fs) {
+/// herstel: de reden.
+fn reopen(fs: &Fs, bucket: &mut Bucket) -> (Result<Reason, Error>, bool, Fs) {
     let mut cold = fs.cold();
     let mut verified = false;
     let result = prepare::reconcile(&mut cold, bucket, options(&destination(), false), |_, _| {
         verified = true;
         Ok(())
     })
-    .map(|p| (p.reason, p.dropped));
+    .map(|p| p.reason);
     (result, verified, cold)
 }
 #[test]
@@ -570,10 +559,7 @@ fn rule_5_the_work_of_another_writer_is_restored_also_over_own_unpublished_work(
             let objects = bucket.data.clone();
             let (result, verified, cold) = reopen(&fs, &mut bucket);
             assert_eq!(bucket.data, objects, "de store onaangeroerd");
-            assert_eq!(
-                result,
-                Ok((Reason::Restored, Some(u64::from(dirty_writes))))
-            );
+            assert_eq!(result, Ok(Reason::Restored));
             assert!(verified);
             assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
             let marker = LocalMarker::load(&mut cold.cold(), Name::new("db").unwrap()).unwrap();
@@ -603,7 +589,7 @@ fn rule_5_a_restored_old_volume_never_overrides_later_work_of_the_same_lease() {
         }
         let objects = bucket.data.clone();
         let (result, verified, cold) = reopen(&fs, &mut bucket);
-        assert_eq!(result, Ok((Reason::Restored, Some(0))));
+        assert_eq!(result, Ok(Reason::Restored));
         assert!(verified);
         assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
         assert_eq!(bucket.data, objects, "de store onaangeroerd");
@@ -640,12 +626,12 @@ fn rule_3_only_our_own_pending_manifest_is_acknowledged() {
         assert_eq!((marker.value.sequence, marker.value.uncertain), (2, 0));
         assert_eq!(marker.value.lease, theirs);
         if own {
-            assert_eq!(result, Ok((Reason::Continued, None)), "{case}");
+            assert_eq!(result, Ok(Reason::Continued), "{case}");
             assert!(!verified, "geen herstel over eigen werk heen; {case}");
             assert_eq!(&cold.data("db").unwrap()[512..], &[9; 512]);
         } else {
             // v3: `ForeignAhead`. v4: de store wint, onze pagina vervalt.
-            assert_eq!(result, Ok((Reason::Restored, Some(1))), "{case}");
+            assert_eq!(result, Ok(Reason::Restored), "{case}");
             assert!(verified);
             assert_eq!(&cold.cold().data("db").unwrap()[512..], &[6; 512]);
         }
@@ -662,7 +648,7 @@ fn rule_3_only_our_own_pending_manifest_is_acknowledged() {
     remote_by(&mut bucket, OLD, 3, 7, 2);
     let objects = bucket.data.clone();
     let (result, verified, cold) = reopen(&fs, &mut bucket);
-    assert_eq!(result.map(|r| r.0), Ok(Reason::Restored));
+    assert_eq!(result, Ok(Reason::Restored));
     assert!(verified);
     assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
     assert_eq!(bucket.data, objects, "de store onaangeroerd");
@@ -681,7 +667,7 @@ fn rule_2_our_own_volume_reopens_as_before() {
             let mut bucket = Bucket::default();
             remote_by(&mut bucket, OLD, 1, 2, lease);
             let (result, verified, cold) = reopen(&fs, &mut bucket);
-            assert_eq!(result, Ok((Reason::Continued, None)));
+            assert_eq!(result, Ok(Reason::Continued));
             assert!(!verified);
             let expected = if dirty { 8 } else { 2 };
             assert_eq!(&cold.data("db").unwrap()[512..], &[expected; 512]);
@@ -703,7 +689,7 @@ fn rule_2_our_own_volume_reopens_as_before() {
     .unwrap();
     assert_eq!(first.reason, Reason::Continued);
     assert_eq!(first.marker.value.lease, 1);
-    assert_eq!(reopen(&cold, &mut bucket).0, Ok((Reason::Continued, None)));
+    assert_eq!(reopen(&cold, &mut bucket).0, Ok(Reason::Continued));
 }
 #[test]
 fn rule_5_a_confirmed_manifest_that_lost_to_the_fencing_gives_way_to_the_store() {
@@ -717,14 +703,14 @@ fn rule_5_a_confirmed_manifest_that_lost_to_the_fencing_gives_way_to_the_store()
         remote_by(&mut bucket, OLD, 1, 9, 2);
         let objects = bucket.data.clone();
         let (result, verified, cold) = reopen(&fs, &mut bucket);
-        assert_eq!(result, Ok((Reason::Restored, Some(0))));
+        assert_eq!(result, Ok(Reason::Restored));
         assert!(verified);
         assert_eq!(&cold.cold().data("db").unwrap()[512..], &[9; 512]);
         assert_eq!(bucket.data, objects, "de store onaangeroerd");
         // Ook als B daarna verder publiceerde.
         remote_by(&mut bucket, OLD, 2, 7, 2);
         let (result, _, cold) = reopen(&fs, &mut bucket);
-        assert_eq!(result, Ok((Reason::Restored, Some(0))));
+        assert_eq!(result, Ok(Reason::Restored));
         assert_eq!(&cold.cold().data("db").unwrap()[512..], &[7; 512]);
     }
 }
@@ -743,7 +729,7 @@ fn rule_5_an_interrupted_renewal_never_falls_back_past_another_writer() {
     remote_by(&mut bucket, OLD, 2, 9, 2);
     let objects = bucket.data.clone();
     let (result, verified, cold) = reopen(&fs, &mut bucket);
-    assert_eq!(result, Ok((Reason::Restored, Some(2))));
+    assert_eq!(result, Ok(Reason::Restored));
     assert!(verified);
     assert_eq!(&cold.cold().data("db").unwrap()[512..], &[9; 512]);
     assert_eq!(bucket.data, objects, "de store onaangeroerd");

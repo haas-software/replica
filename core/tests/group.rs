@@ -24,8 +24,8 @@
 //! 4. Restore on another node after a close; a mirror (a reader without a
 //!    lease) that restores fully.
 //! 5. Opening: a life that follows the previous one of its volume opens
-//!    without the store; a volume another writer passed is restored and the
-//!    dropped pages are reported.
+//!    without the store; a volume another writer passed is restored and
+//!    reported.
 //!
 //! SQLite's C runtime is process-global and the clock is a static: a [`Bed`]
 //! holds a lock, so the tests wait for each other.
@@ -102,10 +102,8 @@ impl Report for Lines {
     fn published(&self, file: &str) {
         self.0.borrow_mut().push(format!("published file={file}"));
     }
-    fn restored(&self, file: &str, dropped: u64) {
-        self.0
-            .borrow_mut()
-            .push(format!("restored file={file} dropped={dropped}"));
+    fn restored(&self, file: &str) {
+        self.0.borrow_mut().push(format!("restored file={file}"));
     }
 }
 
@@ -1263,8 +1261,8 @@ fn a_life_that_follows_the_previous_one_opens_without_the_store() {
     );
 }
 
-/// The store wins (rule 5): `settle` says so and changes nothing; `prepare`
-/// restores and reports how many local pages were dropped.
+/// The store wins (rule 5): `settle` says so, reports the local copy that
+/// goes and changes nothing; the host's restore then replaces it.
 #[test]
 fn a_volume_that_another_writer_passed_is_restored_and_reported() {
     let bed = Bed::new("wins");
@@ -1314,15 +1312,9 @@ fn a_volume_that_another_writer_passed_is_restored_and_reported() {
     let keys = bed.keys("replica/demo/");
     assert!(!group.settle("main.db", bed.local("a")).unwrap());
     assert!(!group.has("main.db"), "settle opens nothing, whoever wins");
-    // The local copy that goes is reported once here, and once by the restore.
+    // The local copy that goes is reported once here, and once by the open.
     let reported = lines.since(0);
-    assert_eq!(reported.len(), 1);
-    let dropped: u64 = reported[0]
-        .strip_prefix("restored file=main.db dropped=")
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(dropped > 0, "{reported:?}");
+    assert_eq!(reported, ["restored file=main.db"]);
     assert!(open(&group, &bed, "a", "main.db", &verify).unwrap());
     assert_eq!(lines.since(1), reported);
     assert_eq!(bed.keys("replica/demo/"), keys, "the open writes nothing");

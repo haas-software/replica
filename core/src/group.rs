@@ -105,11 +105,11 @@ pub trait Report {
     fn failed(&self, file: &str, step: &str, error: Error);
     /// Een capture van `file` is gepubliceerd.
     fn published(&self, file: &str);
-    /// Bij het openen won de store van de lokale kopie van `file`: hij is
-    /// hersteld en `dropped` lokale pagina's die nog niet gepubliceerd waren,
-    /// zijn vervallen. Standaard niets.
-    fn restored(&self, file: &str, dropped: u64) {
-        let _ = (file, dropped);
+    /// Bij het openen won de store van de lokale kopie van `file`
+    /// ([`Group::settle`]): zij vervalt zodra het herstel erin staat, met wat
+    /// zij had en de store niet. Standaard niets.
+    fn restored(&self, file: &str) {
+        let _ = file;
     }
 }
 /// Wat een job van één database terugbrengt naar de eigenaar.
@@ -356,9 +356,9 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
             .map_err(|e| self.failed(file, "prepare", e))?;
         match settled {
             crate::prepare::Settled::Local(_) => Ok(true),
-            crate::prepare::Settled::Restore { dropped } => {
-                if let Some(dropped) = dropped {
-                    self.report.restored(file, dropped);
+            crate::prepare::Settled::Restore { replaces } => {
+                if replaces {
+                    self.report.restored(file);
                 }
                 Ok(false)
             }

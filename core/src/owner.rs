@@ -169,9 +169,6 @@ pub struct Status {
     pub synced: Option<Time>,
     /// Laatste fout; transportfouten maken de generatie niet beschadigd.
     pub error: Option<Error>,
-    /// Bij het openen won de store van een lokale kopie: zoveel lokale
-    /// pagina's waren nog niet gepubliceerd en zijn vervallen.
-    pub dropped: Option<u64>,
 }
 /// De staat die eigenaar en VFS delen: de lokale marker en de tracking.
 pub struct State {
@@ -594,7 +591,6 @@ impl Replica {
             attempted: None,
             synced: None,
             error: None,
-            dropped: prepared.dropped,
         };
         // Een intentie van vóór de herstart: de pomp verstuurt haar opnieuw.
         let outstanding = prepared.intent.map(|intent| Publication {

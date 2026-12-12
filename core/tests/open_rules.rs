@@ -13,7 +13,7 @@
 //! 3. the tip is our pending manifest: acknowledge;
 //! 4. the store is empty, damaged, or behind us in our own generation: a new
 //!    snapshot from the local database;
-//! 5. otherwise the store wins: restore, and say how many pages were dropped.
+//! 5. otherwise the store wins: restore; the local copy goes.
 //!
 //! No outcome keeps a database closed, and what another writer confirmed in
 //! the store is never replaced.
@@ -268,7 +268,6 @@ fn restored<S: Store>(heap: &mut [u64], store: &mut S) -> String {
     )
     .unwrap();
     assert_eq!(r.status().reason, Reason::Restored);
-    assert_eq!(r.status().dropped, None, "an empty node drops nothing");
     drop(r);
     rows(heap, &fs)
 }
@@ -314,7 +313,6 @@ fn start<S: Store>(heap: &mut [u64], store: &mut S, lease: &mut MemBackend) -> (
     })
     .unwrap();
     assert_eq!(ra.status().reason, Reason::Bootstrap);
-    assert_eq!(ra.status().dropped, None);
     for (t, value) in [(1_000, "a1"), (2_000, "a2")] {
         insert(&ra, &mut fa, heap, value);
         assert!(sync_at(&mut ra, &mut fa, store, t).unwrap().published);
@@ -383,7 +381,6 @@ fn continuity(heap: &mut [u64]) {
         .unwrap()
         .expect("a complete local copy opens without the store");
     assert_eq!(ra.status().reason, Reason::Continued);
-    assert_eq!(ra.status().dropped, None);
     assert!(!ra.has_outstanding() && !ra.has_changes());
     assert_eq!(
         (
@@ -604,7 +601,6 @@ fn rule_2_the_tip_is_our_confirmed_manifest(heap: &mut [u64]) {
     })
     .unwrap();
     assert_eq!(ra.status().reason, Reason::Continued);
-    assert_eq!(ra.status().dropped, None);
     assert_eq!(bucket.puts.len(), puts, "the open writes nothing");
     assert_eq!(rows(heap, &fa), "a1,a2,a3");
     assert!(
@@ -656,7 +652,6 @@ fn rule_3_the_tip_is_our_pending_manifest(heap: &mut [u64]) {
     )
     .unwrap();
     assert_eq!(rb.status().reason, Reason::Restored);
-    assert_eq!(rb.status().dropped, None, "rule 1: there was nothing local");
     assert!(!rb.has_changes());
     rb.right().revoke();
     drop(rb);
@@ -672,7 +667,6 @@ fn rule_3_the_tip_is_our_pending_manifest(heap: &mut [u64]) {
     })
     .unwrap();
     assert_eq!(ra.status().reason, Reason::Continued);
-    assert_eq!(ra.status().dropped, None);
     assert_eq!(
         (
             ra.try_marker().unwrap().sequence,
@@ -747,7 +741,6 @@ fn rule_4_the_store_is_behind_empty_or_damaged(heap: &mut [u64]) {
         })
         .unwrap_or_else(|e| panic!("{case}: {e:?}"));
         assert_eq!(ra.status().reason, Reason::Repair, "{case}");
-        assert_eq!(ra.status().dropped, None, "{case}");
         assert!(
             !ra.try_marker().unwrap().complete && ra.has_changes(),
             "{case}"
@@ -770,8 +763,8 @@ fn rule_4_the_store_is_behind_empty_or_damaged(heap: &mut [u64]) {
     }
 }
 /// Rule 5: the store is ahead of our volume by another writer. The store
-/// wins: the volume is restored, our unpublished row is dropped and counted,
-/// and the other writer's commit is never replaced.
+/// wins: the volume is restored, our unpublished row is dropped, and the
+/// other writer's commit is never replaced.
 fn rule_5_the_store_wins(heap: &mut [u64]) {
     let mut bucket = Bucket::default();
     let mut lease = MemBackend::new();
@@ -792,11 +785,6 @@ fn rule_5_the_store_wins(heap: &mut [u64]) {
     )
     .unwrap();
     assert_eq!(ra.status().reason, Reason::Restored);
-    assert!(
-        ra.status().dropped.is_some_and(|n| n > 0),
-        "the dropped pages are counted: {:?}",
-        ra.status().dropped
-    );
     assert_eq!(bucket.data, objects, "the open writes nothing");
     assert_eq!(tip(&mut bucket), before, "b's sequence 3 stays the tip");
     assert_eq!(rows(heap, &fa), "a1,a2,b3");
@@ -818,7 +806,7 @@ fn rule_5_the_store_wins(heap: &mut [u64]) {
     assert_eq!(restored(heap, &mut bucket), "a1,a2,b3,a4");
 }
 /// `prepare::settle`: the rules without the restore. When the store wins it
-/// says how much would be dropped and changes nothing, neither locally nor in
+/// says that a local copy goes and changes nothing, neither locally nor in
 /// the store; for rule 2 the file goes on.
 fn settle_changes_nothing_when_the_store_wins(heap: &mut [u64]) {
     let mut bucket = Bucket::default();
@@ -830,15 +818,14 @@ fn settle_changes_nothing_when_the_store_wins(heap: &mut [u64]) {
     let objects = bucket.data.clone();
     let cfg = config();
     let options = Replica::options(&cfg, at(80_000));
-    let dropped = match prepare::settle(&mut fa, &mut bucket, &options).unwrap() {
-        Settled::Restore { dropped } => dropped.expect("a local copy goes"),
+    match prepare::settle(&mut fa, &mut bucket, &options).unwrap() {
+        Settled::Restore { replaces } => assert!(replaces, "a local copy goes"),
         Settled::Local(p) => panic!("goes on with {:?}", p.reason),
-    };
-    assert!(dropped > 0, "a3 was never published");
+    }
     assert_eq!(files(&fa), local, "not one local byte changed");
     assert_eq!(bucket.data, objects, "the store untouched");
     assert_eq!(rows(heap, &fa), "a1,a2,a3");
-    // The restore itself, later (in a job): the same count, the store's rows.
+    // The restore itself, later (in a job): the store's rows.
     let ra = Replica::prepare(
         &mut fa,
         &mut bucket,
@@ -849,7 +836,6 @@ fn settle_changes_nothing_when_the_store_wins(heap: &mut [u64]) {
     )
     .unwrap();
     assert_eq!(ra.status().reason, Reason::Restored);
-    assert_eq!(ra.status().dropped, Some(dropped));
     assert_eq!(rows(heap, &fa), "a1,a2,b3");
     // Rule 2: the file goes on.
     let mut bucket = Bucket::default();
@@ -863,7 +849,7 @@ fn settle_changes_nothing_when_the_store_wins(heap: &mut [u64]) {
     let objects = bucket.data.clone();
     let reason = match prepare::settle(&mut fa, &mut bucket, &options).unwrap() {
         Settled::Local(p) => p.reason,
-        Settled::Restore { dropped } => panic!("the store wins, {dropped:?} pages"),
+        Settled::Restore { replaces } => panic!("the store wins, replaces {replaces}"),
     };
     assert_eq!(reason, Reason::Continued);
     assert_eq!(bucket.data, objects);
@@ -949,7 +935,6 @@ fn a_restore_over_a_local_copy_is_crash_safe(heap: &mut [u64]) {
         };
         if let Some(r) = &life {
             assert_eq!(r.status().reason, Reason::Restored);
-            assert!(r.status().dropped.is_some_and(|n| n > 0));
             complete = true;
         } else {
             crashes += 1;
