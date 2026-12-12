@@ -64,6 +64,8 @@ pub struct Options<'a> {
     pub page_limit: u32,
     /// Betrouwbare UTC-bootklok.
     pub now: Time,
+    /// Expliciete migratie: lokale data zonder marker mag een bestaande replica overnemen.
+    pub adopt_local: bool,
 }
 /// Eén marker en trackingstaat voor de SQL-eigenaar; geen verborgen achtergrondtaken.
 pub struct Prepared {
@@ -399,8 +401,9 @@ fn judge<B: Storage, S: Store>(
         Some(local) if !found.interrupted => local,
         // Regel 1.
         _ => {
+            let adopt = found.exists && !found.interrupted && options.adopt_local;
             return match current {
-                Some(generation) => {
+                Some(generation) if !adopt => {
                     let tip = tip(store, options.namespace, generation)?;
                     Ok((Verdict::Restore { dropped: 0 }, found, Some(tip)))
                 }

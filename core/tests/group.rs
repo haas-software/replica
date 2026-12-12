@@ -1319,6 +1319,7 @@ fn a_mirror_restores_fully_every_time_it_opens() {
             path: Name::new("main.db").unwrap(),
             page_limit: 1 << 25,
             now: group::time_at(millis()).unwrap(),
+            adopt_local: false,
         };
         let puts = bed.faults.put_count();
         let restored = prepare::mirror(copy, reader, options, |b, n| verify(b, n)).unwrap();

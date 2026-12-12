@@ -124,6 +124,7 @@ fn a_pending_large_snapshot_or_increment_manifest_that_landed_is_acknowledged_at
                 path: Name::new("db").unwrap(),
                 page_limit: 8,
                 now: now(5),
+                adopt_local: false,
             },
             |_, _| panic!("our own manifest is not restored"),
         )
@@ -438,6 +439,7 @@ fn bounded_snapshot_segments_and_counter_failure_never_partially_advance_marker(
             path: Name::new("db").unwrap(),
             page_limit: 512,
             now: now(3),
+            adopt_local: false,
         },
         |_, _| panic!("our own snapshot is not restored"),
     )

@@ -26,13 +26,14 @@ fn at(n: i64) -> Time {
 fn destination() -> String {
     marker::destination("e", "b", "replica", "test").unwrap()
 }
-fn options(destination: &str, _: bool) -> Options<'_> {
+fn options(destination: &str, adopt_local: bool) -> Options<'_> {
     Options {
         namespace: NS,
         destination,
         path: Name::new("db").unwrap(),
         page_limit: 100,
         now: at(20),
+        adopt_local,
     }
 }
 fn header() -> [u8; 512] {
@@ -176,13 +177,25 @@ fn rule_1_nothing_local_bootstraps_only_when_the_store_has_no_current() {
     assert_eq!(&fs.cold().data("db").unwrap()[512..], &[2; 512]);
 }
 #[test]
-fn rule_1_a_local_file_without_marker_is_replaced() {
+fn rule_1_a_local_file_without_marker_is_replaced_unless_adopted() {
     // v3 gaf `Unproven` en bleef dicht; v4: zonder marker weet de lokale kopie
-    // niets van de store, dus de store wint. (De expliciete adoptie van een
-    // lokaal bestand is vervallen: geen host gebruikte haar.)
+    // niets van de store, dus de store wint. Alleen een expliciete adoptie
+    // (migratie) maakt van het lokale bestand de bron.
     let mut bucket = Bucket::default();
     remote(&mut bucket, OLD, 1, 2);
     let objects = bucket.data.clone();
+    let mut fs = Fs::default();
+    local::write(&mut fs, &Name::new("db").unwrap(), b"local truth").unwrap();
+    let prepared = prepare::reconcile(
+        &mut fs,
+        &mut bucket,
+        options(&destination(), true),
+        |_, _| panic!("adoptie herstelt niet"),
+    )
+    .unwrap();
+    assert_eq!(prepared.reason, Reason::Bootstrap);
+    assert_eq!(fs.data("db").unwrap(), b"local truth");
+    assert_eq!(bucket.data, objects);
     let mut fs = Fs::default();
     local::write(&mut fs, &Name::new("db").unwrap(), b"local truth").unwrap();
     let prepared = prepare::reconcile(

@@ -92,6 +92,8 @@ pub struct Config {
     pub retention: u64,
     /// Bewaarschema voor incrementen binnen één generatie.
     pub schedule: Schedule,
+    /// Expliciete toestemming voor lokale adoptie zonder bestaande marker.
+    pub adopt_local: bool,
 }
 impl Config {
     /// Standaardwaarden, met expliciet databasebudget en bestemming.
@@ -107,6 +109,7 @@ impl Config {
             generation: 7 * 86400,
             retention: 28 * 86400,
             schedule: Schedule::defaults()?,
+            adopt_local: false,
         };
         out.validate()?;
         Ok(out)
@@ -211,7 +214,7 @@ pub struct Replica {
     /// lease anders vast bij het sluiten (een host-app, 10-12-2026).
     empty: Option<u64>,
     /// Een snapshot die over meer rustmomenten gelezen wordt: zolang gaat elk
-    /// rustmoment ermee verder.
+    /// rustmoment ermee verder ([`Replica::is_reading`]).
     capturing: Option<Plan>,
 }
 /// Een onderhoudsbeurt als losse taak: alleen de store (en willekeur voor
@@ -582,6 +585,7 @@ impl Replica {
             path: config.path,
             page_limit: config.pages,
             now,
+            adopt_local: config.adopt_local,
         }
     }
     fn opened(config: Config, right: Right, prepared: prepare::Prepared) -> Self {
@@ -688,6 +692,12 @@ impl Replica {
     /// aan de beurt.
     pub fn is_due(&self, now: Time) -> bool {
         !self.pending && !self.maintaining && (self.capturing.is_some() || self.due(now))
+    }
+    /// Wordt er een snapshot gelezen die nog niet uit is? Dan gaf
+    /// [`Replica::capture`] `None` en gaat de volgende call verder. Een host
+    /// zonder SQL ernaast (een seeder) roept capture aan tot dit `false` is.
+    pub fn is_reading(&self) -> bool {
+        self.capturing.is_some()
     }
     /// Staat er een intentie te wachten op haar volgende poging (de vorige
     /// mislukte, of ze komt van vóór een herstart)?
