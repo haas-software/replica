@@ -579,12 +579,15 @@ fn result_of(m: &Marker) -> restore::Restored {
     }
 }
 /// Het slot van een herstel, op de eigenaar: wat [`Restoring::seal`]
-/// achterliet controleren (`verify` krijgt het complete scratchbestand), de
-/// kopie over de bestemming zetten, de marker, en de intentie weg. Daarna is
-/// het bestand lokaal en compleet, en opent [`open_local`] het.
+/// achterliet controleren (`verify` krijgt het complete scratchbestand), het
+/// met een rename op de plaats van de bestemming zetten
+/// ([`restore::Verified::install`]: lokaal wordt een herstel één keer
+/// geschreven), de marker, en de intentie weg. Daarna is het bestand lokaal
+/// en compleet, en opent [`open_local`] het.
 ///
-/// `false`: er ligt geen afgerond herstel; er is niets veranderd. Na een
-/// crash halverwege de kopie doet dezelfde call het opnieuw. Mislukt de
+/// `false`: er ligt geen afgerond herstel; er is niets veranderd. Na een fout
+/// voorbij de rename gaat dezelfde call verder bij de marker, zonder tweede
+/// controle: het gecontroleerde bestand is dan de bestemming. Mislukt de
 /// controle, dan blijft de bestemming zoals zij was.
 ///
 /// Alleen in het leven (onder de lease) dat het herstel begon: het zegel
@@ -604,7 +607,10 @@ pub fn install<B: Storage>(
     }
     let value = LocalMarker::load(b, scratch)?.value;
     let staged = restore::Staged::found(options.path, result_of(&value))?;
-    let installed = staged.verify(b, verify)?.install(b)?;
+    let installed = match staged.installed(b)? {
+        Ok(installed) => installed,
+        Err(staged) => staged.verify(b, verify)?.install(b)?,
+    };
     settle_marker(b, options, value)?;
     b.remove(sealed.cstr()?, true)?;
     installed.commit(b)?;

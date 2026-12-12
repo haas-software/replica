@@ -303,6 +303,23 @@ impl Storage for Vol {
         }
         if d.dead { Err(Error::IO) } else { Ok(()) }
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        let from = from.to_str().map_err(|_| Error::IO)?;
+        let to = to.to_str().map_err(|_| Error::IO)?;
+        let mut d = self.disk.borrow_mut();
+        d.tick()?;
+        if d.dead {
+            // De knip valt vóór de rename: beide namen blijven wat ze waren.
+            return Err(Error::IO);
+        }
+        let f = d
+            .files
+            .remove(from)
+            .filter(|f| !f.gone)
+            .ok_or(Error::CANNOT_OPEN)?;
+        d.files.insert(to.into(), f);
+        Ok(())
+    }
     fn exists(&mut self, name: &CStr) -> Result<bool> {
         let name = name.to_str().map_err(|_| Error::IO)?;
         let d = self.disk.borrow();

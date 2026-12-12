@@ -58,3 +58,10 @@ overflow-checks = true
 lto = true
 codegen-units = 1
 debug = true
+
+# TEMPORARY (rename, HopOS 3.2.7): `Client::rename` (OP_RENAME) from the local HopOS worktree,
+# branch `hopos-rename`. Once HopOS v3.2.7 is tagged and pushed: set the HopOS tags in
+# hopos/Cargo.toml and apps/*/Cargo.toml (and the README table) to v3.2.7 and remove this block.
+[patch."https://github.com/hop-os/HopOS.git"]
+applib = { path = "/Volumes/EasyFlorData/wt/hopos-rename/applib" }
+sync = { path = "/Volumes/EasyFlorData/wt/hopos-rename/sync" }

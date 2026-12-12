@@ -139,9 +139,19 @@ fn every_publication_fault_has_intent_or_an_intact_database() {
                 .verify(&mut fs, |_, _| Ok(()))
                 .unwrap();
             fs.fail = Some((fs.ops + step, after));
+            let staged = fs.events.len();
             let result = verified.publish(&mut fs, "generation");
             let mut cold = fs.cold();
             let target = [vec![1; 512], vec![2; 512], vec![3; 512]].concat();
+            // De installatie is een rename: ook onder de intentie is de
+            // bestemming de oude database of de herstelde, nooit een halve,
+            // en zij krijgt zelf geen enkele write.
+            let bytes = cold.data("db").unwrap();
+            assert!(
+                bytes == b"old database" || bytes == target,
+                "step={step} after={after}: een mengsel"
+            );
+            assert!(!fs.events.iter().skip(staged).any(|(name, _)| name == "db"));
             if cold.data("db.replica-restoring").is_some() {
                 // Prepare moet dit pad volgen vóór SQLite openen; dezelfde input mag opnieuw.
                 restore::stage(&mut cold, &mut bucket, &layout, None, dest, 100)

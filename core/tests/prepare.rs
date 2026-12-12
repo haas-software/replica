@@ -918,6 +918,116 @@ fn a_restore_in_steps_never_destroys_a_complete_local_file_before_the_copy_is_ch
     assert_eq!(opened.marker.value.generation, NEW);
     assert!(opened.tracking.pending().unwrap().is_empty());
 }
+/// De installatie is één rename: een herstel wordt lokaal één keer geschreven
+/// (de bestemming krijgt geen enkele write), en bij een fout op elke stap van
+/// `install` (ervoor en erna) is de bestemming na een stroomuitval de oude
+/// database of de herstelde, byte voor byte, nooit een mengsel. Onder de
+/// intentie telt zij niet als compleet; zonder is zij de oude kopie met haar
+/// marker of de herstelde met de hare. Dezelfde `install` nog eens, in
+/// hetzelfde leven, maakt het af; was de rename al gebeurd, dan zonder tweede
+/// controle.
+#[test]
+fn the_install_is_one_rename_and_every_fault_leaves_the_old_or_the_new_database() {
+    let dest = destination();
+    let (mut faults, mut resumed) = (0, 0);
+    for after in [false, true] {
+        for step in 1.. {
+            let mut bucket = Bucket::default();
+            remote(&mut bucket, NEW, 1, 7);
+            let mut fs = Fs::default();
+            let (mut marker, mut tracking) = local(&mut fs, true);
+            write(&mut fs, &mut marker, &mut tracking, 9);
+            let before = fs.cold();
+            let old = before.data("db").unwrap();
+            let mut restoring =
+                prepare::Restoring::begin(&mut fs, &mut bucket, &options(&dest, false))
+                    .unwrap()
+                    .unwrap();
+            while restoring.step(&mut fs, &mut bucket, 4).unwrap() {}
+            restoring.seal(&mut fs, &options(&dest, false)).unwrap();
+            let new = fs.data("db.replica-restore-data").unwrap().to_vec();
+            assert_ne!(old, new);
+            fs.events.clear();
+            fs.fail = Some((fs.ops + step, after));
+            let mut checks = 0;
+            let result = prepare::install(&mut fs, &options(&dest, false), |_, _| {
+                checks += 1;
+                Ok(())
+            });
+            fs.fail = None;
+            assert!(
+                !fs.events.iter().any(|(name, _)| name == "db"),
+                "the destination is renamed over, never written: {:?}",
+                fs.events
+            );
+            if result == Ok(true) {
+                let renames = fs.events.iter().filter(|e| e.1 == "rename").count();
+                assert_eq!((renames, checks), (1, 1));
+                assert!(step > 4, "the fault fell past the last step");
+                break;
+            }
+            faults += 1;
+            let what = format!("step {step}, after {after}");
+            // The power fails here.
+            let mut cold = fs.cold();
+            let db = cold.data("db").unwrap().to_vec();
+            let intent = cold.data("db.replica-restoring").is_some();
+            assert!(db == old || db == new, "{what}: a mix");
+            match prepare::open_local(&mut cold, options(&dest, false)).unwrap() {
+                None => assert!(intent, "{what}: only under the intent it needs the store"),
+                Some(opened) => {
+                    assert!(!intent, "{what}");
+                    let generation = if db == new { NEW } else { OLD };
+                    assert_eq!(opened.marker.value.generation, generation, "{what}");
+                }
+            }
+            // No power cut: the same call again, in the same life.
+            let renamed = fs.data("db.replica-restore-data").is_none();
+            let mut again = 0;
+            let done = prepare::install(&mut fs, &options(&dest, false), |_, _| {
+                again += 1;
+                Ok(())
+            })
+            .unwrap();
+            let mut cold = fs.cold();
+            if !done {
+                // The fault fell after the seal went. Under the intent the
+                // file comes from the store again; the intent's own removal
+                // that failed after it took effect left the restored file.
+                assert!(renamed, "{what}");
+                let intent = cold.data("db.replica-restoring").is_some();
+                let opened = prepare::open_local(&mut cold, options(&dest, false)).unwrap();
+                assert_eq!(opened.is_none(), intent, "{what}");
+                if let Some(opened) = opened {
+                    assert_eq!(opened.marker.value.generation, NEW, "{what}");
+                }
+                continue;
+            }
+            assert_eq!(
+                again,
+                usize::from(!renamed),
+                "{what}: checked before the rename"
+            );
+            resumed += usize::from(renamed);
+            for gone in [
+                "db.replica-restoring",
+                "db.replica-restore-data",
+                "db.replica-restore-data.replica",
+            ] {
+                assert!(cold.data(gone).is_none(), "{what}: {gone}");
+            }
+            assert_eq!(cold.data("db").unwrap(), new, "{what}");
+            let opened = prepare::open_local(&mut cold, options(&dest, false))
+                .unwrap()
+                .unwrap();
+            assert_eq!(opened.marker.value.generation, NEW, "{what}");
+        }
+    }
+    assert!(
+        faults > 10 && resumed > 2,
+        "{faults} faults, {resumed} resumed"
+    );
+}
 /// Een verzegelde scratchkopie van een leven dat vóór `install` stopte, hoort
 /// niet meer bij een bestand dat daarna lokaal verderging.
 #[test]

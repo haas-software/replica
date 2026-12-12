@@ -86,6 +86,10 @@ impl AsyncStorage for Parking<'_> {
         self.step().await;
         self.dir.remove(name, sync_directory)
     }
+    async fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        self.step().await;
+        self.dir.rename(from, to)
+    }
     async fn exists(&mut self, name: &CStr) -> Result<bool> {
         self.step().await;
         self.dir.exists(name)

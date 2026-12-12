@@ -236,8 +236,9 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    applies the rules without the restore and without opening, for a host
    that restores in steps (`prepare::Restoring`, then `prepare::install`, in
    the same life). A restore always goes to a scratch file beside the
-   database; the install checks it and copies it over (the storage contract
-   has no rename). After a takeover
+   database; the install checks it and renames it over the database
+   (`Storage::rename`: one step, also over a power cut, so a restore is
+   written once locally). After a takeover
    that does not follow, the local token stays as it was until the host calls
    `writer::settled(volume, &right)`, once every local file passed `prepare`
    or `settle`: a life that ends before that leaves the volume to be compared
@@ -338,7 +339,8 @@ and lease in a directory).
 All allocations for buffers and metadata are fallible and explicitly bounded.
 Snapshot page numbers are enumerated per segment; they need no vector for the
 whole database. The local spool must hold the captured data, and a restore
-also needs room for a complete scratch database.
+also needs room for a complete scratch database beside the one it replaces
+(the install is a rename, so not for a third copy).
 
 A capture holds the source exclusively during the full local copy. Restore
 and compaction fetch segments in concurrent rounds within `Store::parallel`

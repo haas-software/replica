@@ -641,6 +641,31 @@ impl<E: Environment> AsyncStorage for Files<'_, E> {
         }
         Ok(())
     }
+    async fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        if self.poisoned {
+            return Err(Error::IO);
+        }
+        let (a, b) = (from.to_bytes(), to.to_bytes());
+        let (from, to) = (self.path(a)?, self.path(b)?);
+        if self.files.iter().any(|f| {
+            let name = &f.name[..f.len];
+            f.open && (name == a || name == b)
+        }) {
+            return Err(Error { code: 5 });
+        }
+        // HopFS vervangt `to` in één stap van zijn boom (`OP_RENAME`); de
+        // barrière erna legt de naam vast. Zonder antwoord is niet bekend
+        // welke van de twee er staat: de opslag is dan vergiftigd, zoals bij
+        // elke call.
+        count(CALL_OTHER, 1);
+        self.sys
+            .rename(from.text()?, to.text()?)
+            .await
+            .map_err(|e| self.error(e))?;
+        count(CALL_SYNCS, 1);
+        self.sys.sync(to.text()?).await.map_err(|e| self.error(e))?;
+        Ok(())
+    }
     async fn exists(&mut self, name: &CStr) -> Result<bool> {
         if self.poisoned {
             return Err(Error::IO);

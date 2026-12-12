@@ -503,6 +503,16 @@ impl<B: Storage, M: CleanMarker<B>> Storage for Tracked<'_, B, M> {
         }
         self.storage.remove(name, dir)
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> replica_sqlite::Result {
+        // Zoals `remove`: de database van een lopende eigenaar wordt niet
+        // vervangen en niet weggehaald. Een herstel vervangt haar vóór SQLite
+        // haar opent, op de kale opslag ([`crate::prepare::install`]).
+        let path = self.tracking.path.cstr().map_err(sqlite_error)?;
+        if from == path || to == path {
+            return Err(replica_sqlite::Error::IO);
+        }
+        self.storage.rename(from, to)
+    }
     fn exists(&mut self, name: &CStr) -> replica_sqlite::Result<bool> {
         self.storage.exists(name)
     }

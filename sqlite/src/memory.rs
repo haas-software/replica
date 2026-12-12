@@ -175,6 +175,36 @@ impl<const N: usize> Storage for Memory<'_, N> {
         }
         Ok(())
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        let bytes = to.to_bytes();
+        if bytes.is_empty() || bytes.len() >= NAME_BYTES {
+            return Err(Error::CANNOT_OPEN);
+        }
+        let source = self
+            .slots
+            .iter()
+            .position(|s| s.matches(from))
+            .ok_or(Error::CANNOT_OPEN)?;
+        let target = self.slots.iter().position(|s| s.matches(to));
+        if target == Some(source) {
+            return Ok(());
+        }
+        let busy = |i: usize| self.slots.get(i).is_none_or(|s| s.open);
+        if busy(source) || target.is_some_and(busy) {
+            return Err(Error { code: 5 });
+        }
+        if let Some(old) = target.and_then(|i| self.slots.get_mut(i)) {
+            old.name_len = 0;
+            old.len = 0;
+        }
+        let slot = self.slots.get_mut(source).ok_or(Error::IO)?;
+        slot.name
+            .get_mut(..bytes.len())
+            .ok_or(Error::IO)?
+            .copy_from_slice(bytes);
+        slot.name_len = bytes.len();
+        Ok(())
+    }
     fn exists(&mut self, name: &CStr) -> Result<bool> {
         Ok(self.slots.iter().any(|s| s.matches(name)))
     }

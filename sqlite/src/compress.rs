@@ -2776,6 +2776,23 @@ impl<S: Storage> Storage for Compressed<S> {
         }
         Ok(())
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        // Zoals `remove`, voor beide namen: bij deze eigenaar niet open, en
+        // een andere eigenaar houdt zijn kaart van het oude bestand. Wie de
+        // naam hierna opent, leest de kop van het bestand dat er dan staat.
+        for name in [from.to_bytes(), to.to_bytes()] {
+            if self.slot_named(name).is_some() {
+                return Err(BUSY);
+            }
+            if let Ok(mut reg) = self.owner.maps.0.try_borrow_mut()
+                && let Some(i) = reg.find(name)
+                && let Some(Some(k)) = reg.cores.get_mut(i)
+            {
+                k.listed = false;
+            }
+        }
+        self.inner.rename(from, to)
+    }
     fn exists(&mut self, name: &CStr) -> Result<bool> {
         self.inner.exists(name)
     }

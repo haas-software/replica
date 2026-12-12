@@ -176,6 +176,10 @@ impl Storage for Power<'_> {
         self.change()?;
         self.fs.remove(name, dir)
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> replica_sqlite::Result {
+        self.change()?;
+        self.fs.rename(from, to)
+    }
     fn exists(&mut self, name: &CStr) -> replica_sqlite::Result<bool> {
         self.fs.exists(name)
     }

@@ -236,6 +236,9 @@ impl<B: Storage> Storage for Fault<'_, B> {
     fn remove(&mut self, n: &CStr, s: bool) -> Result {
         self.inner.remove(n, s)
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        self.inner.rename(from, to)
+    }
     fn exists(&mut self, n: &CStr) -> Result<bool> {
         self.inner.exists(n)
     }
@@ -285,6 +288,9 @@ impl<B: Storage> Storage for Progress<'_, B> {
     }
     fn remove(&mut self, n: &CStr, s: bool) -> Result {
         self.inner.remove(n, s)
+    }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        self.inner.rename(from, to)
     }
     fn exists(&mut self, n: &CStr) -> Result<bool> {
         self.inner.exists(n)

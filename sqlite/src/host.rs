@@ -2,7 +2,8 @@
 //!
 //! Dezelfde duurzaamheidsregels als HopFS: `sync` is `fsync` van het bestand
 //! (`File::sync_all`), en `remove(.., true)` maakt ook het verdwijnen van de
-//! naam duurzaam met een `fsync` van de map. Namen zijn canonieke relatieve
+//! naam duurzaam met een `fsync` van de map; `rename` is `rename(2)` met
+//! dezelfde `fsync` van de map. Namen zijn canonieke relatieve
 //! namen binnen de map: geen `..`, geen absolute paden, geen lege delen; een
 //! alias naar hetzelfde bestand bestaat dus niet. Eén eigenaar per map, zoals
 //! het [`Storage`]-contract eist: er is geen OS-locking.
@@ -186,6 +187,15 @@ impl Storage for Dir {
         }
         if sync_directory {
             self.sync_parent(&path)?;
+        }
+        Ok(())
+    }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        let (from, to) = (self.path(from)?, self.path(to)?);
+        fs::rename(&from, &to).map_err(|_| Error::IO)?;
+        self.sync_parent(&to)?;
+        if from.parent() != to.parent() {
+            self.sync_parent(&from)?;
         }
         Ok(())
     }

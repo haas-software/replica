@@ -511,6 +511,9 @@ impl<B: Storage> Storage for Vfs<'_, B> {
         }
         self.tracked(|t| t.remove(name, dir))
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> replica_sqlite::Result {
+        self.tracked(|t| t.rename(from, to))
+    }
     fn exists(&mut self, name: &CStr) -> replica_sqlite::Result<bool> {
         self.storage.exists(name)
     }

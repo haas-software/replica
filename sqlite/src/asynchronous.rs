@@ -28,6 +28,8 @@ pub trait AsyncStorage {
     fn size(&mut self, file: FileId) -> impl Future<Output = Result<u64>>;
     /// Bij sync_directory moet de naamverwijdering duurzaam bevestigd zijn.
     fn remove(&mut self, name: &CStr, sync_directory: bool) -> impl Future<Output = Result>;
+    /// [`Storage::rename`]: `to` in één stap vervangen, duurzaam bij terugkeer.
+    fn rename(&mut self, from: &CStr, to: &CStr) -> impl Future<Output = Result>;
     /// Bestaat de naam binnen het domein?
     fn exists(&mut self, name: &CStr) -> impl Future<Output = Result<bool>>;
     /// Vult de hele buffer; geen ongevulde entropie retourneren.
@@ -123,6 +125,11 @@ impl<I: AsyncStorage, W: Suspend> Storage for Bridge<'_, I, W> {
     fn remove(&mut self, name: &CStr, sync_directory: bool) -> Result {
         self.ready()?;
         let r = self.waiter.wait(self.io.remove(name, sync_directory));
+        self.finish(r)
+    }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        self.ready()?;
+        let r = self.waiter.wait(self.io.rename(from, to));
         self.finish(r)
     }
     fn exists(&mut self, name: &CStr) -> Result<bool> {

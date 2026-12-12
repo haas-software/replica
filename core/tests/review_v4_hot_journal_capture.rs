@@ -273,6 +273,10 @@ impl Storage for Dying<'_> {
         self.alive()?;
         self.fs.remove(name, dir)
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> replica_sqlite::Result {
+        self.alive()?;
+        self.fs.rename(from, to)
+    }
     fn exists(&mut self, name: &CStr) -> replica_sqlite::Result<bool> {
         self.fs.exists(name)
     }

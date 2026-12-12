@@ -129,6 +129,14 @@ impl Storage for Shared {
         self.volume.borrow_mut().remove(n.to_str().unwrap());
         Ok(())
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> replica_sqlite::Result {
+        let mut volume = self.volume.borrow_mut();
+        let data = volume
+            .remove(from.to_str().unwrap())
+            .ok_or(replica_sqlite::Error::CANNOT_OPEN)?;
+        volume.insert(to.to_str().unwrap().to_string(), data);
+        Ok(())
+    }
     fn exists(&mut self, n: &CStr) -> replica_sqlite::Result<bool> {
         Ok(self.volume.borrow().contains_key(n.to_str().unwrap()))
     }

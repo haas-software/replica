@@ -980,6 +980,57 @@ fn readers_see_the_committed_state_while_one_writes() {
     assert_eq!(maps.heap(), Heap::default());
 }
 
+/// Zoals replica-core's installatie van een herstel: het scratchbestand
+/// krijgt met een rename de naam van de database. Wie de naam daarna opent,
+/// leest het nieuwe bestand, ook als een andere eigenaar het oude nog open
+/// had (die houdt zijn kaart; een nieuwe opener krijgt een eigen kern).
+#[test]
+fn a_rename_over_a_container_gives_the_new_file_its_own_map() {
+    let d = disk(57);
+    let maps = Maps::new();
+    let page = 512;
+    let pol = Policy {
+        create: true,
+        page_size: page as u32,
+    };
+    let mut cs = Compressed::shared(Vol::new(&d), pol, &maps);
+    let (old, new) = (pages(300, page, 1), pages(900, page, 7));
+    for (name, data) in [(c"main.db", &old), (c"main.db.replica-restore-data", &new)] {
+        let id = cs.open(name, OpenFlags(6)).unwrap();
+        cs.write(id, 0, data).unwrap();
+        cs.truncate(id, data.len() as u64).unwrap();
+        cs.sync(id, 3).unwrap();
+        cs.close(id).unwrap();
+    }
+    let mut other = Compressed::shared(Vol::new(&d), pol, &maps);
+    let held = other.open(c"main.db", OpenFlags(2)).unwrap();
+    assert_eq!(read_all(&mut other, held), old);
+    // Open bij deze eigenaar: geen rename, en er verandert niets.
+    let mine = cs.open(c"main.db", OpenFlags(2)).unwrap();
+    assert!(
+        cs.rename(c"main.db.replica-restore-data", c"main.db")
+            .is_err()
+    );
+    cs.close(mine).unwrap();
+    assert_eq!(logical(&mut cs, c"main.db"), old);
+    cs.rename(c"main.db.replica-restore-data", c"main.db")
+        .unwrap();
+    assert!(!cs.exists(c"main.db.replica-restore-data").unwrap());
+    assert_eq!(logical(&mut cs, c"main.db"), new);
+    assert_eq!(
+        logical(
+            &mut Compressed::new(Vol::new(&d), Policy::compressed()),
+            c"main.db"
+        ),
+        new
+    );
+    other.close(held).unwrap();
+    assert_eq!(maps.heap(), Heap::default());
+    // Een bron die er niet is: een fout, en het doel blijft.
+    assert!(cs.rename(c"none", c"main.db").is_err());
+    assert_eq!(logical(&mut cs, c"main.db"), new);
+}
+
 #[test]
 fn a_restore_leaves_a_tight_map() {
     // Zoals replica-core's herstel: het hele bestand in één transactie in

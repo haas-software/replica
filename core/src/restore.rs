@@ -1,19 +1,21 @@
 //! Het ene herstel: de committed bytes in stappen naar een scratchbestand,
-//! dan verificatie, dan de kopie over de bestemming onder een duurzame
-//! intentie.
+//! dan verificatie, dan dat bestand met een rename op de plaats van de
+//! bestemming, onder een duurzame intentie.
 //!
 //! De pagina's gaan altijd naar scratch (`.replica-restore-data`); de
-//! bestemming verandert pas in [`Verified::install`], als de herstelde kopie
-//! compleet en gecontroleerd is. Een compleet lokaal bestand blijft tot dan
+//! bestemming verandert pas in [`Verified::install`], als het herstelde
+//! bestand compleet en gecontroleerd is. Een compleet lokaal bestand blijft tot dan
 //! staan, en een bestand dat er niet was, bestaat tot dan niet. Er is één
 //! weg, geen tweede voor "er stond toch niets".
 //!
-//! De installatie is een kopie onder de intentie (`.replica-restoring`),
-//! geen rename: het opslagcontract ([`Storage`]) en HopFS eronder kennen geen
-//! rename (de system-client van HopOS heeft lezen, schrijven, truncate, sync,
-//! stat, list en remove). Een herstel wordt lokaal dus twee keer geschreven;
-//! een crash halverwege de kopie laat de intentie staan en het scratchbestand
-//! met zijn zegel, zodat dezelfde installatie opnieuw kan.
+//! De installatie is een rename onder de intentie (`.replica-restoring`):
+//! [`Storage::rename`] vervangt de bestemming in één stap door het
+//! scratchbestand, ook over een stroomuitval heen. Een herstel wordt lokaal
+//! dus één keer geschreven, en de bestemming is op elk moment de oude
+//! database of de herstelde, nooit een halve. De intentie blijft nodig voor
+//! wat ernaast ligt: de oude marker en het oude journal gaan vóór de rename
+//! weg en de nieuwe marker komt erna; een crash daartussen laat de intentie
+//! staan, en het bestand telt dan niet als compleet.
 use crate::{
     Error, Result,
     coverage::Pages,
@@ -24,7 +26,7 @@ use crate::{
     time::Time,
 };
 use alloc::vec::Vec;
-use replica_sqlite::{FileId, OpenFlags, Storage};
+use replica_sqlite::Storage;
 /// De intentie naast de bestemming: zolang zij er staat, is de bestemming
 /// niet compleet.
 pub const INTENT: &str = ".replica-restoring";
@@ -262,8 +264,8 @@ impl Restore {
         })
     }
 }
-/// Wat van een vorige kopie op `destination` niet over de nieuwe pagina's
-/// heen mag: de marker (een crash vindt dan een database zonder marker, nooit
+/// Wat van een vorige kopie op `destination` niet naast de nieuwe pagina's
+/// mag liggen: de marker (een crash vindt dan een database zonder marker, nooit
 /// de oude marker op nieuwe pagina's) en het rollbackjournal (SQLite speelde
 /// het anders over de herstelde pagina's terug). Alleen onder de intentie.
 fn clear<B: Storage>(b: &mut B, destination: Name) -> Result {
@@ -283,7 +285,7 @@ pub struct Staged {
 }
 /// De verificatiecallback heeft de complete database goedgekeurd.
 pub struct Verified(Staged);
-/// De bestemming draagt de herstelde pagina's, nog onder de intentie.
+/// De bestemming is het herstelde bestand, nog onder de intentie.
 pub struct Installed(Staged);
 /// Haalt een heel herstelplan naar scratch, met een expliciet
 /// maximumpaginabudget: [`Restore`] in één call. De aanroeper is de
@@ -320,6 +322,22 @@ impl Staged {
     pub fn result(&self) -> Restored {
         self.result
     }
+    /// Kwam een eerdere [`Verified::install`] van ditzelfde herstel al voorbij
+    /// zijn rename (het scratchbestand is weg, de intentie staat)? Dan is de
+    /// bestemming het herstelde bestand, en gaat de aanroeper verder waar die
+    /// install bleef. Anders `Err(self)`: nog te controleren en te
+    /// installeren.
+    pub fn installed<B: Storage>(self, b: &mut B) -> Result<core::result::Result<Installed, Self>> {
+        if b.exists(self.scratch.cstr()?)? {
+            return Ok(Err(self));
+        }
+        if !b.exists(self.destination.suffix(INTENT)?.cstr()?)?
+            || !b.exists(self.destination.cstr()?)?
+        {
+            return Err(Error::State);
+        }
+        Ok(Ok(Installed(self)))
+    }
     /// Laat bijvoorbeeld SQLite's integrity_check lopen, vóór de bestaande DB wordt aangeraakt.
     pub fn verify<B: Storage>(
         self,
@@ -331,15 +349,16 @@ impl Staged {
     }
 }
 impl Verified {
-    /// De herstelde pagina's op de bestemming: uit scratch erheen gekopieerd,
-    /// onder de intentie, na het weghalen van de oude marker en het journal.
-    /// Bij elke fout hierna blijft de intentie staan: het bestand telt niet
-    /// als compleet tot [`Installed::commit`].
+    /// Het scratchbestand wordt de bestemming: één rename onder de intentie,
+    /// na het weghalen van de oude marker en het journal. De bestemming is
+    /// daarvoor de oude database en daarna de herstelde, ook na een
+    /// stroomuitval. Bij elke fout hierna blijft de intentie staan: het
+    /// bestand telt niet als compleet tot [`Installed::commit`].
     pub fn install<B: Storage>(self, b: &mut B) -> Result<Installed> {
         let s = self.0;
         local::write(b, &s.destination.suffix(INTENT)?, b"restore")?;
         clear(b, s.destination)?;
-        copy(b, &s.scratch, &s.destination, s.result.size)?;
+        b.rename(s.scratch.cstr()?, s.destination.cstr()?)?;
         Ok(Installed(s))
     }
     /// [`Verified::install`] en [`Installed::commit`] achter elkaar, voor een
@@ -362,61 +381,6 @@ impl Installed {
     pub fn commit<B: Storage>(self, b: &mut B) -> Result<Restored> {
         let s = self.0;
         b.remove(s.destination.suffix(INTENT)?.cstr()?, true)?;
-        // De bestemming is al bevestigd; cleanup verandert de commit niet.
-        let _ = b.remove(s.scratch.cstr()?, true);
         Ok(s.result)
     }
-}
-struct Pair<'a, B: Storage> {
-    storage: &'a mut B,
-    source: Option<FileId>,
-    destination: Option<FileId>,
-}
-impl<B: Storage> Drop for Pair<'_, B> {
-    fn drop(&mut self) {
-        if let Some(id) = self.source.take() {
-            let _ = self.storage.close(id);
-        }
-        if let Some(id) = self.destination.take() {
-            let _ = self.storage.close(id);
-        }
-    }
-}
-fn copy<B: Storage>(storage: &mut B, source: &Name, destination: &Name, size: u64) -> Result {
-    let mut bytes = Vec::new();
-    reserve(&mut bytes, 64 << 10)?;
-    bytes.resize(64 << 10, 0);
-    let source = storage.open(source.cstr()?, OpenFlags(2))?;
-    let mut pair = Pair {
-        storage,
-        source: Some(source),
-        destination: None,
-    };
-    let destination = pair.storage.open(destination.cstr()?, OpenFlags(6))?;
-    pair.destination = Some(destination);
-    let mut offset = 0;
-    while offset < size {
-        let n = (size - offset).min(bytes.len() as u64) as usize;
-        let mut read = 0;
-        while read < n {
-            let got = pair
-                .storage
-                .read(source, offset + read as u64, &mut bytes[read..n])?;
-            if got == 0 || got > n - read {
-                return Err(Error::Corrupt);
-            }
-            read += got;
-        }
-        pair.storage.write(destination, offset, &bytes[..n])?;
-        offset += n as u64;
-        pair.storage.cooperate()?;
-    }
-    pair.storage.truncate(destination, size)?;
-    pair.storage.sync(destination, 3)?;
-    // Close-fouten komen terug vóór de intent verwijderd kan worden.
-    pair.destination = None;
-    pair.storage.close(destination)?;
-    pair.source = None;
-    pair.storage.close(source)?;
-    Ok(())
 }

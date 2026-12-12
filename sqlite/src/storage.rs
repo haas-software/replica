@@ -32,7 +32,8 @@ impl OpenFlags {
 ///
 /// `sync` moet alle voorafgaande writes duurzaam maken als deze backend duurzame
 /// opslag belooft. `remove(..., true)` maakt ook het verdwijnen van de naam
-/// duurzaam. Een RAM-backend belooft uitsluitend behoud tijdens zijn levensduur.
+/// duurzaam. `rename` vervangt een bestand in één stap, ook over een
+/// stroomuitval heen. Een RAM-backend belooft uitsluitend behoud tijdens zijn levensduur.
 /// Een async HopOS-client hoort niet via een geneste executor in dit contract.
 /// De eigenaar heeft exclusieve toegang tot het hele opslagdomein: er is geen
 /// OS-locking voor schrijvers buiten deze runtime. Padnamen zijn canonieke namen
@@ -58,6 +59,13 @@ pub trait Storage {
     fn size(&mut self, file: FileId) -> Result<u64>;
     /// Verwijdert de naam; `sync_directory` vraagt een duurzame naamwijziging.
     fn remove(&mut self, name: &CStr, sync_directory: bool) -> Result;
+    /// Geeft `from` de naam `to`, in één stap: een bestaand `to` wordt
+    /// vervangen. Na een stroomuitval staat er het oude `to` of het nieuwe,
+    /// nooit geen van beide en nooit een mengsel. Bij terugkeer is de nieuwe
+    /// naam duurzaam, met wat van `from` gesynct was: de aanroeper synct
+    /// `from` vooraf. Geen van beide namen is open; een `from` dat niet
+    /// bestaat is een fout.
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result;
     /// Onderzoekt uitsluitend het eigen opslagdomein.
     fn exists(&mut self, name: &CStr) -> Result<bool>;
     /// Vult alle bytes met entropie; een fout mag geen ongevulde bytes publiceren.

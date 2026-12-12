@@ -320,6 +320,31 @@ impl Storage for Fs {
         }
         Self::finish(fail)
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        let (from, to) = (from.to_str().unwrap(), to.to_str().unwrap());
+        let fail = self.begin(from, "rename")?;
+        let i = self
+            .files
+            .iter()
+            .position(|e| e.name == from)
+            .ok_or(Error::CANNOT_OPEN)?;
+        let old = self.files.iter().position(|e| e.name == to);
+        if self.files[i].open || old.is_some_and(|o| self.files[o].open) {
+            return Err(Error { code: 5 });
+        }
+        if let Some(o) = old {
+            self.files[o].name.clear();
+            self.files[o].data.clear();
+        }
+        self.files[i].name = to.into();
+        // One step, also over a power cut: the name `to` holds what was
+        // synced of `from`, the name `from` is gone.
+        match self.stable.remove(from) {
+            Some(synced) => self.stable.insert(to.into(), synced),
+            None => self.stable.remove(to),
+        };
+        Self::finish(fail)
+    }
     fn exists(&mut self, name: &CStr) -> Result<bool> {
         Ok(self.files.iter().any(|e| e.name == name.to_str().unwrap()))
     }

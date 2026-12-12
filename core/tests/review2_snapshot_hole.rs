@@ -72,6 +72,9 @@ impl Storage for Slow<'_> {
     fn remove(&mut self, name: &CStr, dir: bool) -> replica_sqlite::Result {
         self.0.remove(name, dir)
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> replica_sqlite::Result {
+        self.0.rename(from, to)
+    }
     fn exists(&mut self, name: &CStr) -> replica_sqlite::Result<bool> {
         self.0.exists(name)
     }

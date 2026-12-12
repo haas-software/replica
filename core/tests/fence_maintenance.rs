@@ -147,6 +147,9 @@ fn a_maintenance_round_stops_deleting_once_the_lease_is_gone() {
         fn remove(&mut self, n: &std::ffi::CStr, d: bool) -> replica_sqlite::Result {
             self.0.remove(n, d)
         }
+        fn rename(&mut self, from: &std::ffi::CStr, to: &std::ffi::CStr) -> replica_sqlite::Result {
+            self.0.rename(from, to)
+        }
         fn exists(&mut self, n: &std::ffi::CStr) -> replica_sqlite::Result<bool> {
             self.0.exists(n)
         }

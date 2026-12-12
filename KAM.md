@@ -95,8 +95,9 @@ Replica does this, concretely:
   opens locally without a store call. Otherwise each local file is compared
   with the store once, and no outcome keeps a database closed.
 - **Restore.** One implementation and one mode: always to a scratch file,
-  mandatory verification by the host (`PRAGMA integrity_check`), then the
-  copy over the destination under a durable intent. Steppable, so a host
+  mandatory verification by the host (`PRAGMA integrity_check`), then one
+  rename of that file over the destination under a durable intent: a
+  restore is written once locally. Steppable, so a host
   runs it as a job; the install is in the same life as the steps.
 - **Compaction and retention.** A separate job on the pump's lane, at most
   once a minute, fenced by a lease read before every series of DELETEs.
@@ -114,7 +115,7 @@ host runs the lease task, the pump and the rest moments.
 |---|---|---|---|
 | core: lease (`writer`) | Hop lease with CAS; one lease task; `Phase` in the `Right`; token raised on every claim; the local token (`take_over`, `settled`) | write window 2/3 of the TTL on a monotonic clock; an unanswered store is `Unconfirmed`, not lost; on revoke one last conditional write with `expires_at = now`, only when the data lane is idle | delete, release, token reset, adopt, regain, reclaim, shared renewal, a second claimer, `ReadOnly` storage (a reader's host has its own) |
 | core: publish (`owner`, `replication`, `capture`, `tracking`) | capture, send, acknowledge; the durable intent; the right before every PUT; `put_new` on fixed keys; dirty tracking durable before the database sync; `Tracker` (haasbase) | sequential uploads; the whole dirty superset after a capture; an interrupted snapshot starts fresh; a snapshot read in steps follows a database that grows and is not published with a hole; no capture next to a hot journal | uncertain-manifest resolve, snapshot-upload resume, the three-step publish on the owner, the inline path, inline maintenance, the shadow (off-owner capture), the publish without a right (`Batch::capture`, `Batch::publish`, `Capture::read`), `Marker::repair_from` |
-| core: open and restore (`prepare`, `restore`) | `open_local` for a following life; five rules otherwise; one steppable restore with host verification, always to scratch; the marker removed before the first restored page; a chain that ends at a raw manifest with a lower token than its predecessor and no later time; `adopt_local` (seeder, Spin) | `open_local` never creates a file; the store wins over unpublished local pages and says so; `settle` for a host that restores in steps; the install is a copy, not a rename | `Unproven`, `ForeignAhead`, any outcome that keeps a database closed, a second restore implementation, a second restore mode (straight into the destination), the count of dropped pages, a restore installed in a later life |
+| core: open and restore (`prepare`, `restore`) | `open_local` for a following life; five rules otherwise; one steppable restore with host verification, always to scratch; the marker removed before the first restored page; a chain that ends at a raw manifest with a lower token than its predecessor and no later time; `adopt_local` (seeder, Spin) | `open_local` never creates a file; the store wins over unpublished local pages and says so; `settle` for a host that restores in steps; the install is one rename (`Storage::rename`), no copy | `Unproven`, `ForeignAhead`, any outcome that keeps a database closed, a second restore implementation, a second restore mode (straight into the destination), the count of dropped pages, a restore installed in a later life |
 | core: maintenance (`maintenance`, `compact`) | compaction windows, retention schedule, generation cleanup, bounded deletes, the lease read before deletes, `current` moved back by the holder | at most once a minute; a late `current` of a dead writer is repaired here, not prevented | `current` with `If-Match`, maintenance inside a publish |
 | core: group, lanes, publications | several databases under one lease; per database its own interval and backoff; `flush` says what is not published; capture numbers; `Publications::hold` (the server's year drill) | not atomic across databases; `flush` waits 1.5 s at most | `keep_lease`, `adopt`, `standing`, a registry lease beside the writer lease, `Group::prepare` (the host opens with `settle` / `open_local` / `create`) |
 | core: reader | `prepare::mirror`: full restore at open (undecided, see below) | never follows | incremental `follow` |
@@ -255,8 +256,9 @@ The five rules of `prepare::reconcile`, in an open job or a year job:
 5. otherwise the store wins: restore, and say that the local copy goes.
 
 One restore, one mode: `restore::Restore` (begin, step, finish) always
-writes a scratch file; `verify`, then `install` copies it over the
-destination under a durable intent. `prepare::Restoring` (begin, step, seal)
+writes a scratch file; `verify`, then `install` renames it over the
+destination under a durable intent (`Storage::rename`: after a power cut the
+destination is the old database or the restored one, never a mix). `prepare::Restoring` (begin, step, seal)
 and `prepare::install` are the same with the marker, for a host that
 restores in steps; `restore::stage` is the steps in one call (mirror,
 archive). Fault injection at every local change. A crash gives a new restore
@@ -274,11 +276,13 @@ replica, by explicit configuration (the server's seeder, Spin).
 - Rule 5 drops local pages that were never published. That is the accepted
   loss, logged in one line (`Settled::Restore`, `Report::restored`); they
   are not counted.
-- **The install is a copy, not a rename.** The storage contract and HopFS
-  below it have no rename (the HopOS system client has read, write,
-  truncate, sync, stat, list and remove), so a restore is written twice
-  locally, also on an empty node. A rename (file and directory synced) would
-  replace the copy the day HopFS has one; nothing else changes.
+- **The install is a rename, not a copy.** `Storage::rename(from, to)`
+  replaces `to` in one step and is durable on return (host: `rename(2)` and
+  an `fsync` of the directory; HopFS: `OP_RENAME` and a sync, HopOS 3.2.7).
+  It protects guarantee 2 on the local side: a restore never leaves half a
+  database, and a 32 GB tenant is written once, not twice. The intent stays
+  for what lies beside the file: the old marker and journal go before the
+  rename, the new marker comes after it. There is no copy path left.
 - **A restore is installed in the life that began it.** Its seal carries the
   tip of that moment. A host does not keep a fetched file across a close of
   the domain: the next life begins the restore again (`Restoring::begin`
@@ -424,8 +428,13 @@ What v4 removed, one line each:
 
 ## Pending in code
 
-Nothing: the code on `lean-v4-fix2` (12-12-2026, after the second review) is
-the scope above. What the two review rounds landed:
+One pin: `Storage::rename` on HopOS needs HopOS 3.2.7 (`OP_RENAME`). Until
+that tag exists, the workspace `Cargo.toml` patches `applib` and `sync` to a
+local HopOS worktree (marked TEMPORARY) and the pins still read v3.2.6. A
+release waits for the tag.
+
+Otherwise nothing: the code on `lean-v4-fix2` (12-12-2026, after the second
+review) is the scope above. What the two review rounds landed:
 
 - the monotonic write deadline (`Storage::monotonic_millis`; the wall clock
   only for `expires_at`, and it never runs back for the lease); the token
@@ -439,7 +448,7 @@ the scope above. What the two review rounds landed:
 - one steppable restore, always to scratch: `restore::Restore` under
   `prepare::Restoring` (begin, step, seal) and `prepare::install`; nothing
   at the destination changes before the restored copy is complete and
-  verified;
+  verified, and then one rename installs it (`Storage::rename`, 12-12-2026);
 - the generation lever: the generation stays 7 d and the snapshot is read in
   steps over rest moments (`owner::STEP_MS`), pages written meanwhile are
   read again as later parts of the same manifest, the first pass follows a

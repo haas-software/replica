@@ -123,6 +123,9 @@ impl Storage for DynStorage<'_> {
     fn remove(&mut self, name: &CStr, sync_directory: bool) -> replica_sqlite::Result {
         self.0.remove(name, sync_directory)
     }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> replica_sqlite::Result {
+        self.0.rename(from, to)
+    }
     fn exists(&mut self, name: &CStr) -> replica_sqlite::Result<bool> {
         self.0.exists(name)
     }

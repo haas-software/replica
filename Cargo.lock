@@ -4,8 +4,7 @@ version = 4
 
 [[package]]
 name = "abi"
-version = "3.2.6"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.6#d6f22872f547d071b88504cf2ee78677acf8f652"
+version = "3.2.7"
 dependencies = [
  "bounded",
  "dev",
@@ -14,8 +13,7 @@ dependencies = [
 
 [[package]]
 name = "applib"
-version = "3.2.6"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.6#d6f22872f547d071b88504cf2ee78677acf8f652"
+version = "3.2.7"
 dependencies = [
  "abi",
  "bounded",
@@ -30,13 +28,11 @@ dependencies = [
 
 [[package]]
 name = "bounded"
-version = "3.2.6"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.6#d6f22872f547d071b88504cf2ee78677acf8f652"
+version = "3.2.7"
 
 [[package]]
 name = "dev"
-version = "3.2.6"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.6#d6f22872f547d071b88504cf2ee78677acf8f652"
+version = "3.2.7"
 
 [[package]]
 name = "discovery"
@@ -48,8 +44,7 @@ dependencies = [
 
 [[package]]
 name = "executor"
-version = "3.2.6"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.6#d6f22872f547d071b88504cf2ee78677acf8f652"
+version = "3.2.7"
 dependencies = [
  "dev",
  "sync",
@@ -57,8 +52,7 @@ dependencies = [
 
 [[package]]
 name = "heap"
-version = "3.2.6"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.6#d6f22872f547d071b88504cf2ee78677acf8f652"
+version = "3.2.7"
 
 [[package]]
 name = "leancrypto"
@@ -111,8 +105,7 @@ dependencies = [
 
 [[package]]
 name = "netdev"
-version = "3.2.6"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.6#d6f22872f547d071b88504cf2ee78677acf8f652"
+version = "3.2.7"
 dependencies = [
  "sync",
 ]
@@ -189,8 +182,7 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "3.2.6"
-source = "git+https://github.com/hop-os/HopOS.git?tag=v3.2.6#d6f22872f547d071b88504cf2ee78677acf8f652"
+version = "3.2.7"
 dependencies = [
  "bounded",
 ]

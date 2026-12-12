@@ -2,7 +2,11 @@
 //! engine (`Engine::open_with`), elk met hun eigen map. Eén test per binary:
 //! de C-runtime is procesglobaal.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use replica_sqlite::{Connection, Engine, Storage, Value, host::Dir};
+use replica_sqlite::{
+    Connection, Engine, OpenFlags, Storage, Value,
+    host::Dir,
+    memory::{Memory, Slot},
+};
 use std::{ffi::CStr, path::PathBuf};
 
 fn scratch(name: &str) -> PathBuf {
@@ -98,4 +102,41 @@ fn connections_on_their_own_directories_share_one_engine() {
     drop(y);
     drop(engine);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `Storage::rename` vervangt een bestand in één stap: op de host (`rename(2)`,
+/// de map gesynct) en in RAM. Zonder engine: alleen de opslag.
+#[test]
+fn rename_replaces_a_file_in_one_step() {
+    fn check<B: Storage>(b: &mut B) {
+        for (name, bytes) in [(c"db", &b"old"[..]), (c"db.scratch", b"restored")] {
+            let id = b.open(name, OpenFlags(6)).unwrap();
+            b.write(id, 0, bytes).unwrap();
+            b.sync(id, 3).unwrap();
+            b.close(id).unwrap();
+        }
+        assert!(b.rename(c"none", c"db").is_err(), "no source");
+        b.rename(c"db.scratch", c"db").unwrap();
+        assert!(!b.exists(c"db.scratch").unwrap());
+        let id = b.open(c"db", OpenFlags(2)).unwrap();
+        let mut got = [0_u8; 16];
+        assert_eq!(b.size(id).unwrap(), 8);
+        assert_eq!(b.read(id, 0, &mut got).unwrap(), 8);
+        assert_eq!(&got[..8], b"restored");
+        b.close(id).unwrap();
+        // Een nieuwe naam, zonder iets te vervangen.
+        b.rename(c"db", c"moved").unwrap();
+        assert!(b.exists(c"moved").unwrap() && !b.exists(c"db").unwrap());
+    }
+    let root = scratch("rename");
+    check(&mut Dir::new(&root).unwrap());
+    assert_eq!(std::fs::read(root.join("moved")).unwrap(), b"restored");
+    std::fs::remove_dir_all(&root).unwrap();
+    let (mut a, mut b) = ([0_u8; 64], [0_u8; 64]);
+    let mut memory = Memory::new([Slot::new(&mut a), Slot::new(&mut b)], 0, 1);
+    check(&mut memory);
+    // In RAM is een open bestand bezet.
+    let id = memory.open(c"moved", OpenFlags(2)).unwrap();
+    assert!(memory.rename(c"moved", c"db").is_err());
+    memory.close(id).unwrap();
 }

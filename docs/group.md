@@ -110,8 +110,10 @@ die de claim in de store aantrof, dus niemand anders had de lease.
 (`false`: de store wint, niets is veranderd): de host herstelt zelf in
 stappen (`prepare::Restoring`, daarna `prepare::install`, in hetzelfde
 leven) en opent met `Group::open_local`. Een herstel gaat altijd naar een
-scratchbestand; `install` controleert het en kopieert het over het bestand,
-na het weghalen van de marker van de oude kopie: een crash erna geeft een
+scratchbestand; `install` controleert het en zet het met één rename op de
+plaats van het bestand (`Storage::rename`: het bestand is op elk moment het
+oude of het herstelde, en een herstel wordt lokaal één keer geschreven), na
+het weghalen van de marker van de oude kopie: een crash erna geeft een
 nieuw herstel of een nieuwe snapshot, nooit de oude marker op nieuwe pagina's.
 Sluit het domein vóór `install`, dan begint het volgende leven het herstel
 opnieuw: een host bewaart geen herstel over een sluiting heen.
