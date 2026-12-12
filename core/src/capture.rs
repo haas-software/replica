@@ -1,7 +1,7 @@
 //! Begrensde lokale spool: database-eigendom vrijgeven vóór de netwerkupload.
 use crate::{
     Error, Result,
-    coverage::growth_gap,
+    coverage::{Pages, growth_gap},
     hash,
     local::{File, Name},
     manifest::{MAX_PARTS, Part},
@@ -202,6 +202,14 @@ pub fn has_journal<B: replica_sqlite::Storage>(b: &mut B, path: Name) -> Result<
 /// grootte van het einde. De laatste stap leest in één rustmoment alles wat
 /// nog over was: het beeld is precies de database van dat moment.
 ///
+/// Groeit de database intussen, dan volgt de eerste lezing het einde
+/// (`count` stijgt mee): SQLite schrijft niet elke pagina die het toevoegt
+/// (een pagina die in dezelfde transactie vrijkomt, blijft een gat van
+/// nullen), dus de tracking kent niet elke nieuwe pagina. [`Plan::finish`]
+/// weigert een snapshot die niet elke pagina tot het einde las
+/// ([`Error::Gap`]): zo'n herstelpunt kan geen node terugzetten (12-12-2026,
+/// tweede review van v4).
+///
 /// GEMETEN 12-12-2026 (M4 Pro, 3 GiB, 4 KiB-pagina's): een hele snapshot in
 /// één rustmoment hield de eigenaar 9,0 s vast, gecomprimeerd 19,6 s. In
 /// stappen: 768 segmenten van 4 MiB, gecomprimeerd gemiddeld 42 ms per stap
@@ -222,8 +230,10 @@ pub struct Plan {
     compress: bool,
     limit: u32,
     /// Een snapshot leest `1..=count`, een increment `pages`; `next` is hoe
-    /// ver de eerste lezing is.
+    /// ver de eerste lezing is. `count` volgt een database die groeit.
     count: u32,
+    /// De pagina's die een snapshot las, voor de controle in [`Plan::finish`].
+    read: Pages,
     pages: Vec<u32>,
     next: usize,
     /// Pagina's die na hun lezing opnieuw geschreven zijn en nog eens moeten.
@@ -336,6 +346,7 @@ impl Plan {
             compress,
             limit: tracking.page_limit(),
             count: count as u32,
+            read: Pages::new(tracking.page_limit()),
             pages,
             next: 0,
             again: Vec::new(),
@@ -359,11 +370,7 @@ impl Plan {
     /// hashen, naar de spool. `false` als die lezing klaar is; dan volgt
     /// [`Plan::catch_up`] (of, in hetzelfde rustmoment, [`Plan::finish`]).
     pub fn step<B: replica_sqlite::Storage>(&mut self, b: &mut B) -> Result<bool> {
-        let total = if self.snapshot {
-            self.count as usize
-        } else {
-            self.pages.len()
-        };
+        let total = self.total();
         if self.next >= total {
             return Ok(false);
         }
@@ -375,14 +382,24 @@ impl Plan {
         };
         self.next = through;
         self.segment(b, numbers)?;
-        Ok(self.next < total)
+        // De database kan intussen gegroeid zijn: dan is er meer te lezen.
+        Ok(self.next < self.total())
+    }
+    /// Hoeveel de eerste lezing omvat.
+    fn total(&self) -> usize {
+        if self.snapshot {
+            self.count as usize
+        } else {
+            self.pages.len()
+        }
     }
     /// Na de eerste lezing van een beeld over meer rustmomenten: leest de
     /// pagina's die sinds hun lezing opnieuw geschreven zijn (de tracking
     /// weet welke, sinds [`Tracking::captured`]). `true`: dat was alles, in
     /// dit ene rustmoment, en het beeld is de database van nu. `false`: het
-    /// waren er meer dan één segment; dit las er één van, de rest en wat
-    /// intussen bijkomt volgt het volgende rustmoment.
+    /// waren er meer dan één segment (dit las er één van; de rest en wat
+    /// intussen bijkomt volgt het volgende rustmoment), of de database is
+    /// gegroeid en de eerste lezing gaat eerst verder ([`Plan::step`]).
     pub fn catch_up<B: replica_sqlite::Storage>(
         &mut self,
         b: &mut B,
@@ -400,6 +417,7 @@ impl Plan {
             .drain(..self.again.len().min(self.per_segment))
             .collect();
         self.segment(b, numbers)?;
+        let last = last && self.next >= self.total();
         if last {
             self.revision = tracking.revision();
         }
@@ -420,7 +438,12 @@ impl Plan {
         self.size = size;
         self.min_size = self.min_size.min(size);
         self.counter = counter;
-        numbers.retain(|&page| u64::from(page) <= size / u64::from(page_size));
+        let pages = size / u64::from(page_size);
+        if self.snapshot {
+            // `header` hield het aantal al binnen de limiet (een `u32`).
+            self.count = self.count.max(pages as u32);
+        }
+        numbers.retain(|&page| u64::from(page) <= pages);
         if numbers.is_empty() && !self.chunks.is_empty() {
             return Ok(());
         }
@@ -448,6 +471,11 @@ impl Plan {
         let t1 = millis(b);
         if let Some(&last) = numbers.last() {
             self.witness = Some((last, hash(&data[data.len() - page_size as usize..])));
+        }
+        if self.snapshot {
+            for &page in &numbers {
+                self.read.add(page)?;
+            }
         }
         let mut records = Vec::new();
         reserve(&mut records, numbers.len())?;
@@ -479,13 +507,13 @@ impl Plan {
     }
     /// Het beeld is gelezen: de capture.
     pub fn finish<B: replica_sqlite::Storage>(mut self, b: &mut B) -> Result<Capture> {
-        let total = if self.snapshot {
-            self.count as usize
-        } else {
-            self.pages.len()
-        };
-        if self.next < total || !self.again.is_empty() {
+        if self.next < self.total() || !self.again.is_empty() {
             return Err(Error::State);
+        }
+        // Wat een herstel zou weigeren (`restore::Restore::finish`), wordt
+        // niet gepubliceerd: het vorige herstelpunt blijft staan.
+        if self.snapshot && self.read.shortfall(self.size, self.page_size)?.is_some() {
+            return Err(Error::Gap);
         }
         if self.chunks.is_empty() {
             // Geen pagina's (alleen de grootte veranderde): één leeg segment
