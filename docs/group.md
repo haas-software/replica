@@ -91,9 +91,9 @@ die de claim in de store aantrof, dus niemand anders had de lease.
 - **Aansluitend:** `Group::open_local(file, sync)`, zonder één store-call. Het
   lokale bestand is de waarheid; een increment dat onderweg was gaat opnieuw
   de deur uit (zelfde sleutel en bytes), een onderbroken snapshot begint
-  opnieuw. `open_local` is voor een bestand dat lokaal compleet is of dat de
-  bucket niet heeft; een ontbrekend bestand maakt hij niet aan (KAM, nog niet
-  in de code).
+  opnieuw. `open_local` is voor een bestand dat lokaal compleet is; hij maakt
+  nooit een bestand aan. Een bestand dat de bucket ook niet heeft, begint met
+  `Group::create`.
 - **Anders:** `Group::prepare(file, sync, &verify)` in de open-job of een
   jaar-job, vijf regels:
 
@@ -105,8 +105,9 @@ die de claim in de store aantrof, dus niemand anders had de lease.
 | 4 | Store leeg, beschadigd, of achter in onze eigen generatie | Nieuwe snapshot vanaf lokaal |
 | 5 | Anders | De store wint: herstellen; `Report::restored(file, dropped)` meldt de vervallen lokale pagina's |
 
-`Group::settle` is hetzelfde zonder het herstel (`Some(dropped)`: de store
-wint, niets is veranderd), voor een host die zelf in stappen herstelt. Een
+`Group::settle` is hetzelfde zonder het herstel en zonder te openen (`false`:
+de store wint, niets is veranderd), voor een host die zelf in stappen
+herstelt (`prepare::Restoring`, daarna `prepare::install`). Een
 herstel haalt eerst de marker van de oude kopie weg; een crash erna geeft een
 nieuw herstel of een nieuwe snapshot, nooit de oude marker op nieuwe pagina's.
 

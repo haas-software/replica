@@ -174,8 +174,9 @@ Every claim and renewal is a conditional PUT (`If-None-Match: *`,
 `If-Match: <etag>`); the backend must honour those conditions. The S3 lease
 handles quoted ETags and ghost objects of some providers the way Hop does.
 
-1. **Claim.** `writer::claim(b, &mut s3.lease(key, ttl_ms), node, ttl_ms, now)`
-   returns `Role::Writer(Lease)` or `Role::Reader`; an unreachable store is an
+1. **Claim.** `writer::claim(b, &mut s3.lease(key, ttl_ms), node, ttl_ms, now,
+   mono)` (the wall clock for `expires_at`, the monotonic clock for the write
+   deadline) returns `Role::Writer(Lease)` or `Role::Reader`; an unreachable store is an
    error, not a role. A reader opens SQLite with `Engine::open_read_only` on
    `writer::ReadOnly`. A claim over an expired lease raises the generation, so
    the fencing token never repeats.
@@ -216,9 +217,9 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    - It follows: `Replica::open_local` (or `Group::open_local`), without one
      store call. The local file is the truth; an increment that was on its
      way is sent again with the same key and bytes, an interrupted snapshot
-     starts fresh. `open_local` is for a file that is complete locally or that
-     the bucket does not have; it does not create a missing file (KAM, pending
-     in code).
+     starts fresh. `open_local` is for a file that is complete locally; it
+     never creates a file. A file the bucket does not have either is begun
+     with `Replica::create` (`Group::create`).
    - Otherwise: `Replica::prepare` (`prepare::reconcile`) in an open job. The
      callback verifies a scratch restore with real SQLite
      `PRAGMA integrity_check`. Five rules:
@@ -231,8 +232,9 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
         (`Report::restored` in a group) says how many local pages that were
         never published were dropped; the host logs one line.
 
-   No outcome keeps a database closed. `Replica::settle` applies the rules
-   without the restore, for a host that restores in steps. After a takeover
+   No outcome keeps a database closed. `prepare::settle` (`Group::settle`)
+   applies the rules without the restore and without opening, for a host
+   that restores in steps (`prepare::Restoring`, then `prepare::install`). After a takeover
    that does not follow, the local token stays as it was until the host calls
    `writer::settled(volume, &right)`, once every local file passed `prepare`
    or `settle`: a life that ends before that leaves the volume to be compared
@@ -321,7 +323,7 @@ S3 from an app slot: `replica_hopos::s3::store(&endpoint, Wait(s))` is a
 `replica_s3::S3` over `leans3http::Http` over Lean's `WebDial` over
 `applib::tcp::Dialer`, with `MOZILLA_ROOTS`, the app's wall clock and an
 `applib::rand::Rng` per connection; `store.lease(key, ttl)` is the Hop lease
-on top; `replica_hopos::s3::lease_store` is the store of the lease task. On
+on top. On
 the host (feature `std`): `replica_sqlite::host::Dir` (files, `fsync`,
 directory barrier) and `replica_core::host::{Dir, DirLease}` (object store
 and lease in a directory).
