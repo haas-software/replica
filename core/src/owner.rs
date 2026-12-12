@@ -508,6 +508,9 @@ impl<B: Storage> Storage for Vfs<'_, B> {
     fn unix_millis(&mut self) -> replica_sqlite::Result<i64> {
         self.storage.unix_millis()
     }
+    fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
+        self.storage.monotonic_millis()
+    }
 }
 /// Leent de gedeelde staat voor één stap van de eigenaar, of [`Error::Busy`].
 fn rest(state: &Rc<RefCell<State>>) -> Result<core::cell::RefMut<'_, State>> {

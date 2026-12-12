@@ -66,6 +66,9 @@ const TERM: i64 = 30_001;
 fn millis() -> i64 {
     CLOCK.load(SeqCst)
 }
+fn mono() -> u64 {
+    u64::try_from(millis()).unwrap()
+}
 fn advance(ms: i64) {
     CLOCK.fetch_add(ms, SeqCst);
 }
@@ -300,6 +303,9 @@ impl Storage for Local {
     fn unix_millis(&mut self) -> replica_sqlite::Result<i64> {
         Ok(millis())
     }
+    fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
+        Ok(u64::try_from(millis()).unwrap_or(0))
+    }
 }
 
 /// The lease task of a test: it owns the lease of one claim and renews it
@@ -312,7 +318,7 @@ impl Keeper {
     /// One renewal, now.
     fn renew(&mut self) -> Phase {
         let now = group::time_at(millis()).unwrap();
-        self.lease.renew(&mut self.backend, now)
+        self.lease.renew(&mut self.backend, now, mono())
     }
     /// `ms` of time with the lease task at work: a renewal every sixth term.
     fn pass(&mut self, ms: i64) {
@@ -377,7 +383,7 @@ impl Bed {
         let key = self.config().lease_key();
         let now = group::time_at(millis()).unwrap();
         let mut backend = self.bucket().lease(&key, TTL).unwrap();
-        match writer::claim(&mut self.local(node), &mut backend, node, TTL, now).unwrap() {
+        match writer::claim(&mut self.local(node), &mut backend, node, TTL, now, mono()).unwrap() {
             Role::Writer(lease) => Some(Keeper { lease, backend }),
             Role::Reader { .. } => None,
         }
@@ -529,6 +535,7 @@ fn group_of<'h>(
         Rc::new(RefCell::new(bucket)),
         keeper.lease.right(),
         millis,
+        mono,
         Box::new(lines.clone()),
         lanes,
     );

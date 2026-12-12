@@ -132,6 +132,9 @@ impl Storage for DynStorage<'_> {
     fn unix_millis(&mut self) -> replica_sqlite::Result<i64> {
         self.0.unix_millis()
     }
+    fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
+        self.0.monotonic_millis()
+    }
 }
 /// Een `dyn LaneStore` als een sized, voor de generieke stappen van deze crate.
 pub(crate) struct DynStore<'a>(pub(crate) &'a mut dyn LaneStore);

@@ -2785,6 +2785,9 @@ impl<S: Storage> Storage for Compressed<S> {
     fn unix_millis(&mut self) -> Result<i64> {
         self.inner.unix_millis()
     }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        self.inner.monotonic_millis()
+    }
 }
 
 #[cfg(test)]

@@ -190,4 +190,7 @@ impl<const N: usize> Storage for Memory<'_, N> {
     fn unix_millis(&mut self) -> Result<i64> {
         Ok(self.millis)
     }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        u64::try_from(self.millis).map_err(|_| Error::IO)
+    }
 }

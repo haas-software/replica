@@ -321,4 +321,7 @@ impl Storage for Vol {
     fn unix_millis(&mut self) -> Result<i64> {
         Ok(1_700_000_000_000)
     }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        Ok(0)
+    }
 }

@@ -594,4 +594,7 @@ impl<B: Storage, M: CleanMarker<B>> Storage for Tracked<'_, B, M> {
     fn unix_millis(&mut self) -> replica_sqlite::Result<i64> {
         self.storage.unix_millis()
     }
+    fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
+        self.storage.monotonic_millis()
+    }
 }

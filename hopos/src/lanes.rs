@@ -34,7 +34,7 @@ use core::{
 use hopsync::{Either, select};
 use replica_core::group::time_at;
 use replica_core::lanes::{Job, Lane, LaneSide, Offload};
-use replica_core::writer::Lease;
+use replica_core::writer::{Lease, RETRY_MS};
 /// Eén baan: zijn rij, één job tegelijk op zijn stack.
 struct Queue {
     jobs: RefCell<VecDeque<Job>>,
@@ -86,6 +86,8 @@ impl Queue {
 /// De lease die de eigenaar aan de leasetaak gaf: een postvak van één.
 struct Handed {
     next: RefCell<Option<(String, Lease)>>,
+    /// De eigenaar trok het recht in ([`Lanes::revoked`]): de taak kijkt nu.
+    revoked: Cell<bool>,
     /// De leasestack, wachtend op een lease.
     worker: RefCell<Option<Waker>>,
 }
@@ -93,7 +95,7 @@ impl Handed {
     /// Klaar zodra er een lease in het postvak ligt.
     fn arrives(&self) -> impl Future<Output = ()> + '_ {
         poll_fn(|cx| {
-            if self.next.borrow().is_some() {
+            if self.next.borrow().is_some() || self.revoked.get() {
                 Poll::Ready(())
             } else {
                 *self.worker.borrow_mut() = Some(cx.waker().clone());
@@ -118,6 +120,7 @@ impl Lanes {
         Lanes {
             lease: Handed {
                 next: RefCell::new(None),
+                revoked: Cell::new(false),
                 worker: RefCell::new(None),
             },
             data: Queue::new(),
@@ -133,23 +136,53 @@ impl Lanes {
             w.wake();
         }
     }
+    /// De eigenaar trok het recht van zijn lease in (hij sloot): de leasetaak
+    /// wacht haar tik niet af en laat de lease in de store nu verlopen
+    /// ([`Lease::expire`]).
+    pub fn revoked(&self) {
+        self.lease.revoked.set(true);
+        if let Some(w) = self.lease.worker.borrow_mut().take() {
+            w.wake();
+        }
+    }
     /// De leasetaak, op de stack van de leasebaan: wacht op een lease
     /// ([`Lanes::keep`]) en vernieuwt hem elke zesde termijn met de lease van
-    /// `side`, tot zijn recht weg is. `sleep` is de timer (op HopOS het
-    /// timerwiel van de executor), `millis` de wandklok (Unix-ms, `None`
-    /// zolang die niet gezet is: dan geen vernieuwing, en het recht loopt af
-    /// op zijn eigen deadline). Keert terug als de taak gestopt wordt.
+    /// `side`, tot zijn recht weg is; een vernieuwing die de store niet
+    /// bevestigde, gaat na [`RETRY_MS`] opnieuw (`failed` krijgt de sleutel,
+    /// voor de ene logregel van de host). Is het recht ingetrokken, dan
+    /// schrijft zij de lease nog één keer, verlopen ([`Lease::expire`]).
+    /// `sleep` is de timer (op HopOS het timerwiel van de executor), `clock`
+    /// de wandklok (Unix-ms, `None` zolang die niet gezet is: dan geen
+    /// vernieuwing, en het recht loopt af op zijn eigen deadline) en de
+    /// monotone klok (ms). Keert terug als de taak gestopt wordt.
     pub fn keep_lease(
         &self,
         sus: &Suspender,
         side: &mut dyn LaneSide,
         sleep: Sleep<'_>,
-        millis: &dyn Fn() -> Option<i64>,
+        clock: &dyn Fn() -> (Option<i64>, u64),
+        failed: &dyn Fn(&str),
     ) {
         let mut kept: Option<(String, Lease)> = None;
+        let mut wait = 0;
         loop {
+            self.lease.revoked.set(false);
+            let now = || {
+                let (wall, mono) = clock();
+                Some((wall.and_then(|ms| time_at(ms).ok())?, mono))
+            };
+            // Een recht dat weg is: ingetrokken laat de lease nog verlopen.
+            if kept.as_ref().is_some_and(|(_, l)| l.right().is_lost()) {
+                if let (Some((key, mut lease)), Some((wall, mono))) = (kept.take(), now()) {
+                    let _ = side.lease(&key, lease.ttl_ms(), &mut |backend| {
+                        lease.expire(backend, wall, mono);
+                    });
+                }
+                kept = None;
+            }
             if let Some(next) = self.lease.next.borrow_mut().take() {
                 kept = Some(next);
+                wait = 0;
             }
             let Some((key, lease)) = kept.as_mut() else {
                 if sus.wait(self.lease.arrives()).is_err() {
@@ -158,22 +191,34 @@ impl Lanes {
                 continue;
             };
             // Eerst slapen: de claim was zelf de eerste bevestiging.
-            let every = Duration::from_millis(lease.every_ms());
-            match sus.wait(select(self.lease.arrives(), sleep(every))) {
+            if wait == 0 {
+                wait = lease.every_ms();
+            }
+            match sus.wait(select(
+                self.lease.arrives(),
+                sleep(Duration::from_millis(wait)),
+            )) {
                 Err(_) => return,
                 Ok(Either::Left(())) => continue,
                 Ok(Either::Right(())) => {}
             }
-            if let Some(now) = millis().and_then(|ms| time_at(ms).ok()) {
-                let ttl = lease.ttl_ms();
-                // Een kant die zijn lease niet kan openen: als een store die
-                // niet antwoordt.
-                let _ = side.lease(key, ttl, &mut |backend| {
-                    lease.renew(backend, now);
-                });
-            }
-            if lease.right().is_lost() {
-                kept = None;
+            let retrying = wait == RETRY_MS;
+            wait = lease.every_ms();
+            let Some((wall, mono)) = now() else {
+                continue;
+            };
+            let (was, ttl) = (lease.confirmed(), lease.ttl_ms());
+            // Een kant die zijn lease niet kan openen: als een store die
+            // niet antwoordt.
+            let _ = side.lease(key, ttl, &mut |backend| {
+                lease.renew(backend, wall, mono);
+            });
+            if !lease.right().is_lost() && lease.confirmed() == was {
+                // Eén regel per storing, niet per poging.
+                if !retrying {
+                    failed(key);
+                }
+                wait = RETRY_MS;
             }
         }
     }
@@ -239,7 +284,7 @@ impl Lanes {
     /// de taak dropt (het wachten eindigt met `Cancelled`).
     pub fn run(&self, lane: Lane, sus: &Suspender, side: &mut dyn LaneSide) {
         match lane {
-            Lane::Lease => self.keep_lease(sus, side, &app_sleep, &app_millis),
+            Lane::Lease => self.keep_lease(sus, side, &app_sleep, &app_clock, &renewal_failed),
             Lane::Data => {
                 while let Ok(job) = sus.wait(self.data.next()) {
                     self.data.running.set(true);
@@ -250,11 +295,17 @@ impl Lanes {
         }
     }
 }
-/// De wandklok van de app in Unix-milliseconden; `None` zolang de kern hem
-/// niet synct.
-fn app_millis() -> Option<i64> {
-    let ns = applib::app().and_then(applib::App::wall_ns)?;
-    i64::try_from(ns / 1_000_000).ok()
+/// De wandklok van de app in Unix-milliseconden (`None` zolang de kern hem
+/// niet synct) en de monotone klok in milliseconden.
+fn app_clock() -> (Option<i64>, u64) {
+    let wall = applib::app()
+        .and_then(applib::App::wall_ns)
+        .and_then(|ns| i64::try_from(ns / 1_000_000).ok());
+    (wall, applib::clock::now_ns() / 1_000_000)
+}
+/// De ene logregel van een vernieuwing die de store niet bevestigde.
+fn renewal_failed(key: &str) {
+    applib::log!("REPLICA_LEASE_RENEWAL_FAILED key={key} retry_ms={RETRY_MS}");
 }
 /// De stackmaten van de banen van een slot, in bytes (64 KiB tot 16 MiB,
 /// zoals `applib::stacktask`).

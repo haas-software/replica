@@ -192,11 +192,25 @@ const T0: i64 = 1_790_765_296_000;
 fn time(ms: i64) -> Time {
     Time::unix(ms / 1000, (ms % 1000) as u32 * 1_000_000).unwrap()
 }
+/// The monotonic clock (ms) when the wall clock reads `ms`: in this test
+/// both run together, from `T0`.
+fn mono(ms: i64) -> u64 {
+    u64::try_from(ms - T0).unwrap()
+}
 fn until(ms: i64) -> u64 {
-    u64::try_from(ms).unwrap() + TTL - TTL / 3
+    mono(ms) + TTL - TTL / 3
 }
 fn claimed(local: &mut Dir, backend: &RefCell<Counting>, node: &str, at: i64) -> Lease {
-    match claim(local, &mut *backend.borrow_mut(), node, TTL, time(at)).unwrap() {
+    match claim(
+        local,
+        &mut *backend.borrow_mut(),
+        node,
+        TTL,
+        time(at),
+        mono(at),
+    )
+    .unwrap()
+    {
         Role::Writer(lease) => lease,
         Role::Reader { leader } => panic!("reader, leader {leader:?}"),
     }
@@ -215,6 +229,8 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
     let clock = Cell::new(Some(T0));
     let fired = Cell::new(0_u32);
     let slept = RefCell::new(Vec::new());
+    let failures = RefCell::new(Vec::new());
+    let failures = &failures;
     let (lanes, backend, asked, down) = (&lanes, &backend, &asked, &down);
     let (clock, fired, slept) = (&clock, &fired, &slept);
     let task = move |sus: &Suspender| {
@@ -228,13 +244,21 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
                 Poll::Ready(())
             }))
         };
-        let millis = || clock.get();
+        // The monotonic clock goes on while the wall clock is not set.
+        let last = Cell::new(0);
+        let millis = || {
+            if let Some(ms) = clock.get() {
+                last.set(mono(ms));
+            }
+            (clock.get(), last.get())
+        };
+        let failed = |key: &str| failures.borrow_mut().push(key.to_string());
         let mut side = LeaseSide {
             backend,
             asked,
             down,
         };
-        lanes.keep_lease(sus, &mut side, &sleep, &millis);
+        lanes.keep_lease(sus, &mut side, &sleep, &millis, &failed);
     };
     // SAFETY: De leasetaak parkeert alleen via `Suspender::wait`; geen
     // verwijzing naar de stack na terugkeer, geen longjmp.
@@ -249,7 +273,7 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
     };
     let calls = || (backend.borrow().writes, backend.borrow().reads);
     let stored = || backend.borrow_mut().inner.read().unwrap().0;
-    let now = || u64::try_from(clock.get().unwrap()).unwrap();
+    let now = || mono(clock.get().unwrap());
 
     // Without a lease the task waits: no timer, no store call.
     turn(0);
@@ -313,15 +337,21 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
     assert_eq!(calls(), (9, 1));
     // The task kept trying, and once the store answers the right is back.
     assert_eq!(asked.borrow().len(), 11);
+    // A renewal the store did not confirm is tried again after a second, not
+    // after the next tick, and the host hears of it once per outage.
+    let retry = Duration::from_millis(1_000);
+    assert_eq!(slept.borrow()[slept.borrow().len() - 3..], [retry; 3]);
+    assert_eq!(*failures.borrow(), ["tenant/lease"]);
     down.set(false);
     clock.set(Some(confirmed + 26_000));
     turn(1);
     assert_eq!(calls(), (10, 1));
     assert_eq!(right.phase(now()), Phase::Valid(until(confirmed + 26_000)));
 
-    // The owner closes: the right is revoked. The task makes no further
-    // write, drops the lease and waits for the next one; the lease object
-    // stays in the store and expires.
+    // The owner closes: the right is revoked and the task is told. Without
+    // waiting for its timer it writes the lease once more, expired now (the
+    // same generation and owner, a conditional write, no delete), drops the
+    // lease and waits for the next one.
     let before = (
         calls(),
         stored(),
@@ -329,28 +359,29 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
         slept.borrow().len(),
     );
     right.revoke();
-    clock.set(Some(confirmed + 31_000));
-    turn(1);
-    assert_eq!((calls(), stored()), (before.0, before.1.clone()));
+    lanes.revoked();
+    let closed = confirmed + 27_000;
+    clock.set(Some(closed));
+    turn(0);
+    let expired = LeaseState {
+        expires_at: u64::try_from(closed).unwrap(),
+        ..before.1.clone()
+    };
+    assert_eq!((calls(), stored()), ((before.0.0 + 1, before.0.1), expired));
     for n in 1..=5 {
-        clock.set(Some(confirmed + 31_000 + n * 5_000));
+        clock.set(Some(closed + n * 5_000));
         turn(0);
     }
     assert_eq!(
-        (
-            calls(),
-            stored(),
-            asked.borrow().len(),
-            slept.borrow().len()
-        ),
-        (before.0, before.1, before.2 + 1, before.3),
-        "no store call, no lease asked, no timer after the revoke"
+        (calls().0, asked.borrow().len(), slept.borrow().len()),
+        (before.0.0 + 1, before.2 + 1, before.3),
+        "one write, no timer after the revoke"
     );
     assert!(right.is_lost());
 
-    // The next life of the slot: a new claim over the expired lease, handed
-    // to the same task.
-    let reopened = confirmed + 26_000 + 30_001;
+    // The next life of the slot does not wait for the term: a new claim over
+    // the expired lease, handed to the same task.
+    let reopened = closed + 25_001;
     clock.set(Some(reopened));
     let lease = claimed(&mut local, backend, "node", reopened);
     let next = lease.right();

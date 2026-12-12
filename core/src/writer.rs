@@ -19,6 +19,14 @@
 //! - [`Phase::Valid`]: schrijven mag tot het genoemde moment, twee derde
 //!   termijn na de laatste bevestigde vernieuwing. Een andere node neemt pas
 //!   na de hele termijn over; die marge vangt klokverschil en een trage store.
+//!
+//!   Dat moment staat op de monotone klok van de node
+//!   ([`Storage::monotonic_millis`]). De wandklok is er alleen voor
+//!   `expires_at` in de store, en loopt voor de lease nooit terug: tussen
+//!   twee vernieuwingen telt de monotone klok, een wandklok die vooruit
+//!   springt wordt gevolgd, een die terugspringt niet. Een teruggezette
+//!   wandklok rekte de deadline anders op en schreef een `expires_at` in het
+//!   verleden: twee schrijvers (12-12-2026, review van v4).
 //! - [`Phase::Unconfirmed`]: de schrijfdeadline is voorbij en de store heeft
 //!   niet geantwoord. Niemand begint een transactie of een PUT; de taak
 //!   blijft vernieuwen. Lukt dat (ook na de termijn: de voorwaardelijke
@@ -31,8 +39,11 @@
 //! # Geen vrijgave
 //!
 //! Een schrijver die stopt, trekt zijn recht lokaal in en houdt op met
-//! vernieuwen. Het leaseobject wordt nooit verwijderd: de volgende houder
-//! claimt de verlopen lease, hoogstens een termijn later. Elke claim over een
+//! vernieuwen; de leasetaak schrijft de lease dan nog één keer met
+//! `expires_at` op nu ([`Lease::expire`], voorwaardelijk, dezelfde generatie,
+//! zonder garantie), zodat de volgende houder niet de hele termijn wacht. Het
+//! leaseobject wordt nooit verwijderd: de volgende houder claimt de verlopen
+//! lease. Elke claim over een
 //! verlopen lease verhoogt de generatie, dus het fencing-token is monotoon
 //! (een verwijderde lease begon weer bij 1 en gaf twee schrijvers hetzelfde
 //! token; 11-12-2026, review van v3.2.9).
@@ -40,9 +51,10 @@
 //! # Het lokale token
 //!
 //! Een volume onthoudt de generatie van zijn laatste schrijversleven
-//! ([`take_over`], [`settled`]). Is de generatie die een nieuwe claim in de store aantrof
-//! gelijk aan dat token, dan heeft niemand anders de lease gehad: alle lokale
-//! bestanden zijn de waarheid, en openen vraagt de store niets.
+//! en het achtervoegsel van die eigenaar ([`take_over`], [`settled`]). Trof
+//! een nieuwe claim precies die generatie en die eigenaar in de store aan,
+//! dan heeft niemand anders de lease gehad: alle lokale bestanden zijn de
+//! waarheid, en openen vraagt de store niets.
 use crate::{Error, Result, local, local::Name, object::StoreError, string};
 use crate::{manifest::hex, time::Time};
 use alloc::{format, rc::Rc, string::String};
@@ -67,7 +79,7 @@ pub enum Role {
 /// Waar de lease staat, zoals de leasetaak hem publiceert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
-    /// Schrijven mag tot dit moment (Unix-milliseconden).
+    /// Schrijven mag tot dit moment (milliseconden op de monotone klok).
     Valid(u64),
     /// Voorbij de schrijfdeadline, niet bevestigd: wachten, niets beginnen.
     Unconfirmed,
@@ -92,7 +104,7 @@ struct Shared {
 #[derive(Clone)]
 pub struct Right(Rc<Shared>);
 impl Right {
-    /// De fase op `now` (Unix-milliseconden): een `Valid` waarvan het moment
+    /// De fase op `now` (de monotone klok, ms): een `Valid` waarvan het moment
     /// voorbij is, leest als [`Phase::Unconfirmed`], ook als de leasetaak op
     /// dat moment in een store-call hangt.
     pub fn phase(&self, now: u64) -> Phase {
@@ -117,11 +129,11 @@ impl Right {
     pub fn owner(&self) -> &str {
         &self.0.owner
     }
-    /// [`Error::LeaseLost`] als er op de klok van `b` niets mag beginnen:
-    /// vlak vóór elke PUT en DELETE, en bij het begin van een transactie.
+    /// [`Error::LeaseLost`] als er op de monotone klok van `b` niets mag
+    /// beginnen: vlak vóór elke PUT en DELETE, en bij het begin van een
+    /// transactie.
     pub fn check<B: Storage>(&self, b: &mut B) -> Result {
-        let now = u64::try_from(b.unix_millis()?).map_err(|_| Error::State)?;
-        if self.allows(now) {
+        if self.allows(b.monotonic_millis()?) {
             Ok(())
         } else {
             Err(Error::LeaseLost)
@@ -129,7 +141,7 @@ impl Right {
     }
     /// De eigenaar sluit: het recht is vanaf nu weg, ook voor elke job die
     /// nog op een baan staat en voor de leasetaak (die ophoudt met
-    /// vernieuwen). De lease in de store blijft staan en verloopt vanzelf.
+    /// vernieuwen en de lease laat verlopen, [`Lease::expire`]).
     pub fn revoke(&self) {
         // INVARIANT: `Lost` is het eindpunt; `publish` schrijft er nooit overheen.
         self.0.phase.set(Phase::Lost);
@@ -145,10 +157,14 @@ impl Right {
 pub struct Lease {
     discovery: Discovery,
     ttl_ms: u64,
-    /// De laatste bevestigde vernieuwing (Unix-milliseconden, gemeten vóór de call).
+    /// De laatste bevestigde vernieuwing (monotone klok, ms, gemeten vóór de call).
     confirmed: u64,
-    /// De generatie die de claim in de store aantrof; `None`: er stond geen lease.
-    previous: Option<u64>,
+    /// De wandklok zoals de lease hem telt, en de monotone klok van dat
+    /// moment: de wandklok loopt hier nooit terug ([`Lease::wall`]).
+    wall: (u64, u64),
+    /// De lease die de claim in de store aantrof (generatie en eigenaar);
+    /// `None`: er stond geen lease.
+    previous: Option<(u64, String)>,
     right: Right,
 }
 fn millis(now: Time) -> Result<u64> {
@@ -177,12 +193,17 @@ fn unreachable(e: hop_discovery::Error) -> Error {
 /// twee processen op één node nooit allebei schrijver zijn. Een verlopen
 /// lease overnemen verhoogt de generatie; alleen als er nog nooit een lease
 /// stond, begint zij bij 1.
+///
+/// `now` is de wandklok (voor `expires_at` in de store), `mono` de monotone
+/// klok van vlak vóór deze call ([`Storage::monotonic_millis`] van de opslag
+/// waarop het recht straks getoetst wordt): de schrijfdeadline telt daarop.
 pub fn claim<B: Storage, L: Backend + ?Sized>(
     b: &mut B,
     lease: &mut L,
     node: &str,
     ttl_ms: u64,
     now: Time,
+    mono: u64,
 ) -> Result<Role> {
     if ttl_ms < MIN_TTL_MS || node.is_empty() || node.len() > 96 || node.contains('#') {
         return Err(Error::State);
@@ -195,10 +216,11 @@ pub fn claim<B: Storage, L: Backend + ?Sized>(
     let mut discovery = Discovery::new(format!("{node}#{suffix}"), ttl_ms);
     let read = lease.read();
     let (leader, previous) = match &read {
-        Ok((state, _)) if !state.owner.is_empty() => {
-            (Some(string(&state.owner)?), Some(state.generation))
-        }
-        Ok((state, _)) => (None, Some(state.generation)),
+        Ok((state, _)) if !state.owner.is_empty() => (
+            Some(string(&state.owner)?),
+            Some((state.generation, string(&state.owner)?)),
+        ),
+        Ok((state, _)) => (None, Some((state.generation, String::new()))),
         Err(_) => (None, None),
     };
     // De gevonden lease draagt precies onze eigenaar (alleen zonder echte
@@ -214,21 +236,22 @@ pub fn claim<B: Storage, L: Backend + ?Sized>(
     }
     match discovery.plan_claim(read, at) {
         Claim::Write { prev, mut state } => {
-            if let (Some(true), Some(found)) = (same, previous) {
+            if let (Some(true), Some((found, _))) = (same, &previous) {
                 state.generation = found.saturating_add(1);
             }
             let written = lease.write(&prev, &state);
             match discovery.on_write(&state, written) {
                 Ok(()) => {
                     let right = Right(Rc::new(Shared {
-                        phase: Cell::new(Phase::Valid(deadline(at, ttl_ms))),
+                        phase: Cell::new(Phase::Valid(deadline(mono, ttl_ms))),
                         token: state.generation,
                         owner: string(discovery.node_addr())?,
                     }));
                     Ok(Role::Writer(Lease {
                         discovery,
                         ttl_ms,
-                        confirmed: at,
+                        confirmed: mono,
+                        wall: (at, mono),
                         previous,
                         right,
                     }))
@@ -242,7 +265,8 @@ pub fn claim<B: Storage, L: Backend + ?Sized>(
         Claim::Fail(e) => Err(unreachable(e)),
     }
 }
-/// De schrijfdeadline: twee derde termijn na de bevestiging op `confirmed`.
+/// De schrijfdeadline: twee derde termijn na de bevestiging op `confirmed`
+/// (monotone klok).
 fn deadline(confirmed: u64, ttl_ms: u64) -> u64 {
     confirmed.saturating_add(ttl_ms).saturating_sub(ttl_ms / 3)
 }
@@ -259,11 +283,9 @@ impl Lease {
     pub fn owner(&self) -> &str {
         self.discovery.node_addr()
     }
-    /// De generatie die de claim in de store aantrof, `None` als er geen
-    /// lease stond. Gelijk aan het lokale token van dit volume: niemand
-    /// anders had de lease ertussen (zie [`take_over`]).
-    pub fn previous(&self) -> Option<u64> {
-        self.previous
+    /// De laatste vernieuwing die de store bevestigde (monotone klok, ms).
+    pub fn confirmed(&self) -> u64 {
+        self.confirmed
     }
     /// De termijn van de lease (ms).
     pub fn ttl_ms(&self) -> u64 {
@@ -274,6 +296,16 @@ impl Lease {
     pub fn every_ms(&self) -> u64 {
         self.ttl_ms / 6
     }
+    /// De wandklok van de lease op `mono`: de wandklok `now` als die verder
+    /// is, anders de vorige stand plus wat de monotone klok sindsdien telde.
+    /// Zo krijgt de store nooit een `expires_at` dat vroeger ligt dan een
+    /// eerder geschreven, en nooit een in het verleden van de andere nodes.
+    fn wall(&mut self, now: u64, mono: u64) -> u64 {
+        let (wall, at) = self.wall;
+        let counted = wall.saturating_add(mono.saturating_sub(at));
+        self.wall = (counted.max(now), mono);
+        self.wall.0
+    }
     /// De ene vernieuwing: een voorwaardelijke schrijf op de laatste handle.
     /// Verliest die (412), dan één keer lezen: noemt de lease nog deze
     /// eigenaar en generatie, dan landde een eerdere schrijf zonder dat wij
@@ -281,15 +313,22 @@ impl Lease {
     /// ander ([`Phase::Lost`]). Een store die niet antwoordt, verandert
     /// niets: het recht loopt af op zijn eigen deadline.
     ///
-    /// Publiceert de fase in het [`Right`] en geeft haar terug, gelezen op
-    /// `now`. Na `Lost` (ook een ingetrokken recht) geen store-call meer.
-    pub fn renew<L: Backend + ?Sized>(&mut self, lease: &mut L, now: Time) -> Phase {
+    /// `now` is de wandklok (alleen voor `expires_at` in de store), `mono` de
+    /// monotone klok van vlak vóór deze call. Publiceert de fase in het
+    /// [`Right`] en geeft haar terug, gelezen op `mono`. Na `Lost` (ook een
+    /// ingetrokken recht) geen store-call meer.
+    ///
+    /// Bevestigde de store niet (het recht is niet `Lost` en
+    /// [`Lease::confirmed`] bleef staan), dan probeert de leasetaak het na
+    /// [`RETRY_MS`] opnieuw in plaats van na een hele tik.
+    pub fn renew<L: Backend + ?Sized>(&mut self, lease: &mut L, now: Time, mono: u64) -> Phase {
         if self.right.is_lost() {
             return Phase::Lost;
         }
-        let Ok(at) = millis(now) else {
+        let Ok(now) = millis(now) else {
             return self.right.phase(u64::MAX);
         };
+        let at = self.wall(now, mono);
         let RenewOp::Write { prev, state } = self.discovery.renew_op(at) else {
             // Zonder handle houden wij niets: alleen `claim` maakt een lease.
             self.right.revoke();
@@ -297,15 +336,16 @@ impl Lease {
         };
         let written = lease.write(&prev, &state);
         match self.discovery.on_write(&state, written) {
-            Ok(()) => self.confirmed = self.confirmed.max(at),
+            Ok(()) => self.confirmed = self.confirmed.max(mono),
             Err(hop_discovery::Error::LeaseHeld) => match lease.read() {
                 Ok((found, handle))
                     if found.owner == self.discovery.node_addr()
                         && found.generation == self.right.token() =>
                 {
-                    // Onze eigen eerdere schrijf: zij telt vanaf haar eigen begin.
-                    let landed = found.expires_at.saturating_sub(self.ttl_ms);
-                    self.confirmed = self.confirmed.max(landed);
+                    // Onze eigen eerdere schrijf: zij telt vanaf haar eigen
+                    // begin, hoe lang geleden dat op onze wandklok ook was.
+                    let age = at.saturating_sub(found.expires_at.saturating_sub(self.ttl_ms));
+                    self.confirmed = self.confirmed.max(mono.saturating_sub(age));
                     self.discovery.set_handle(handle, found.generation);
                 }
                 Err(hop_discovery::Error::Unreachable) => {}
@@ -318,14 +358,44 @@ impl Lease {
         }
         self.right
             .publish(Phase::Valid(deadline(self.confirmed, self.ttl_ms)));
-        self.right.phase(at)
+        self.right.phase(mono)
+    }
+    /// Na het intrekken ([`Right::revoke`], de eigenaar sloot): de lease nog
+    /// één keer schrijven met `expires_at` op nu, zodat een overdracht of
+    /// heropening niet de hele termijn wacht. Voorwaardelijk op de laatste
+    /// handle, dezelfde generatie, geen delete; lukt het niet, dan verloopt
+    /// de lease vanzelf. Doet niets zolang het recht niet ingetrokken is.
+    pub fn expire<L: Backend + ?Sized>(&mut self, lease: &mut L, now: Time, mono: u64) {
+        let (true, Ok(now)) = (self.right.is_lost(), millis(now)) else {
+            return;
+        };
+        let at = self.wall(now, mono);
+        if let RenewOp::Write { prev, mut state } = self.discovery.renew_op(at) {
+            state.expires_at = at;
+            let _ = lease.write(&prev, &state);
+        }
     }
 }
-/// Het bestand met het lokale token van een volume (naast de databases).
+/// Hoe lang de leasetaak wacht na een vernieuwing die de store niet
+/// bevestigde (ms), in plaats van de volgende tik van [`Lease::every_ms`].
+pub const RETRY_MS: u64 = 1_000;
+/// Het bestand met het lokale token van een volume (naast de databases):
+/// `<generatie> <achtervoegsel van de eigenaar>`.
 const TOKEN: &str = "replica-token";
-/// Zegt of dit leven aansluit op het vorige leven van dit volume: de
-/// generatie die de claim aantrof is het lokale token, dus niemand anders had
-/// de lease ertussen. Roep dit na [`claim`], vóór de eerste write.
+/// Het achtervoegsel van een eigenaar `node#achtervoegsel`: het verse deel
+/// van één claim.
+fn suffix(owner: &str) -> &str {
+    owner.rsplit_once('#').map_or("", |(_, s)| s)
+}
+/// Zegt of dit leven aansluit op het vorige leven van dit volume: de lease
+/// die de claim aantrof (generatie én eigenaar) is het lokale token, dus
+/// niemand anders had de lease ertussen. Roep dit na [`claim`], vóór de
+/// eerste write.
+///
+/// De generatie alleen bewijst het niet: een store die opnieuw begon (een
+/// geleegde bucket, een andere omgeving op dezelfde sleutel) telt weer vanaf
+/// 1 en komt zo op hetzelfde getal uit; het achtervoegsel is 96 verse bits
+/// per claim (12-12-2026, review van v4).
 ///
 /// `true`: elk lokaal bestand is de waarheid, openen vraagt de store niets;
 /// het nieuwe token staat meteen duurzaam vast.
@@ -339,26 +409,36 @@ const TOKEN: &str = "replica-token";
 /// van de andere schrijver (12-12-2026).
 pub fn take_over<B: Storage>(b: &mut B, lease: &Lease) -> Result<bool> {
     let name = Name::new(TOKEN)?;
-    let local = if b.exists(name.cstr()?)? {
-        core::str::from_utf8(&local::read(b, &name, 32)?)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+    let bytes = if b.exists(name.cstr()?)? {
+        local::read(b, &name, 64)?
     } else {
-        None
+        alloc::vec::Vec::new()
     };
-    let continuous = local.is_some_and(|t| t != 0) && local == lease.previous();
+    let local = core::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.trim().split_once(' '))
+        .and_then(|(t, owner)| Some((t.parse::<u64>().ok()?, owner)));
+    let continuous = match (local, &lease.previous) {
+        (Some((token, owner)), Some((found, holder))) => {
+            token != 0 && token == *found && !owner.is_empty() && owner == suffix(holder)
+        }
+        _ => false,
+    };
     if continuous {
         settled(b, &lease.right())?;
     }
     Ok(continuous)
 }
 /// Elk lokaal bestand van dit volume is in dit leven met de store vergeleken
-/// (of er net uit hersteld; een herstel dat nog loopt, draagt zijn eigen
-/// intentie): het volume is vanaf nu van deze lease. Legt het token duurzaam
-/// vast, zodat het volgende leven kan aansluiten.
+/// of er volledig uit hersteld: het volume is vanaf nu van deze lease. Legt
+/// het token duurzaam vast, zodat het volgende leven kan aansluiten. Roep dit
+/// pas aan als élk bestand zover is: een bestand dat nog hersteld moet
+/// worden, opende het volgende leven anders zonder de store (12-12-2026,
+/// review van v4: een tenant die leeg begon en het herstelpunt verving).
 pub fn settled<B: Storage>(b: &mut B, right: &Right) -> Result {
     let name = Name::new(TOKEN)?;
-    local::write(b, &name, format!("{}", right.token()).as_bytes())
+    let token = format!("{} {}", right.token(), suffix(right.owner()));
+    local::write(b, &name, token.as_bytes())
 }
 /// De opslag van een lezer: alleen lezen, iedere write is `SQLITE_READONLY`.
 ///
@@ -404,5 +484,8 @@ impl<B: Storage> Storage for ReadOnly<'_, B> {
     }
     fn unix_millis(&mut self) -> replica_sqlite::Result<i64> {
         self.0.unix_millis()
+    }
+    fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
+        self.0.monotonic_millis()
     }
 }

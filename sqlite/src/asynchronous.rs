@@ -34,6 +34,8 @@ pub trait AsyncStorage {
     fn random(&mut self, dst: &mut [u8]) -> Result;
     /// Unixmilliseconden van de platformklok.
     fn unix_millis(&mut self) -> Result<i64>;
+    /// Milliseconden op de monotone platformklok.
+    fn monotonic_millis(&mut self) -> Result<u64>;
 }
 /// Annulering van de private C-stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,5 +137,9 @@ impl<I: AsyncStorage, W: Suspend> Storage for Bridge<'_, I, W> {
     fn unix_millis(&mut self) -> Result<i64> {
         self.ready()?;
         self.io.unix_millis()
+    }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        self.ready()?;
+        self.io.monotonic_millis()
     }
 }

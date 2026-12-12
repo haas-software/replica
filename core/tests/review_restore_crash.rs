@@ -68,6 +68,9 @@ impl Storage for Dies<'_> {
     fn unix_millis(&mut self) -> replica_sqlite::Result<i64> {
         self.0.unix_millis()
     }
+    fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
+        self.0.monotonic_millis()
+    }
 }
 fn sql<B: Storage>(r: &Replica, fs: &mut B, heap: &mut [u64], sql: &CStr) {
     let mut vfs = r.vfs(fs).unwrap();

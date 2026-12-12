@@ -76,7 +76,9 @@ fn insert<B: Storage>(db: &mut Connection<'_, '_, B>, from: i64, n: i64, tag: &s
 }
 fn claim(local: &mut impl Storage, bucket: &Bucket, node: &str) -> Right {
     let mut lease = DirLease::new(bucket, "app/test/lease").unwrap();
-    let Role::Writer(w) = writer::claim(local, &mut lease, node, 30_000, now()).unwrap() else {
+    let mono = local.monotonic_millis().unwrap();
+    let Role::Writer(w) = writer::claim(local, &mut lease, node, 30_000, now(), mono).unwrap()
+    else {
         panic!("a free or expired lease makes a writer");
     };
     w.right()

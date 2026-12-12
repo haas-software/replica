@@ -34,6 +34,8 @@ pub trait Environment {
     fn random(&mut self, dst: &mut [u8]) -> Result;
     /// Unixmilliseconden; ongeldige/niet gesynchroniseerde klok mag falen.
     fn unix_millis(&mut self) -> Result<i64>;
+    /// Milliseconden op de monotone klok van de node (sinds de boot).
+    fn monotonic_millis(&mut self) -> Result<u64>;
 }
 /// De kleine adapter van de runtime naar SQLite's parkeercontract.
 #[derive(Clone, Copy)]
@@ -662,5 +664,11 @@ impl<E: Environment> AsyncStorage for Files<'_, E> {
             return Err(Error::IO);
         }
         self.env.unix_millis()
+    }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        if self.poisoned {
+            return Err(Error::IO);
+        }
+        self.env.monotonic_millis()
     }
 }

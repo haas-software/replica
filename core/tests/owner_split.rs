@@ -142,6 +142,9 @@ impl Storage for Shared {
     fn unix_millis(&mut self) -> replica_sqlite::Result<i64> {
         Ok(1_790_765_296_000)
     }
+    fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
+        Ok(0)
+    }
 }
 
 /// Een vingerafdruk van alle rijen, in volgorde: het aantal en een hash.

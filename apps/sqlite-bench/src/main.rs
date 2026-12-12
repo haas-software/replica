@@ -41,6 +41,9 @@ impl Environment for TestEnvironment {
     fn unix_millis(&mut self) -> Result<i64> {
         Ok(1_790_683_200_000)
     }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        Ok(applib::clock::now_ns() / 1_000_000)
+    }
 }
 
 /// De verslaggever op HopOS: per stap de tijd en het verschil in de meetlat.

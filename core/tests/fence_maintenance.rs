@@ -159,6 +159,12 @@ fn a_maintenance_round_stops_deleting_once_the_lease_is_gone() {
             }
             self.0.unix_millis()
         }
+        fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
+            if self.1.get() {
+                self.2.set(8 * 365 * 86_400_000);
+            }
+            self.0.monotonic_millis()
+        }
     }
     let result = job.run(
         &mut Jump(&mut fs, lost.clone(), clock),

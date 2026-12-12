@@ -53,7 +53,9 @@ pub(super) unsafe fn run<B: Storage>(b: &mut B, heap: &mut [u64], restored: bool
     config.segment_bytes = 65536;
     // De bucket is RAM en deze node is alleen: de lease ook.
     let mut lease = MemBackend::new();
-    let Role::Writer(lease) = writer::claim(b, &mut lease, "qemu", 30_000, now).map_err(error)?
+    let mono = b.monotonic_millis()?;
+    let Role::Writer(lease) =
+        writer::claim(b, &mut lease, "qemu", 30_000, now, mono).map_err(error)?
     else {
         return Err(Error::MISUSE);
     };

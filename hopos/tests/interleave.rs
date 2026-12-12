@@ -96,6 +96,9 @@ impl AsyncStorage for Parking<'_> {
     fn unix_millis(&mut self) -> Result<i64> {
         self.dir.unix_millis()
     }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        self.dir.monotonic_millis()
+    }
 }
 
 fn scratch() -> PathBuf {

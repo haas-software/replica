@@ -245,6 +245,9 @@ impl<B: Storage> Storage for Fault<'_, B> {
     fn unix_millis(&mut self) -> Result<i64> {
         self.inner.unix_millis()
     }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        self.inner.monotonic_millis()
+    }
 }
 
 struct Progress<'a, B> {
@@ -291,5 +294,8 @@ impl<B: Storage> Storage for Progress<'_, B> {
     }
     fn unix_millis(&mut self) -> Result<i64> {
         self.inner.unix_millis()
+    }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        self.inner.monotonic_millis()
     }
 }

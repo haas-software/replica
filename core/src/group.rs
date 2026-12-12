@@ -161,6 +161,8 @@ pub struct Group<'h, D: Storage, S: Bucket> {
     store: Rc<RefCell<S>>,
     right: Right,
     millis: fn() -> i64,
+    /// De monotone klok (ms): waar het schrijfrecht op gelezen wordt.
+    mono: fn() -> u64,
     report: Box<dyn Report + 'h>,
     /// De databaan: waar de pomp en het onderhoud lopen.
     offload: &'h dyn Offload,
@@ -172,13 +174,16 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     /// De groep van `config.domain` onder het recht `right` van de geclaimde
     /// lease ([`crate::writer::claim`], [`crate::writer::Lease::right`]).
     /// `store` is de store van de eigenaar (alleen bij het openen gebruikt),
-    /// `millis` de wandklok (Unix-milliseconden), `report` hoort wat er
-    /// gebeurt, en op `offload` lopen de pomp en het onderhoud.
+    /// `millis` de wandklok (Unix-milliseconden), `mono` de monotone klok
+    /// (ms, dezelfde als [`Storage::monotonic_millis`] van de opslag),
+    /// `report` hoort wat er gebeurt, en op `offload` lopen de pomp en het
+    /// onderhoud.
     pub fn new(
         config: Config,
         store: Rc<RefCell<S>>,
         right: Right,
         millis: fn() -> i64,
+        mono: fn() -> u64,
         report: Box<dyn Report + 'h>,
         offload: &'h dyn Offload,
     ) -> Self {
@@ -187,6 +192,7 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
             store,
             right,
             millis,
+            mono,
             report,
             offload,
             files: RefCell::new(Vec::new()),
@@ -215,8 +221,7 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     /// Waar de lease nu staat ([`Phase`]): `Unconfirmed` laat writes wachten,
     /// `Lost` sluit.
     pub fn phase(&self) -> Phase {
-        self.right
-            .phase(u64::try_from((self.millis)()).unwrap_or(u64::MAX))
+        self.right.phase((self.mono)())
     }
     fn now(&self) -> Result<Time> {
         time_at((self.millis)())

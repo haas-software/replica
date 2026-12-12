@@ -7,7 +7,7 @@
 //! alias naar hetzelfde bestand bestaat dus niet. Eén eigenaar per map, zoals
 //! het [`Storage`]-contract eist: er is geen OS-locking.
 //!
-//! Entropie komt uit `/dev/urandom`, de klok is `SystemTime`. Deze module is
+//! Entropie komt uit `/dev/urandom`, de klok is `SystemTime`, de monotone klok `Instant`. Deze module is
 //! er alleen met de feature `std`; op HopOS is `replica-hopos` de opslag.
 //!
 //! [`Dir::volatile`] slaat de `fsync` over: op macOS is `sync_all` een
@@ -22,7 +22,8 @@ use std::{
     io::{ErrorKind, Read},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::OnceLock,
+    time::{Instant, SystemTime, UNIX_EPOCH},
     vec::Vec,
 };
 
@@ -206,5 +207,10 @@ impl Storage for Dir {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::IO)?;
         i64::try_from(since.as_millis()).map_err(|_| Error::IO)
+    }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        // Eén beginpunt per proces: elk handvat op elke map leest dezelfde klok.
+        static START: OnceLock<Instant> = OnceLock::new();
+        u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).map_err(|_| Error::IO)
     }
 }

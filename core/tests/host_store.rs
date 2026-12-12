@@ -28,6 +28,13 @@ fn now() -> Time {
         .unwrap();
     Time::unix(d.as_secs() as i64, d.subsec_nanos()).unwrap()
 }
+/// The monotonic clock of this process, as every `Dir` reads it.
+fn mono() -> u64 {
+    Dir::new(std::env::temp_dir())
+        .unwrap()
+        .monotonic_millis()
+        .unwrap()
+}
 fn config() -> Config {
     Config::new(
         "scoot/test/tenant",
@@ -81,7 +88,8 @@ fn a_second_node_restores_from_the_directory_store() {
     // Node A: claim, prepare, SQL, sync, stop.
     let mut local_a = Dir::new(root.join("a")).unwrap();
     let mut lease = DirLease::new(&bucket, lease_key).unwrap();
-    let Role::Writer(w) = writer::claim(&mut local_a, &mut lease, "node-a", 30_000, now()).unwrap()
+    let Role::Writer(w) =
+        writer::claim(&mut local_a, &mut lease, "node-a", 30_000, now(), mono()).unwrap()
     else {
         panic!("an empty lease makes a writer");
     };
@@ -93,6 +101,7 @@ fn a_second_node_restores_from_the_directory_store() {
         "node-b",
         30_000,
         now(),
+        mono(),
     )
     .unwrap();
     assert!(matches!(role, Role::Reader { leader: Some(ref l) } if l.starts_with("node-a#")));
@@ -123,9 +132,12 @@ fn a_second_node_restores_from_the_directory_store() {
     }
     // A renews once and stops: nothing is released, the lease expires.
     let mut w = w;
-    assert!(matches!(w.renew(&mut lease, now()), Phase::Valid(_)));
+    assert!(matches!(
+        w.renew(&mut lease, now(), mono()),
+        Phase::Valid(_)
+    ));
     w.right().revoke();
-    assert_eq!(w.renew(&mut lease, now()), Phase::Lost);
+    assert_eq!(w.renew(&mut lease, now(), mono()), Phase::Lost);
     let generation = w.generation();
 
     // Node B: een lege lokale map, dezelfde store: restore, geverifieerd.
@@ -133,11 +145,11 @@ fn a_second_node_restores_from_the_directory_store() {
     let mut local_b = Dir::new(root.join("b")).unwrap();
     let later = Time::unix(now().seconds() + 31, 0).unwrap();
     assert!(matches!(
-        writer::claim(&mut local_b, &mut lease_b, "node-b", 30_000, now()).unwrap(),
+        writer::claim(&mut local_b, &mut lease_b, "node-b", 30_000, now(), mono()).unwrap(),
         Role::Reader { .. }
     ));
     let Role::Writer(w) =
-        writer::claim(&mut local_b, &mut lease_b, "node-b", 30_000, later).unwrap()
+        writer::claim(&mut local_b, &mut lease_b, "node-b", 30_000, later, mono()).unwrap()
     else {
         panic!("an expired lease makes a writer");
     };

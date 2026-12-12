@@ -101,6 +101,7 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
             "a",
             TTL,
             at(0),
+            0,
         )
         .unwrap(),
     );
@@ -144,6 +145,7 @@ fn a_late_manifest_of_the_old_writer_never_wins_and_restore_keeps_working() {
                     "b",
                     TTL,
                     at(31_000),
+                    31_000,
                 )
                 .unwrap(),
             );

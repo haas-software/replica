@@ -331,6 +331,11 @@ impl Storage for Fs {
     fn unix_millis(&mut self) -> Result<i64> {
         Ok(1_790_765_296_000 + self.clock.get())
     }
+    /// De monotone klok van deze node: dezelfde `clock`, zonder de epoch. Een
+    /// toets die de wandklok laat verspringen, zet `wall_step`.
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        Ok(u64::try_from(self.clock.get()).unwrap_or(0))
+    }
 }
 /// De lease zoals de store hem van deze eigenaar teruggeeft, voor
 /// [`replica_core::owner::Maintenance::run`].
@@ -349,7 +354,16 @@ pub(crate) fn lease_of<S>(
 pub(crate) fn writer() -> Right {
     let now = Time::unix(1_790_765_296, 0).unwrap();
     let ttl = 10 * 365 * 86_400_000;
-    match claim(&mut Fs::default(), &mut MemBackend::new(), "test", ttl, now).unwrap() {
+    match claim(
+        &mut Fs::default(),
+        &mut MemBackend::new(),
+        "test",
+        ttl,
+        now,
+        0,
+    )
+    .unwrap()
+    {
         Role::Writer(lease) => lease.right(),
         Role::Reader { .. } => unreachable!("een lege lease geeft een schrijver"),
     }

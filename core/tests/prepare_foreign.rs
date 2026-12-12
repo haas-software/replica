@@ -35,13 +35,17 @@ fn at(ms: i64) -> Time {
     let ms = 1_790_765_296_000 + ms;
     Time::unix(ms / 1000, (ms % 1000) as u32 * 1_000_000).unwrap()
 }
+/// The monotonic clock (ms) at the moment of `at(ms)`.
+fn mono(ms: i64) -> u64 {
+    u64::try_from(ms).unwrap()
+}
 fn config() -> Config {
     let mut config = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
     config.interval = 1;
     config
 }
 fn writer(lease: &mut MemBackend, node: &str, t: i64) -> Right {
-    match claim(&mut Fs::default(), lease, node, TTL, at(t)).unwrap() {
+    match claim(&mut Fs::default(), lease, node, TTL, at(t), mono(t)).unwrap() {
         Role::Writer(w) => w.right(),
         Role::Reader { leader } => panic!("lezer, leider {leader:?}"),
     }

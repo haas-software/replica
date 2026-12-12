@@ -64,4 +64,9 @@ pub trait Storage {
     fn random(&mut self, dst: &mut [u8]) -> Result;
     /// Geeft de UTC-klok in milliseconden sinds de Unix-epoch.
     fn unix_millis(&mut self) -> Result<i64>;
+    /// Milliseconden op een klok die nooit terugloopt of verspringt (sinds een
+    /// vast moment van deze node, bijvoorbeeld de boot): voor deadlines. De
+    /// UTC-klok kan door een correctie verspringen; een deadline daarop rekte
+    /// het schrijfrecht van een lease op (12-12-2026, review van replica v4).
+    fn monotonic_millis(&mut self) -> Result<u64>;
 }

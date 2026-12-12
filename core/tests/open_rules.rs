@@ -39,6 +39,10 @@ fn at(ms: i64) -> Time {
     let ms = 1_790_765_296_000 + ms;
     Time::unix(ms / 1000, (ms % 1000) as u32 * 1_000_000).unwrap()
 }
+/// The monotonic clock (ms) at the moment of `at(ms)`.
+fn mono(ms: i64) -> u64 {
+    u64::try_from(ms).unwrap()
+}
 fn config() -> Config {
     let mut config = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
     config.interval = 1;
@@ -181,6 +185,9 @@ impl Storage for Power<'_> {
     fn unix_millis(&mut self) -> replica_sqlite::Result<i64> {
         self.fs.unix_millis()
     }
+    fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
+        self.fs.monotonic_millis()
+    }
 }
 /// A copy of the lease as it stands, so one scenario can go on in two ways.
 fn copy(lease: &mut MemBackend) -> MemBackend {
@@ -193,7 +200,7 @@ fn copy(lease: &mut MemBackend) -> MemBackend {
 /// right, and whether this life follows the previous life of the volume.
 fn take(fs: &mut Fs, lease: &mut MemBackend, node: &str, t: i64) -> (Right, bool) {
     fs.clock.set(t);
-    match claim(&mut Fs::default(), lease, node, TTL, at(t)).unwrap() {
+    match claim(&mut Fs::default(), lease, node, TTL, at(t), mono(t)).unwrap() {
         Role::Writer(held) => {
             let follows = take_over(fs, &held).unwrap();
             // Each scenario has one file and compares it with the store right
