@@ -7,7 +7,7 @@ use replica_core::{
     owner::{Config, Replica},
     time::Time,
     writer::{
-        Backend, Lease, LeaseState, MemBackend, Phase, ReadOnly, Role, claim,
+        Backend, Lease, LeaseState, MemBackend, Phase, Role, claim,
         discovery::{self, Error as LeaseError},
         settled, take_over,
     },
@@ -696,39 +696,4 @@ fn a_transaction_in_flight_finishes_after_the_deadline() {
     let mut s = db.prepare(c"PRAGMA integrity_check").unwrap();
     assert!(s.step().unwrap());
     assert_eq!(s.column(0).unwrap(), replica_sqlite::Value::Text("ok"));
-}
-#[test]
-fn reader_storage_refuses_every_write() {
-    let _sqlite = SQLITE.lock().unwrap();
-    let mut fs = Fs::default();
-    let mut heap = vec![0u64; 512 * 1024];
-    {
-        // SAFETY: Eén engine tegelijk in deze toets.
-        let mut engine = unsafe { Engine::initialize(&mut heap, &mut fs) }.unwrap();
-        let mut db = engine.open(c"db").unwrap();
-        db.execute(c"CREATE TABLE item(v INTEGER); INSERT INTO item VALUES(1)")
-            .unwrap();
-    }
-    let before = fs
-        .files
-        .iter()
-        .find(|f| f.name == "db")
-        .unwrap()
-        .data
-        .clone();
-    let mut reader = ReadOnly(&mut fs);
-    {
-        // SAFETY: De vorige engine is gesloten.
-        let mut engine = unsafe { Engine::initialize(&mut heap, &mut reader) }.unwrap();
-        let e = engine.open(c"db").err().unwrap();
-        assert_eq!(e.code & 0xff, replica_sqlite::Error::READONLY.code);
-        let mut db = engine.open_read_only(c"db").unwrap();
-        let mut s = db.prepare(c"SELECT count(*) FROM item").unwrap();
-        assert!(s.step().unwrap());
-        drop(s);
-        let e = db.execute(c"INSERT INTO item VALUES(2)").unwrap_err();
-        assert_eq!(e.code & 0xff, replica_sqlite::Error::READONLY.code);
-    }
-    let after = fs.files.iter().find(|f| f.name == "db").unwrap();
-    assert_eq!(after.data, before);
 }

@@ -298,12 +298,6 @@ impl Intent {
             .as_ref()
             .map_or_else(crate::capture::Stats::default, Batch::stats)
     }
-    /// Is het manifest al eens naar de store gestuurd? Dan kan het daar nog
-    /// landen, wat de uitkomst van die poging ook was: de intentie mag alleen
-    /// nog met dezelfde bytes opnieuw, nooit worden opgegeven.
-    pub fn is_tried(&self) -> bool {
-        self.tried.get()
-    }
     /// De intentie van een increment duurzaam naast de spool, zodat een
     /// herstart haar opnieuw kan versturen. Een snapshot krijgt een leeg
     /// record: die begint na een herstart opnieuw vanaf de lokale database.

@@ -218,24 +218,6 @@ impl Tracking {
     pub const fn page_limit(&self) -> u32 {
         self.dirty.limit()
     }
-    /// Bevestigt een capture die de dirty set niet vooraf afnam. Bij nieuwe writes
-    /// blijft de superset staan: een pagina opnieuw verzenden is veilig.
-    pub fn acknowledge<B: Storage>(
-        &mut self,
-        b: &mut B,
-        generation: &str,
-        sequence: u64,
-        revision: u64,
-        full: bool,
-    ) -> Result<bool> {
-        if revision > self.revision || (self.needs_snapshot() && !full) {
-            return Err(Error::State);
-        }
-        if revision == self.revision {
-            self.dirty.clear();
-        }
-        self.committed(b, generation, sequence, revision, full)
-    }
     /// De eigenaar heeft zojuist een capture gemaakt (de bron was exclusief):
     /// wat vanaf nu geschreven wordt, telt als na die capture geschreven.
     pub fn captured(&mut self) {
@@ -245,18 +227,6 @@ impl Tracking {
     /// wat een beeld over meer rustmomenten opnieuw moet lezen.
     pub fn rewritten(&self) -> Result<Vec<u32>> {
         self.rewritten.numbers()
-    }
-    /// Een hervatte capture na een herstart: wat sindsdien geschreven is, staat
-    /// niet meer per pagina bekend, dus elke dirty pagina blijft dirty als de
-    /// bevestiging komt (een veilige superset).
-    pub fn resume_capture(&mut self) -> Result {
-        for page in self.dirty.numbers()? {
-            self.rewritten.add(page)?;
-        }
-        // Een revisie verder dan het beeld: de bevestiging neemt dan nooit het
-        // pad "niets geschreven sinds de capture" dat de hele dirty set wist.
-        self.revision = self.revision.checked_add(1).ok_or(Error::Limit)?;
-        Ok(())
     }
     /// Bevestigt een gepubliceerde capture. Zonder writes erna wordt de hele
     /// dirty set leeg; met writes erna vallen alleen de meegenomen pagina's weg
@@ -293,19 +263,6 @@ impl Tracking {
     /// Niet toe te wijzen writes vereisen een volledig snapshot.
     pub const fn needs_snapshot(&self) -> bool {
         self.unknown || self.journal.broken
-    }
-    /// Dirty-nummers afnemen voor een capture; het log behoudt ze tot publicatie.
-    pub fn take(&mut self) -> Result<Vec<u32>> {
-        let pages = self.dirty.numbers()?;
-        self.dirty.clear();
-        Ok(pages)
-    }
-    /// Een mislukte capture/publicatie geeft de afgenomen nummers terug.
-    pub fn put_back(&mut self, pages: &[u32]) -> Result {
-        for &p in pages {
-            self.dirty.add(p)?;
-        }
-        Ok(())
     }
     /// Hoeveel pagina's het dirty log bij deze marker noemt, zonder het log
     /// te herschrijven: wat lokaal nog niet gepubliceerd is. [`Error::Corrupt`]
@@ -365,7 +322,9 @@ impl Tracking {
         pages.extend(log.pages());
         self.page_size = page_size;
         self.dirty.clear();
-        self.put_back(&pages)?;
+        for &p in &pages {
+            self.dirty.add(p)?;
+        }
         // Bewaar de gekozen kant als de nieuwe rewrite onderweg faalt.
         self.journal.active = if a.as_deref().is_some_and(|bytes| {
             dirty::Log::decode(bytes).is_ok_and(|l| {
@@ -386,7 +345,7 @@ impl Tracking {
     }
     /// Pas na bevestigde manifest- én lokale markerpublicatie het log herschrijven.
     /// `captured_revision` voorkomt een clean-marker over nieuwere databasewrites.
-    pub fn committed<B: Storage>(
+    fn committed<B: Storage>(
         &mut self,
         b: &mut B,
         generation: &str,

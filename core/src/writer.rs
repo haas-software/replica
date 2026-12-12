@@ -4,7 +4,7 @@
 //! niet kan bijhouden, stopt met schrijven. De wederzijdse uitsluiting woont
 //! in de backend: elke claim en vernieuwing is een voorwaardelijke schrijf op
 //! de laatst geziene handle (S3: `If-None-Match: *` en `If-Match: <etag>`).
-//! Wie de lease niet krijgt, is lezer ([`ReadOnly`]).
+//! Wie de lease niet krijgt, is lezer ([`Role::Reader`]).
 //!
 //! # Eén eigenaar: de leasetaak
 //!
@@ -60,10 +60,9 @@ use crate::{Error, Result, local, local::Name, object::StoreError, string};
 use crate::{manifest::hex, time::Time};
 use alloc::{format, rc::Rc, string::String};
 use core::cell::Cell;
-use core::ffi::CStr;
 pub use hop_discovery::{self as discovery, Backend, LeaseState, MemBackend};
 use hop_discovery::{Claim, Discovery, RenewOp};
-use replica_sqlite::{FileId, OpenFlags, Storage};
+use replica_sqlite::Storage;
 /// De kortste lease, zoals de HopOS-bewoner: een renew en een trage lees
 /// passen er dan nog in.
 pub const MIN_TTL_MS: u64 = 15_000;
@@ -453,53 +452,4 @@ pub fn settled<B: Storage>(b: &mut B, right: &Right) -> Result {
     let name = Name::new(TOKEN)?;
     let token = format!("{} {}", right.token(), suffix(right.owner()));
     local::write(b, &name, token.as_bytes())
-}
-/// De opslag van een lezer: alleen lezen, iedere write is `SQLITE_READONLY`.
-///
-/// Open SQLite ook zelf read-only; dit is de grens eronder, voor het geval
-/// een verbinding of pragma toch probeert te schrijven.
-pub struct ReadOnly<'a, B: Storage>(pub &'a mut B);
-impl<B: Storage> Storage for ReadOnly<'_, B> {
-    fn cooperate(&mut self) -> replica_sqlite::Result {
-        self.0.cooperate()
-    }
-    fn open(&mut self, name: &CStr, flags: OpenFlags) -> replica_sqlite::Result<FileId> {
-        if flags.is_writable() || flags.is_create() {
-            return Err(replica_sqlite::Error::READONLY);
-        }
-        self.0.open(name, flags)
-    }
-    fn close(&mut self, file: FileId) -> replica_sqlite::Result {
-        self.0.close(file)
-    }
-    fn read(&mut self, file: FileId, offset: u64, dst: &mut [u8]) -> replica_sqlite::Result<usize> {
-        self.0.read(file, offset, dst)
-    }
-    fn write(&mut self, _: FileId, _: u64, _: &[u8]) -> replica_sqlite::Result {
-        Err(replica_sqlite::Error::READONLY)
-    }
-    fn truncate(&mut self, _: FileId, _: u64) -> replica_sqlite::Result {
-        Err(replica_sqlite::Error::READONLY)
-    }
-    fn sync(&mut self, _: FileId, _: i32) -> replica_sqlite::Result {
-        Err(replica_sqlite::Error::READONLY)
-    }
-    fn size(&mut self, file: FileId) -> replica_sqlite::Result<u64> {
-        self.0.size(file)
-    }
-    fn remove(&mut self, _: &CStr, _: bool) -> replica_sqlite::Result {
-        Err(replica_sqlite::Error::READONLY)
-    }
-    fn exists(&mut self, name: &CStr) -> replica_sqlite::Result<bool> {
-        self.0.exists(name)
-    }
-    fn random(&mut self, dst: &mut [u8]) -> replica_sqlite::Result {
-        self.0.random(dst)
-    }
-    fn unix_millis(&mut self) -> replica_sqlite::Result<i64> {
-        self.0.unix_millis()
-    }
-    fn monotonic_millis(&mut self) -> replica_sqlite::Result<u64> {
-        self.0.monotonic_millis()
-    }
 }

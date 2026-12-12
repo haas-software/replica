@@ -2,7 +2,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
-    Result, dirty,
+    Result,
+    capture::Plan,
+    dirty,
     local::{self, Name},
     tracking::{CleanMarker, Tracking},
 };
@@ -27,6 +29,24 @@ fn write(t: &mut Tracking, b: &mut Fs, offset: u64, bytes: &[u8]) {
     v.write(id, offset, bytes).unwrap();
     v.sync(id, 3).unwrap();
     v.close(id).unwrap();
+}
+/// De eigenaar neemt een beeld (`previous`: de grootte bij het vorige, een
+/// snapshot zonder) en de store bevestigt het als `sequence`.
+fn publish(t: &mut Tracking, b: &mut Fs, generation: &str, sequence: u64, previous: Option<u64>) {
+    let capture = Plan::new(
+        b,
+        Name::new("db").unwrap(),
+        t,
+        previous.is_none(),
+        previous.unwrap_or(0),
+        65536,
+    )
+    .unwrap()
+    .unwrap()
+    .run(b)
+    .unwrap();
+    t.acknowledge_capture(b, generation, sequence, &capture)
+        .unwrap();
 }
 #[test]
 fn dirty_durable_before_database_and_marker_before_write() {
@@ -54,14 +74,14 @@ fn dirty_durable_before_database_and_marker_before_write() {
         .position(|e| e.0 == "db" && e.1 == "sync")
         .unwrap();
     assert!(marker < main && log < main_sync);
-    assert_eq!(t.take().unwrap(), [1]);
-    t.committed(&mut b, "generation", 1, t.revision(), true)
-        .unwrap();
+    assert_eq!(t.pending().unwrap(), [1]);
+    publish(&mut t, &mut b, "generation", 1, None);
+    assert!(t.pending().unwrap().is_empty());
     write(&mut t, &mut b, 512, &[7; 512]);
     let mut cold = b.cold();
     let mut restart = Tracking::new(Name::new("db").unwrap(), 100).unwrap();
     restart.recover(&mut cold, "generation", 1, 512).unwrap();
-    assert_eq!(restart.take().unwrap(), [2]);
+    assert_eq!(restart.pending().unwrap(), [2]);
 }
 #[test]
 fn uncertain_header_never_sends_later_appends_to_old_log() {
@@ -70,16 +90,17 @@ fn uncertain_header_never_sends_later_appends_to_old_log() {
             let mut b = Fs::default();
             let mut t = Tracking::new(Name::new("db").unwrap(), 100).unwrap();
             write(&mut t, &mut b, 0, &header());
-            t.take().unwrap();
-            t.committed(&mut b, "generation", 1, t.revision(), true)
-                .unwrap();
+            publish(&mut t, &mut b, "generation", 1, None);
             write(&mut t, &mut b, 512, &[2; 512]);
-            t.take().unwrap();
-            let revision = t.revision();
+            let capture = Plan::new(&mut b, Name::new("db").unwrap(), &t, false, 512, 65536)
+                .unwrap()
+                .unwrap()
+                .run(&mut b)
+                .unwrap();
             // Schrijven ná capture houdt pagina 3 over voor de logrewrite met records.
             write(&mut t, &mut b, 1024, &[3; 512]);
             b.fail = Some((b.ops + fail, after));
-            let result = t.committed(&mut b, "generation", 2, revision, false);
+            let result = t.acknowledge_capture(&mut b, "generation", 2, &capture);
             assert!(result.is_err());
             b.fail = None;
             write(&mut t, &mut b, 1536, &[4; 512]);
@@ -125,10 +146,10 @@ fn actual_sqlite_changes_are_recoverable_and_rollback_is_a_safe_superset() {
         let mut db = engine.open(c"db").unwrap();
         db.execute(c"CREATE TABLE item(id INTEGER PRIMARY KEY,value TEXT); BEGIN; INSERT INTO item(value) VALUES('eerste'); COMMIT; BEGIN; INSERT INTO item(value) VALUES('rollback'); ROLLBACK").unwrap();
     }
-    let first = t.take().unwrap();
+    let first = t.pending().unwrap();
     assert_eq!(t.page_size(), 4096);
     assert!(first.contains(&1) && first.contains(&2));
-    t.committed(&mut b, "sql", 1, t.revision(), true).unwrap();
+    publish(&mut t, &mut b, "sql", 1, None);
     {
         let mut v = t.wrap(&mut b, &mut marker);
         // SAFETY: De vorige engine is gedropt, dezelfde eigenaar en heap.
@@ -140,7 +161,7 @@ fn actual_sqlite_changes_are_recoverable_and_rollback_is_a_safe_superset() {
     let mut cold = b.cold();
     let mut recovered = Tracking::new(Name::new("db").unwrap(), 65536).unwrap();
     recovered.recover(&mut cold, "sql", 1, 4096).unwrap();
-    let pages = recovered.take().unwrap();
+    let pages = recovered.pending().unwrap();
     assert!(pages.contains(&1) && pages.contains(&2));
     {
         let mut v = recovered.wrap(&mut cold, &mut marker);
@@ -169,8 +190,7 @@ fn repeated_cold_recovery_keeps_writes_after_the_previous_recovery() {
     let mut b = Fs::default();
     let mut t = Tracking::new(Name::new("db").unwrap(), 100).unwrap();
     write(&mut t, &mut b, 0, &header());
-    t.acknowledge(&mut b, "generation", 1, t.revision(), true)
-        .unwrap();
+    publish(&mut t, &mut b, "generation", 1, None);
     for page in 2..=5 {
         let mut cold = b.cold();
         let mut recovered = Tracking::new(Name::new("db").unwrap(), 100).unwrap();
