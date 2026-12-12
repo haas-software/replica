@@ -287,16 +287,24 @@ impl Layout {
     ///   stuurt een schrijver dezelfde sleutel met dezelfde bytes opnieuw en
     ///   ontstaat zo'n paar niet meer; bestaande archieven blijven leesbaar.
     ///
-    /// Het token stijgt nooit terug langs de keten: de lease is monotoon, dus
-    /// een raw-commit met een lager token dan zijn voorganger (de snapshot
-    /// of de raw-commit vóór hem) is geschreven door iemand die de lease al
-    /// kwijt was, op een geschiedenis die de houder niet meer had (een late
-    /// PUT, of een herstel van vóór de overname dat later nog publiceerde).
-    /// De keten eindigt vóór zo'n commit, met alles wat erna komt: een
-    /// herstel geeft dan de database van de laatste houder, nooit een mengsel
-    /// van twee (garantie 2; 12-12-2026, tweede review van v4). Token nul is
-    /// van vóór de tokens en wordt niet vergeleken. De volgende publicatie
-    /// van de houder op die sequence wint weer gewoon op zijn token.
+    /// Het token daalt nooit langs de keten van één geschiedenis: de lease
+    /// is monotoon, en elk manifest is later gemaakt dan zijn voorganger
+    /// (`at` stijgt strikt). Een raw-commit met een lager token dan zijn
+    /// voorganger (de snapshot of de raw-commit vóór hem) die ook niet ná
+    /// die voorganger gemaakt is, komt dus van iemand die de lease al kwijt
+    /// was, op een geschiedenis die de houder niet meer had: het restant van
+    /// een vorige houder achter een herstel van vóór de overname dat later
+    /// nog publiceerde, of een late PUT. De keten eindigt vóór zo'n commit,
+    /// met alles wat erna komt: een herstel geeft dan de database van de
+    /// laatste houder, nooit een mengsel van twee (garantie 2; 12-12-2026,
+    /// tweede review van v4). De volgende publicatie van de houder op die
+    /// sequence wint weer gewoon op zijn token.
+    ///
+    /// Het token alleen beslist dit niet: een archief van vóór v4.0.0 heeft
+    /// tokens die opnieuw bij 1 begonnen (de lease werd verwijderd), en een
+    /// store waarvan het leaseobject verdween telt ook opnieuw. Daar daalt
+    /// het token in één geschiedenis, maar loopt `at` door; zo'n keten blijft
+    /// heel. Token nul is van vóór de tokens en wordt niet vergeleken.
     pub fn new(snapshot: Manifest, mut commits: Vec<Manifest>, prefix: &str) -> Result<Self> {
         snapshot.validate(prefix)?;
         if snapshot.level != 0 || snapshot.first != 1 || snapshot.sequence != 1 {
@@ -340,15 +348,16 @@ impl Layout {
             return Err(Error::Corrupt);
         }
         // De keten eindigt vóór een raw-commit met een lager token dan zijn
-        // voorganger (de raw-commits staan hier vooraan, op sequence).
-        let mut token = snapshot.lease;
+        // voorganger die ook niet ná hem gemaakt is (de raw-commits staan
+        // hier vooraan, op sequence).
+        let (mut token, mut at) = (snapshot.lease, snapshot.at);
         let mut end = None;
         for m in commits.iter().filter(|m| m.level == 0) {
-            if m.lease != 0 && m.lease < token {
+            if m.lease != 0 && m.lease < token && m.at <= at {
                 end = Some(m.sequence);
                 break;
             }
-            token = token.max(m.lease);
+            (token, at) = (token.max(m.lease), m.at);
         }
         if let Some(end) = end {
             commits.retain(|m| m.first < end);

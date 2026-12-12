@@ -114,7 +114,7 @@ host runs the lease task, the pump and the rest moments.
 |---|---|---|---|
 | core: lease (`writer`) | Hop lease with CAS; one lease task; `Phase` in the `Right`; token raised on every claim; the local token (`take_over`, `settled`) | write window 2/3 of the TTL on a monotonic clock; an unanswered store is `Unconfirmed`, not lost; on revoke one last conditional write with `expires_at = now`, only when the data lane is idle | delete, release, token reset, adopt, regain, reclaim, shared renewal, a second claimer, `ReadOnly` storage (a reader's host has its own) |
 | core: publish (`owner`, `replication`, `capture`, `tracking`) | capture, send, acknowledge; the durable intent; the right before every PUT; `put_new` on fixed keys; dirty tracking durable before the database sync; `Tracker` (haasbase) | sequential uploads; the whole dirty superset after a capture; an interrupted snapshot starts fresh; a snapshot read in steps follows a database that grows and is not published with a hole; no capture next to a hot journal | uncertain-manifest resolve, snapshot-upload resume, the three-step publish on the owner, the inline path, inline maintenance, the shadow (off-owner capture), the publish without a right (`Batch::capture`, `Batch::publish`, `Capture::read`), `Marker::repair_from` |
-| core: open and restore (`prepare`, `restore`) | `open_local` for a following life; five rules otherwise; one steppable restore with host verification, always to scratch; the marker removed before the first restored page; a chain that ends at a raw manifest with a lower token than its predecessor; `adopt_local` (seeder, Spin) | `open_local` never creates a file; the store wins over unpublished local pages and says so; `settle` for a host that restores in steps; the install is a copy, not a rename | `Unproven`, `ForeignAhead`, any outcome that keeps a database closed, a second restore implementation, a second restore mode (straight into the destination), the count of dropped pages, a restore installed in a later life |
+| core: open and restore (`prepare`, `restore`) | `open_local` for a following life; five rules otherwise; one steppable restore with host verification, always to scratch; the marker removed before the first restored page; a chain that ends at a raw manifest with a lower token than its predecessor and no later time; `adopt_local` (seeder, Spin) | `open_local` never creates a file; the store wins over unpublished local pages and says so; `settle` for a host that restores in steps; the install is a copy, not a rename | `Unproven`, `ForeignAhead`, any outcome that keeps a database closed, a second restore implementation, a second restore mode (straight into the destination), the count of dropped pages, a restore installed in a later life |
 | core: maintenance (`maintenance`, `compact`) | compaction windows, retention schedule, generation cleanup, bounded deletes, the lease read before deletes, `current` moved back by the holder | at most once a minute; a late `current` of a dead writer is repaired here, not prevented | `current` with `If-Match`, maintenance inside a publish |
 | core: group, lanes, publications | several databases under one lease; per database its own interval and backoff; `flush` says what is not published; capture numbers; `Publications::hold` (the server's year drill) | not atomic across databases; `flush` waits 1.5 s at most | `keep_lease`, `adopt`, `standing`, a registry lease beside the writer lease, `Group::prepare` (the host opens with `settle` / `open_local` / `create`) |
 | core: reader | `prepare::mirror`: full restore at open (undecided, see below) | never follows | incremental `follow` |
@@ -142,12 +142,15 @@ The table is a summary; the sections below are normative.
   the generation.
 - Every manifest carries the token. Two raw manifests on one sequence are
   never `Corrupt`: the highest token wins, then the latest `at`.
-- **Read-side fencing.** The token never goes down along a chain. A raw
+- **Read-side fencing.** In one history the token never goes down and every
+  manifest is made after its predecessor (`at` rises strictly). A raw
   manifest with a lower token than its predecessor (the snapshot or the raw
-  before it) was written on a history the holder no longer had; the chain
-  ends before it (`Layout::new`), so a restore gives the last holder's
-  database and never a mix of two (guarantee 2). Token 0 (before tokens) is
-  not compared.
+  before it) that was not made after it was written on a history the holder
+  no longer had; the chain ends before it (`Layout::new`), so a restore
+  gives the last holder's database and never a mix of two (guarantee 2).
+  The token alone does not decide: an archive from before v4.0.0 has tokens
+  that restarted at 1, in one history whose time goes on, and it stays
+  whole. Token 0 (before tokens) is not compared.
 - `take_over` says whether this life follows the volume's previous one. The
   local token moves at once when it follows, otherwise only at `settled`,
   after every local file passed `settle` or a restore.
@@ -445,7 +448,7 @@ the scope above. What the two review rounds landed:
   steps 42 ms per 4 MiB segment on average, 62 ms at most (compressed, an
   `fsync` per segment). This replaced the shadow;
 - read-side fencing: the chain ends at a raw manifest with a lower token
-  than its predecessor (`Layout::new`);
+  than its predecessor that was not made after it (`Layout::new`);
 - removed in the first round: the shadow (`shadow.rs`, `arm`/`disarm`, the
   VFS hook, `.replica-shadow`), `Replica::marker()`, `Replica::settle`, the
   dead `put_manifest` branch, `archive::points`, `Lease::previous()`,

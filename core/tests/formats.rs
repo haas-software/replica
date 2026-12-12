@@ -423,3 +423,64 @@ fn duplicate_raw_sequence_keeps_the_highest_lease_token() {
         (2, start.seconds() + 3)
     );
 }
+/// Read-side fencing: the chain ends before a raw manifest with a lower token
+/// than its predecessor that was not made after it (what an earlier holder
+/// left behind a later one). A token that only went down (an archive from
+/// before v4.0.0, where a deleted lease restarted at 1) is one history: its
+/// time goes on, and the chain stays whole.
+#[test]
+fn the_chain_ends_at_a_lower_token_that_is_not_later_than_its_predecessor() {
+    let start = Manifest::decode(MAN, PREFIX).unwrap().at;
+    let token = |seq, seconds, lease| {
+        let mut m = raw(seq, start.seconds() + seconds);
+        m.lease = lease;
+        m
+    };
+    let snapshot = || Manifest::decode(MAN, PREFIX).unwrap();
+    let sequences =
+        |l: &Layout| -> Vec<u64> { l.plan(None).unwrap().iter().map(|m| m.sequence).collect() };
+    // Holder 4 published 3 at second 11 on a state of sequence 2; the earlier
+    // holder 3 had gone on to 3 and 4 before (seconds 7 and 8). Its 3 loses
+    // the sequence, its 4 ends the chain: never 4's 3 under 3's 4.
+    let l = Layout::new(
+        snapshot(),
+        vec![
+            token(2, 2, 1),
+            token(3, 7, 3),
+            token(4, 8, 3),
+            token(5, 9, 3),
+            token(3, 11, 4),
+        ],
+        PREFIX,
+    )
+    .unwrap();
+    assert_eq!(sequences(&l), [1, 2, 3]);
+    assert_eq!(l.commits().last().unwrap().lease, 4);
+    // The holder's own next publication on that sequence wins again.
+    let l = Layout::new(
+        snapshot(),
+        vec![
+            token(2, 2, 1),
+            token(3, 11, 4),
+            token(4, 8, 3),
+            token(4, 12, 4),
+        ],
+        PREFIX,
+    )
+    .unwrap();
+    assert_eq!(sequences(&l), [1, 2, 3, 4]);
+    // A token that went down while time went on: one history, kept whole.
+    // Token 0 (before tokens) is never compared.
+    let l = Layout::new(
+        snapshot(),
+        vec![
+            token(2, 2, 2),
+            token(3, 3, 1),
+            token(4, 4, 0),
+            token(5, 5, 1),
+        ],
+        PREFIX,
+    )
+    .unwrap();
+    assert_eq!(sequences(&l), [1, 2, 3, 4, 5]);
+}
