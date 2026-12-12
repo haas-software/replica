@@ -71,7 +71,7 @@ HopOS/Hop.
 | --- | --- |
 | `segment`, `dirty`, `manifest`, `time` | Bytegelijke vaste fixtures (`core/tests/fixtures`), SHA-256, nanoseconden, lengte-/versiecontrole vóór allocatie, aaneengesloten herstelplan |
 | `tracking` | Marker ongeldig vóór write; dirty-logrecords duurzaam vóór DB-sync; twee slots, header als laatste; foutinjectie op iedere rewritefase |
-| `marker`, `replication` | Previous/repair_from/uncertain, onderdelen vóór manifest, exacte readback na onbekende PUT; een intentie gaat met dezelfde sleutel en bytes opnieuw |
+| `marker`, `replication` | Previous/uncertain, onderdelen vóór manifest, exacte readback na onbekende PUT; een intentie gaat met dezelfde sleutel en bytes opnieuw |
 | `capture` | Consistente lokale spool, per-segment snapshotpaginabereik, gebundelde reads; detectie van externe wijzigingen en ongedekte groei |
 | `prepare` | Openen in vijf regels (zie [group.md](group.md)): ons eigen bevestigde of onderweg zijnde manifest gaat door, een lege, beschadigde of achterlopende store krijgt een nieuwe snapshot vanaf lokaal, anders wint de store (herstel, vervallen pagina's geteld); `open_local` zonder store voor een aansluitend leven; beschadiging onderscheiden van transportproblemen |
 | `restore` | Scratch + verplichte verificatie, duurzame intent, oud journal weg, kopie/barrière, intent weg; koude foutinjectie vóór/na publicatiefasen |

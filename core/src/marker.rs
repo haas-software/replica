@@ -39,8 +39,6 @@ pub struct Marker {
     pub started_at: Time,
     /// Nul of één vorige marker; Vec maakt allocatie faalbaar zonder unsafe Box.
     pub previous: Vec<Marker>,
-    /// Herkomstbewijs na invalidatie, nooit een fallback naar die generatie.
-    pub repair_from: String,
     /// Een uitgezonden manifest waarvan de PUT-uitkomst nog moet worden opgehelderd.
     pub uncertain: u64,
     /// Het fencing-token ([`crate::manifest::Manifest::lease`]) van het laatst
@@ -72,7 +70,6 @@ impl Marker {
             clean: false,
             started_at,
             previous: Vec::new(),
-            repair_from: String::new(),
             uncertain: 0,
             lease: 0,
             uncertain_lease: 0,
@@ -82,13 +79,14 @@ impl Marker {
     }
     /// De marker van een nieuwe snapshotpoging vanaf de lokale database, nog
     /// zonder generatie: de laatste bevestigde publicatie (deze marker als hij
-    /// compleet is, anders zijn `previous`) blijft als `previous` staan, en
-    /// het herkomstbewijs gaat mee.
+    /// compleet is, anders zijn `previous`) blijft als `previous` staan.
     ///
     /// Zonder die basis kan een volgend leven dat niet aansluit niet meer
     /// zien dat de tip van de store onze eigen publicatie is, en wint de
     /// store van een database waar niemand anders in schreef (12-12-2026,
-    /// review van v4: een invalidatie schreef alleen `repair_from`).
+    /// review van v4: een invalidatie schreef alleen `repair_from`, een
+    /// sleutel die sindsdien niet meer geschreven wordt en bij het lezen van
+    /// een oudere marker genegeerd).
     pub fn restart(&self) -> Result<Self> {
         let mut next = Self::new(&self.destination, "", Time::ZERO)?;
         let base = if self.complete {
@@ -96,11 +94,6 @@ impl Marker {
         } else {
             self.previous.first()
         };
-        next.repair_from = string(if self.complete {
-            &self.generation
-        } else {
-            &self.repair_from
-        })?;
         if let Some(base) = base {
             let mut base = base.duplicate()?;
             base.previous.clear();
@@ -126,9 +119,6 @@ impl Marker {
         }
         if !self.generation.is_empty() {
             generation_time(&self.generation)?;
-        }
-        if !self.repair_from.is_empty() {
-            generation_time(&self.repair_from)?;
         }
         for n in [
             self.sequence,
@@ -200,10 +190,6 @@ impl Marker {
             clean: field(o, "clean")?.as_bool().ok_or(Error::Corrupt)?,
             started_at: timestamp(o, "started_at", true)?,
             previous,
-            repair_from: match o.get("repair_from") {
-                Some(v) => string(v.as_str().ok_or(Error::Corrupt)?)?,
-                None => String::new(),
-            },
             uncertain: match o.get("uncertain") {
                 Some(_) => uint(o, "uncertain")?,
                 None => 0,
@@ -254,13 +240,6 @@ impl Marker {
         )?;
         if let Some(old) = self.previous.first() {
             push(&mut o, "previous", old.value(depth + 1)?)?;
-        }
-        if !self.repair_from.is_empty() {
-            push(
-                &mut o,
-                "repair_from",
-                Value::String(string(&self.repair_from)?),
-            )?;
         }
         if self.uncertain != 0 {
             push(&mut o, "uncertain", Value::uint(self.uncertain))?;

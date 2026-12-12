@@ -529,7 +529,7 @@ fn rule_4_a_store_behind_us_in_our_own_generation_is_repaired_from_local() {
     assert_eq!(bucket.data, objects);
     let marker = LocalMarker::load(&mut cold.cold(), Name::new("db").unwrap()).unwrap();
     assert!(!marker.value.complete);
-    assert_eq!(marker.value.repair_from, OLD);
+    assert_eq!(marker.value.previous[0].generation, OLD);
 }
 /// Een lokale database op OLD sequence 1, gepubliceerd onder token `lease`.
 fn published(fs: &mut Fs, clean: bool, lease: u64) -> (LocalMarker, Tracking) {
@@ -774,6 +774,16 @@ fn the_marker_keeps_its_tokens_and_reads_older_markers() {
     assert_eq!(Marker::decode(&bytes).unwrap(), value);
     let older = Marker::decode(plain.as_bytes()).unwrap();
     assert_eq!((older.lease, older.uncertain_lease), (0, 0));
+    // Een marker van vóór 12-12-2026 kan `repair_from` dragen: de sleutel
+    // wordt gelezen en genegeerd, en niet meer geschreven.
+    let with_key = plain.replacen('{', &format!("{{\"repair_from\":\"{OLD}\","), 1);
+    let read = Marker::decode(with_key.as_bytes()).unwrap();
+    assert_eq!(read, older);
+    assert!(
+        !String::from_utf8(read.encode().unwrap())
+            .unwrap()
+            .contains("repair_from")
+    );
     // Een token voor een onzekere sequence die er niet is: beschadigd.
     value.uncertain = 0;
     assert_eq!(value.encode(), Err(Error::Corrupt));

@@ -61,7 +61,6 @@ pub fn renew<B: Storage>(b: &mut B, local: &mut LocalMarker, now: Time) -> Resul
     }
     let generation = marker::new_generation(b, now)?;
     let mut next = Marker::new(&local.value.destination, &generation, now)?;
-    next.repair_from = string(&local.value.repair_from)?;
     let old = if local.value.complete {
         Some(&local.value)
     } else {
@@ -473,7 +472,6 @@ impl Intent {
         local.value.uncertain_lease = 0;
         local.value.lease = self.manifest.lease;
         local.value.previous.clear();
-        local.value.repair_from.clear();
         // Zonder beeld is niet te zeggen welke pagina's schoon werden.
         local.value.clean = false;
         local.save(b)?;

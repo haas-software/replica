@@ -138,7 +138,10 @@ fn a_pending_large_snapshot_or_increment_manifest_that_landed_is_acknowledged_at
             // says what changed since: a new snapshot from the local database.
             assert_eq!(prepared.reason, prepare::Reason::NewSnapshot);
             assert!(!prepared.marker.value.complete);
-            assert_eq!(prepared.marker.value.repair_from, local.value.generation);
+            assert_eq!(
+                prepared.marker.value.previous[0].generation,
+                local.value.generation
+            );
         } else {
             assert_eq!(prepared.reason, prepare::Reason::Continued);
             assert!(prepared.marker.value.complete);
@@ -446,7 +449,7 @@ fn bounded_snapshot_segments_and_counter_failure_never_partially_advance_marker(
     .unwrap();
     assert_eq!(store.data, objects);
     assert_eq!(prepared.reason, prepare::Reason::NewSnapshot);
-    assert_eq!(prepared.marker.value.repair_from, published);
+    assert_eq!(prepared.marker.value.previous[0].generation, published);
     assert_eq!(fs.cold().data("db").unwrap(), source);
     // The snapshot that landed is a complete restore point.
     marker.value.generation = published;

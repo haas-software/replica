@@ -120,14 +120,15 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
         Err(Error::Corrupt)
     ));
     assert_eq!(r.status().reason, Reason::Repair);
-    assert_eq!(r.try_marker().unwrap().repair_from, damaged);
+    // The last confirmed publication stays the base of the new snapshot.
+    assert_eq!(r.try_marker().unwrap().previous[0].generation, damaged);
     assert!(
         support::tick(&mut r, &mut fs, &mut bucket, at(136))
             .unwrap()
             .unwrap()
             .published
     );
-    assert!(r.try_marker().unwrap().repair_from.is_empty());
+    assert!(r.try_marker().unwrap().previous.is_empty());
     let generation = r.try_marker().unwrap().generation.clone();
     r.close();
     assert!(r.vfs(&mut fs).is_err());

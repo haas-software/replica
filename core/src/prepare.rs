@@ -736,7 +736,6 @@ fn acknowledge<B: Storage>(b: &mut B, local: &mut LocalMarker, tip: &Tip) -> Res
     m.lease = manifest.lease;
     m.complete = true;
     m.previous.clear();
-    m.repair_from.clear();
     m.uncertain = 0;
     m.uncertain_lease = 0;
     m.clean = false;
