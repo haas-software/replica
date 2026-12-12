@@ -37,7 +37,8 @@ use replica_core::{
     lanes::{Job, LaneSide, LaneStore, Offload},
     local::Name,
     object::{Object, Parallel, Replies, Store, StoreError},
-    prepare::{self, Options, Reason},
+    owner::Replica,
+    prepare::{self, Options, Reason, Restoring},
     writer::{self, Backend, Lease, LeaseState, Phase, Role, discovery},
 };
 use replica_sqlite::{
@@ -582,6 +583,43 @@ fn write<E: Storage>(
     exec(&mut db, sql);
 }
 
+/// Opens `file` on `node` as a host does in a life that does not follow its
+/// volume's previous one, in its open job: the five rules for a local file
+/// (`Group::settle`), the one restore in steps when the store wins or the
+/// file is not local (`Restoring`, `install`, with `verify`), then
+/// `Group::open_local`; `Group::create` when nobody has it. `true`: restored.
+fn open(
+    group: &TestGroup<'_>,
+    bed: &Bed,
+    node: &str,
+    file: &str,
+    verify: &dyn Fn(&mut Local, &Name) -> replica_core::Result,
+) -> replica_core::Result<bool> {
+    if group.has(file) {
+        return Ok(false);
+    }
+    let mut dir = bed.local(node);
+    let path = CString::new(file).unwrap();
+    if dir.exists(&path)? && group.settle(file, bed.local(node))? {
+        group.open_local(file, dir)?;
+        return Ok(false);
+    }
+    let config = group.replica_config(file)?;
+    let options = Replica::options(&config, group::time_at(millis())?);
+    let mut bucket = bed.bucket();
+    let Some(mut restoring) = Restoring::begin(&mut dir, &mut bucket, &options)? else {
+        group.create(file, dir)?;
+        return Ok(false);
+    };
+    while restoring.step(&mut dir, &mut bucket, usize::MAX)? {}
+    restoring.seal(&mut dir, &options)?;
+    if !prepare::install(&mut dir, &options, |b, name| verify(b, name))? {
+        return Err(Error::State);
+    }
+    group.open_local(file, dir)?;
+    Ok(true)
+}
+
 /// The number `sql` gives on `file` as the holder `keeper` on the empty node
 /// `node` restores it from the bucket.
 fn restored<E: Storage>(
@@ -595,10 +633,7 @@ fn restored<E: Storage>(
     let verify = checker(engine);
     let lanes = Lanes::of(bed, node);
     let (group, _) = group_of(bed, keeper, &Lines::default(), &lanes);
-    assert!(
-        group.prepare(file, bed.local(node), &verify).unwrap(),
-        "restored"
-    );
+    assert!(open(&group, bed, node, file, &verify).unwrap(), "restored");
     let mut handle = bed.local(node);
     let mut vfs = group.vfs(file, &mut handle).unwrap();
     let path = CString::new(file).unwrap();
@@ -617,7 +652,7 @@ fn a_capture_on_its_way_confirms_no_later_write_and_the_owner_never_calls_the_st
     let lanes = Lanes::of(&bed, "a");
     let mut keeper = bed.claim("a").unwrap();
     let (group, calls) = group_of(&bed, &keeper, &lines, &lanes);
-    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
     let mut handle = bed.local("a");
     let mut vfs = group.vfs("main.db", &mut handle).unwrap();
     let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
@@ -699,7 +734,7 @@ fn an_outage_is_retried_per_database_with_the_same_manifest() {
     let mut keeper = bed.claim("a").unwrap();
     let (group, calls) = group_of(&bed, &keeper, &lines, &lanes);
     for file in ["main.db", "2026.db"] {
-        assert!(!group.prepare(file, bed.local("a"), &verify).unwrap());
+        assert!(!open(&group, &bed, "a", file, &verify).unwrap());
         write(
             &engine,
             &bed,
@@ -803,7 +838,7 @@ fn a_manifest_put_that_fails_once_is_put_again_with_the_same_key_and_bytes() {
         let lanes = Lanes::of(&bed, "a");
         let mut keeper = bed.claim("a").unwrap();
         let (group, calls) = group_of(&bed, &keeper, &lines, &lanes);
-        assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+        assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
         let sql = "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)";
         write(&engine, &bed, &group, "a", "main.db", sql);
         keeper.pass(15_000);
@@ -878,7 +913,7 @@ fn a_flush_reports_what_is_not_published() {
     let keeper = bed.claim("a").unwrap();
     let (group, _) = group_of(&bed, &keeper, &lines, &lanes);
     for file in ["main.db", "2026.db"] {
-        assert!(!group.prepare(file, bed.local("a"), &verify).unwrap());
+        assert!(!open(&group, &bed, "a", file, &verify).unwrap());
         let sql = "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)";
         write(&engine, &bed, &group, "a", file, sql);
     }
@@ -940,7 +975,7 @@ fn past_the_write_deadline_writes_wait_and_resume_with_the_same_token() {
     let mut keeper = bed.claim("a").unwrap();
     let token = keeper.token();
     let (group, calls) = group_of(&bed, &keeper, &lines, &lanes);
-    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
     let mut handle = bed.local("a");
     let mut vfs = group.vfs("main.db", &mut handle).unwrap();
     let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
@@ -1027,7 +1062,7 @@ fn a_lease_lost_to_another_holder_ends_the_group_and_nothing_is_published_after(
     let mut keeper = bed.claim("a").unwrap();
     let token = keeper.token();
     let (group, calls) = group_of(&bed, &keeper, &lines, &lanes);
-    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
     let mut handle = bed.local("a");
     let mut vfs = group.vfs("main.db", &mut handle).unwrap();
     let mut db = engine.open_with(c"main.db", &mut vfs).unwrap();
@@ -1099,7 +1134,7 @@ fn two_databases_are_restored_on_another_node_after_a_close() {
                 "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (26)",
             ),
         ] {
-            assert!(!group.prepare(file, bed.local("a"), &verify).unwrap());
+            assert!(!open(&group, &bed, "a", file, &verify).unwrap());
             write(&engine, &bed, &group, "a", file, sql);
         }
         assert_eq!(group.flush().unwrap(), NONE);
@@ -1119,7 +1154,7 @@ fn two_databases_are_restored_on_another_node_after_a_close() {
         ("2026.db", "SELECT sum(v) FROM t", 26),
     ] {
         assert!(
-            group.prepare(file, bed.local("b"), &verify).unwrap(),
+            open(&group, &bed, "b", file, &verify).unwrap(),
             "{file}: {:?}",
             lines.since(0)
         );
@@ -1149,7 +1184,7 @@ fn a_life_that_follows_the_previous_one_opens_without_the_store() {
             "an empty volume follows nothing"
         );
         let (group, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
-        assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+        assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
         // Every local file is compared with the store: the volume is ours.
         writer::settled(&mut bed.local("a"), group.right()).unwrap();
         let sql = "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)";
@@ -1240,7 +1275,7 @@ fn a_volume_that_another_writer_passed_is_restored_and_reported() {
         let lanes = Lanes::of(&bed, "a");
         let keeper = bed.claim("a").unwrap();
         let (group, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
-        assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+        assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
         let sql = "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)";
         write(&engine, &bed, &group, "a", "main.db", sql);
         assert_eq!(group.flush().unwrap(), NONE);
@@ -1263,7 +1298,7 @@ fn a_volume_that_another_writer_passed_is_restored_and_reported() {
         let lanes = Lanes::of(&bed, "b");
         let keeper = bed.claim("b").expect("the term is over");
         let (group, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
-        assert!(group.prepare("main.db", bed.local("b"), &verify).unwrap());
+        assert!(open(&group, &bed, "b", "main.db", &verify).unwrap());
         let sql = "INSERT INTO t VALUES (10); INSERT INTO t VALUES (20)";
         write(&engine, &bed, &group, "b", "main.db", sql);
         assert_eq!(group.flush().unwrap(), NONE);
@@ -1288,7 +1323,7 @@ fn a_volume_that_another_writer_passed_is_restored_and_reported() {
         .parse()
         .unwrap();
     assert!(dropped > 0, "{reported:?}");
-    assert!(group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    assert!(open(&group, &bed, "a", "main.db", &verify).unwrap());
     assert_eq!(lines.since(1), reported);
     assert_eq!(bed.keys("replica/demo/"), keys, "the open writes nothing");
     let mut handle = bed.local("a");
@@ -1336,7 +1371,7 @@ fn a_mirror_restores_fully_every_time_it_opens() {
     let lanes = Lanes::of(&bed, "a");
     let keeper = bed.claim("a").unwrap();
     let (writer, _) = group_of(&bed, &keeper, &Lines::default(), &lanes);
-    writer.prepare("main.db", bed.local("a"), &verify).unwrap();
+    open(&writer, &bed, "a", "main.db", &verify).unwrap();
     let insert = |sql: &str| {
         write(&engine, &bed, &writer, "a", "main.db", sql);
         assert_eq!(writer.flush().unwrap(), NONE);
@@ -1366,8 +1401,8 @@ fn an_empty_database_has_nothing_to_publish() {
     let lanes = Lanes::of(&bed, "a");
     let mut keeper = bed.claim("a").unwrap();
     let (group, calls) = group_of(&bed, &keeper, &lines, &lanes);
-    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
-    assert!(!group.prepare("2026.db", bed.local("a"), &verify).unwrap());
+    assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
+    assert!(!open(&group, &bed, "a", "2026.db", &verify).unwrap());
     {
         // As SQLite creates an attached file: empty.
         let mut local = bed.local("a");
@@ -1444,8 +1479,8 @@ fn review_a_failed_job_of_one_database_does_not_keep_the_flush_from_the_others()
     let lanes = Lanes::of(&bed, "a");
     let mut keeper = bed.claim("a").unwrap();
     let (group, _) = group_of(&bed, &keeper, &lines, &lanes);
-    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
-    assert!(!group.prepare("2026.db", bed.local("a"), &verify).unwrap());
+    assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
+    assert!(!open(&group, &bed, "a", "2026.db", &verify).unwrap());
     {
         // As SQLite creates an attached file: empty.
         let mut local = bed.local("a");
@@ -1503,7 +1538,7 @@ fn review_no_manifest_lands_after_the_lease_is_released() {
     let mut keeper = bed.claim("a").unwrap();
     let token = keeper.token();
     let (group, _) = group_of(&bed, &keeper, &lines, &lanes);
-    assert!(!group.prepare("main.db", bed.local("a"), &verify).unwrap());
+    assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
     let sql = "CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1)";
     write(&engine, &bed, &group, "a", "main.db", sql);
     // The capture is taken; its publication job waits on the data lane.

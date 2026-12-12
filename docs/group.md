@@ -94,8 +94,8 @@ die de claim in de store aantrof, dus niemand anders had de lease.
   opnieuw. `open_local` is voor een bestand dat lokaal compleet is; hij maakt
   nooit een bestand aan. Een bestand dat de bucket ook niet heeft, begint met
   `Group::create`.
-- **Anders:** `Group::prepare(file, sync, &verify)` in de open-job of een
-  jaar-job, vijf regels:
+- **Anders:** `Group::settle(file, sync)` in de open-job of een jaar-job,
+  vijf regels:
 
 | | Toestand | Gevolg |
 | --- | --- | --- |
@@ -105,9 +105,10 @@ die de claim in de store aantrof, dus niemand anders had de lease.
 | 4 | Store leeg, beschadigd, of achter in onze eigen generatie | Nieuwe snapshot vanaf lokaal |
 | 5 | Anders | De store wint: herstellen; `Report::restored(file, dropped)` meldt de vervallen lokale pagina's |
 
-`Group::settle` is hetzelfde zonder het herstel en zonder te openen (`false`:
-de store wint, niets is veranderd), voor een host die zelf in stappen
-herstelt (`prepare::Restoring`, daarna `prepare::install`). Een
+`Group::settle` doet de regels zonder het herstel en zonder te openen
+(`false`: de store wint, niets is veranderd): de host herstelt zelf in
+stappen (`prepare::Restoring`, daarna `prepare::install`) en opent met
+`Group::open_local`. Een
 herstel haalt eerst de marker van de oude kopie weg; een crash erna geeft een
 nieuw herstel of een nieuwe snapshot, nooit de oude marker op nieuwe pagina's.
 

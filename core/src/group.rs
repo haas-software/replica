@@ -112,9 +112,6 @@ pub trait Report {
         let _ = (file, dropped);
     }
 }
-/// Controleert een herstelde scratchdatabase vóór die iets vervangt (de
-/// callback van Prepare).
-pub type Verify<'e, D> = dyn Fn(&mut D, &Name) -> Result + 'e;
 /// Wat een job van één database terugbrengt naar de eigenaar.
 enum Landed {
     /// De pomp verstuurde (of niet): [`Replica::acknowledge`].
@@ -157,7 +154,7 @@ pub fn time_at(ms: i64) -> Result<Time> {
 /// De databases van één domein onder één schrijverlease (zie de moduledocs).
 pub struct Group<'h, D: Storage, S: Bucket> {
     config: Config,
-    /// De store van de eigenaar: alleen bij het openen ([`Group::prepare`]).
+    /// De store van de eigenaar: alleen bij het openen ([`Group::settle`]).
     store: Rc<RefCell<S>>,
     right: Right,
     millis: fn() -> i64,
@@ -296,38 +293,6 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
         }));
         slot
     }
-    /// Opent `file` eenmaal op zijn sync-handvat `sync`, vergeleken met de
-    /// store (de vijf regels van [`crate::prepare`]): hersteld als de store
-    /// wint of hij lokaal ontbreekt, anders voortgezet, aangemaakt als geen
-    /// van beide hem heeft. `verify` controleert een herstelde
-    /// scratchdatabase. `true`: hersteld. Al geopend: `false`.
-    ///
-    /// Roept de store van de eigenaar aan: in de open-job of een jaar-job,
-    /// nooit in een verzoek. Voor een leven dat aansluit op het vorige van
-    /// dit volume is er [`Group::open_local`]. De lease houdt de leasetaak
-    /// intussen zelf bij.
-    pub fn prepare(&self, file: &str, mut sync: D, verify: &Verify<'_, D>) -> Result<bool> {
-        if self.has(file) {
-            return Ok(false);
-        }
-        let config = self.replica_config(file)?;
-        let now = self.now()?;
-        let prepared = Replica::prepare(
-            &mut sync,
-            &mut *self.store.borrow_mut(),
-            self.right.clone(),
-            config,
-            now,
-            |b, name| verify(b, name),
-        );
-        let replica = prepared.map_err(|e| self.failed(file, "prepare", e))?;
-        let restored = replica.status().reason == Reason::Restored;
-        if let Some(dropped) = replica.status().dropped {
-            self.report.restored(file, dropped);
-        }
-        self.add(file, replica, sync)?;
-        Ok(restored)
-    }
     /// Opent `file` zonder de store: het lokale bestand is de waarheid
     /// ([`crate::prepare::open_local`]). Voor een leven dat aansluit op het
     /// vorige van dit volume ([`crate::writer::take_over`]), of een bestand
@@ -336,9 +301,9 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     /// reden van toen.
     ///
     /// Maakt nooit een bestand: [`Error::State`] voor een bestand dat er
-    /// lokaal niet compleet is. Dat komt uit de store ([`Group::prepare`], of
-    /// het herstel in stappen van de host), of het bestaat nog nergens
-    /// ([`Group::create`]).
+    /// lokaal niet compleet is. Dat komt uit de store (het herstel in stappen
+    /// van de host: [`crate::prepare::Restoring`], [`crate::prepare::install`]),
+    /// of het bestaat nog nergens ([`Group::create`]).
     pub fn open_local(&self, file: &str, mut sync: D) -> Result<Reason> {
         if let Some(f) = self.files.borrow().iter().find(|f| f.name == file) {
             return Ok(f.replica.status().reason);

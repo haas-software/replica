@@ -307,8 +307,8 @@ sends; a later rest moment acknowledges. Each database has its own interval
 and backoff, so one that fails does not hold up the others, and the owner
 never calls the store. `Group::phase` tells the host whether writes must wait
 (`Unconfirmed`) or the lease is lost. Opening is `Group::open_local` (this
-life follows the previous one of the volume) or `Group::prepare` /
-`Group::settle` (the five rules). `Group::flush` returns what is not
+life follows the previous one of the volume) after `Group::settle` (the five
+rules; a restore is the host's, in steps). `Group::flush` returns what is not
 published. The owner numbers its captures (`Replica::begun`,
 `Synced::capture`, shared through `publications`), so a host knows which
 writes are in the store. Not atomic across databases. See
