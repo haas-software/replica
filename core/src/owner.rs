@@ -311,7 +311,7 @@ impl Publication {
     /// eigen stack naast de eigenaar. Vlak vóór elke PUT het schrijfrecht, op
     /// de klok van `b`. De uitkomst gaat naar [`Replica::acknowledge`].
     pub fn send<B: Storage, S: Store>(&self, b: &mut B, store: &mut S) -> Result {
-        self.intent.send(b, store, Some(&self.right))
+        self.intent.send(b, store, &self.right)
     }
 }
 /// De SQL-kant van een eigenaar: wat een VFS nodig heeft, zonder de eigenaar

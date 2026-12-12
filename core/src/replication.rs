@@ -84,33 +84,6 @@ impl Batch {
     pub fn stats(&self) -> crate::capture::Stats {
         self.capture.stats
     }
-    /// Capture vóór netwerk-I/O; None wanneer broncontrole geen wijzigingen vindt.
-    pub fn capture<B: Storage>(
-        b: &mut B,
-        path: Name,
-        tracking: &Tracking,
-        local: &LocalMarker,
-        segments: impl Into<crate::segment::Segments>,
-    ) -> Result<Option<Self>> {
-        if local.value.generation.is_empty() || local.value.uncertain != 0 {
-            return Err(Error::State);
-        }
-        if !local.value.complete && local.value.sequence != 0 {
-            return Err(Error::State);
-        }
-        let capture = Capture::read(
-            b,
-            path,
-            tracking,
-            !local.value.complete,
-            local.value.size,
-            segments,
-        )?;
-        if capture.is_empty() {
-            return Ok(None);
-        }
-        Self::new(capture, &local.value.generation, local.value.sequence).map(Some)
-    }
     /// Een batch om een gelezen beeld heen, gekoppeld aan zijn generatie en
     /// voorganger.
     pub fn new(capture: Capture, generation: &str, previous_sequence: u64) -> Result<Self> {
@@ -223,24 +196,6 @@ impl Batch {
         local.value.clean = false;
         local.save(b)?;
         Ok(intent)
-    }
-    /// De drie stappen achter elkaar, zonder schrijfrecht ertussen: intentie,
-    /// versturen en landen. Voor de formaattoetsen en proefapps; een eigenaar
-    /// doet de stappen los (`owner::Replica`). `lease` zoals bij [`Batch::intend`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn publish<B: Storage, S: Store>(
-        self,
-        b: &mut B,
-        store: &mut S,
-        namespace: &str,
-        local: &mut LocalMarker,
-        tracking: &mut Tracking,
-        now: Time,
-        lease: u64,
-    ) -> Result {
-        let intent = self.intend(b, namespace, local, now, lease)?;
-        intent.send(b, store, None)?;
-        intent.land(b, local, tracking)
     }
 }
 /// De publicatie van één capture onderweg: het manifest ligt vast en de
@@ -409,18 +364,12 @@ impl Intent {
     /// alleen de spool en de store, nooit SQLite, marker of tracking, dus dit
     /// mag op een eigen stack naast de eigenaar terwijl SQL doorschrijft.
     /// Vlak vóór elke PUT wordt `right` getoetst op de klok van `b`
-    /// ([`Error::LeaseLost`] als er niets mag beginnen); `None` alleen voor
-    /// toetsen zonder lease.
+    /// ([`Error::LeaseLost`] als er niets mag beginnen).
     ///
     /// Een fout laat de intentie staan: dezelfde call opnieuw stuurt de delen
     /// die nog ontbraken en dan hetzelfde manifest, op dezelfde sleutel.
-    pub fn send<B: Storage, S: Store>(
-        &self,
-        b: &mut B,
-        store: &mut S,
-        right: Option<&Right>,
-    ) -> Result {
-        let mut check = |b: &mut B| right.map_or(Ok(()), |r| r.check(b));
+    pub fn send<B: Storage, S: Store>(&self, b: &mut B, store: &mut S, right: &Right) -> Result {
+        let mut check = |b: &mut B| right.check(b);
         crate::capture::send_parts(
             b,
             store,

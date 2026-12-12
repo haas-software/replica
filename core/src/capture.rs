@@ -67,40 +67,6 @@ impl Capture {
             self.pages.len() as u64
         }
     }
-    /// SQLite moet gesloten zijn of de eigenaar moet een echte leestransactie
-    /// vasthouden. Alle writes gaan via Tracking; deze exclusieve opslaglening
-    /// mag niet naast een verborgen schrijver of padalias bestaan.
-    pub fn read<B: replica_sqlite::Storage>(
-        b: &mut B,
-        path: Name,
-        tracking: &Tracking,
-        snapshot: bool,
-        previous_size: u64,
-        segments: impl Into<Segments>,
-    ) -> Result<Self> {
-        match Plan::new(b, path, tracking, snapshot, previous_size, segments)? {
-            Some(plan) => plan.run(b),
-            None => Ok(Self::empty(path, tracking)?),
-        }
-    }
-    fn empty(path: Name, tracking: &Tracking) -> Result<Self> {
-        Ok(Self {
-            spool: path.suffix(".replica-capture")?,
-            chunks: Vec::new(),
-            size: 0,
-            min_size: 0,
-            page_size: 0,
-            revision: tracking.revision(),
-            snapshot: false,
-            counter: 0,
-            witness: None,
-            pages: Vec::new(),
-            stats: Stats::default(),
-        })
-    }
-    pub(crate) fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
-    }
     pub(crate) fn spool(&self) -> &Name {
         &self.spool
     }

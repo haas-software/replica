@@ -351,18 +351,24 @@ pub(crate) fn lease_of<S>(
 /// Het schrijfrecht van een lease die de hele toets geldt; eigen entropie,
 /// zodat de generatienamen van de toets niet verschuiven.
 pub(crate) fn writer() -> Right {
+    writer_with(1)
+}
+/// Als [`writer`], met fencing-token `token`: de claim over de verlopen
+/// lease van een eerdere houder met het token ervoor.
+pub(crate) fn writer_with(token: u64) -> Right {
+    use replica_core::writer::Backend;
     let now = Time::unix(1_790_765_296, 0).unwrap();
     let ttl = 10 * 365 * 86_400_000;
-    match claim(
-        &mut Fs::default(),
-        &mut MemBackend::new(),
-        "test",
-        ttl,
-        now,
-        0,
-    )
-    .unwrap()
-    {
+    let mut lease = MemBackend::new();
+    if token > 1 {
+        let earlier = LeaseState {
+            generation: token - 1,
+            expires_at: 1,
+            owner: "earlier#0".to_string(),
+        };
+        lease.write("", &earlier).unwrap();
+    }
+    match claim(&mut Fs::default(), &mut lease, "test", ttl, now, 0).unwrap() {
         Role::Writer(lease) => lease.right(),
         Role::Reader { .. } => unreachable!("een lege lease geeft een schrijver"),
     }

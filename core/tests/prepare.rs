@@ -9,9 +9,9 @@ use replica_core::{
     manifest::{Manifest, Part},
     marker::{self, LocalMarker, Marker},
     object::{self, StoreError},
+    owner::{Config, Replica},
     prepare::{self, Options, Reason},
-    replication::{self, Batch},
-    restore, segment,
+    replication, restore, segment,
     time::Time,
     tracking::Tracking,
 };
@@ -106,6 +106,23 @@ fn local(fs: &mut Fs, clean: bool) -> (LocalMarker, Tracking) {
 }
 fn write(fs: &mut Fs, marker: &mut LocalMarker, tracking: &mut Tracking, value: u8) {
     let mut v = tracking.wrap(fs, marker);
+    let id = v.open(c"db", OpenFlags(2)).unwrap();
+    v.write(id, 512, &[value; 512]).unwrap();
+    v.sync(id, 3).unwrap();
+    v.close(id).unwrap();
+}
+/// De eigenaar op een lokaal bestand dat al met de store vergeleken is
+/// ([`prepare::reconcile`]), onder een lease met token `lease`.
+fn owner(fs: &mut Fs, lease: u64) -> Replica {
+    let mut config = Config::new(NS, &destination(), Name::new("db").unwrap(), 100).unwrap();
+    config.segment_bytes = 65536;
+    Replica::open_local(fs, support::writer_with(lease), config, at(21))
+        .unwrap()
+        .unwrap()
+}
+/// Een write van pagina 2 door de VFS van de eigenaar.
+fn owner_write(r: &Replica, fs: &mut Fs, value: u8) {
+    let mut v = r.vfs(fs).unwrap();
     let id = v.open(c"db", OpenFlags(2)).unwrap();
     v.write(id, 512, &[value; 512]).unwrap();
     v.sync(id, 3).unwrap();
@@ -277,7 +294,7 @@ fn rules_2_and_3_with_a_broken_dirty_log_give_a_new_snapshot_from_the_local_data
             remote_by(&mut bucket, OLD, 2, 9, 7);
         }
         let mut cold = fs.cold();
-        let mut prepared = prepare::reconcile(
+        let prepared = prepare::reconcile(
             &mut cold,
             &mut bucket,
             options(&destination(), false),
@@ -303,33 +320,24 @@ fn rules_2_and_3_with_a_broken_dirty_log_give_a_new_snapshot_from_the_local_data
             assert_eq!(prepared.tracking.pending().unwrap(), [2]);
         }
         assert_eq!(&cold.data("db").unwrap()[512..], &[8; 512]);
-        write(&mut cold, &mut prepared.marker, &mut prepared.tracking, 7);
+        // De eigenaar gaat verder op wat het openen achterliet, met ons token.
+        drop(prepared);
+        let mut r = owner(&mut cold, 7);
+        owner_write(&r, &mut cold, 7);
         let source = cold.cold().data("db").unwrap().to_vec();
-        Batch::capture(
-            &mut cold,
-            Name::new("db").unwrap(),
-            &prepared.tracking,
-            &prepared.marker,
-            65536,
-        )
-        .unwrap()
-        .unwrap()
-        .publish(
-            &mut cold,
-            &mut bucket,
-            NS,
-            &mut prepared.marker,
-            &mut prepared.tracking,
-            at(22),
-            7,
-        )
-        .unwrap();
-        assert!(prepared.marker.value.complete && prepared.marker.value.clean);
-        assert_eq!(cold.cold().data("db").unwrap(), source);
-        assert_eq!(
-            third(&mut bucket, &prepared.marker.value.generation),
-            source
+        assert!(
+            support::publish(&mut r, &mut cold, &mut bucket, at(22))
+                .unwrap()
+                .unwrap()
+                .published
         );
+        let generation = {
+            let marker = r.try_marker().unwrap();
+            assert!(marker.complete && marker.clean);
+            marker.generation.clone()
+        };
+        assert_eq!(cold.cold().data("db").unwrap(), source);
+        assert_eq!(third(&mut bucket, &generation), source);
     }
 }
 #[test]
@@ -356,7 +364,7 @@ fn rule_2_an_interrupted_snapshot_keeps_the_local_database_while_the_tip_is_ours
         let mut bucket = Bucket::default();
         remote(&mut bucket, OLD, 1, 2);
         let mut cold = fs.cold();
-        let mut prepared = prepare::reconcile(
+        let prepared = prepare::reconcile(
             &mut cold,
             &mut bucket,
             options(&destination(), false),
@@ -364,31 +372,14 @@ fn rule_2_an_interrupted_snapshot_keeps_the_local_database_while_the_tip_is_ours
         )
         .unwrap();
         assert_eq!(prepared.reason, Reason::NewSnapshot);
+        drop(prepared);
         bucket.fail_put_match = Some("snapshot".into());
         bucket.fail_before_put = !accepted;
         bucket.get_error = Some(StoreError::Transport);
-        assert!(
-            Batch::capture(
-                &mut cold,
-                Name::new("db").unwrap(),
-                &prepared.tracking,
-                &prepared.marker,
-                65536
-            )
-            .unwrap()
-            .unwrap()
-            .publish(
-                &mut cold,
-                &mut bucket,
-                NS,
-                &mut prepared.marker,
-                &mut prepared.tracking,
-                at(21),
-                0,
-            )
-            .is_err()
-        );
-        assert_eq!(prepared.marker.value.uncertain, 1);
+        let mut r = owner(&mut cold, 1);
+        assert!(support::publish(&mut r, &mut cold, &mut bucket, at(21)).is_err());
+        assert_eq!(r.try_marker().unwrap().uncertain, 1);
+        drop(r);
         bucket.fail_put_match = None;
         bucket.get_error = None;
         let objects = bucket.data.clone();

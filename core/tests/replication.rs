@@ -7,9 +7,8 @@ use replica_core::{
     manifest::{Manifest, Part},
     marker::{self, LocalMarker, Marker},
     object::{self, StoreError},
-    prepare,
-    replication::{self, Batch},
-    restore, segment,
+    owner::{Config, Replica},
+    prepare, replication, restore, segment,
     time::Time,
     tracking::Tracking,
 };
@@ -18,6 +17,14 @@ use support::{Bucket, Fs};
 const NS: &str = "replica/test";
 fn now(n: i64) -> Time {
     Time::unix(1_790_765_296 + n, 0).unwrap()
+}
+/// De eigenaar van de toetsdatabase, met de kleinste segmenten.
+fn config(pages: u32) -> Config {
+    let destination = marker::destination("endpoint", "bucket", "replica", "test").unwrap();
+    let mut config = Config::new(NS, &destination, Name::new("db").unwrap(), pages).unwrap();
+    config.interval = 1;
+    config.segment_bytes = 65536;
+    config
 }
 fn marker() -> LocalMarker {
     LocalMarker::new(
@@ -161,96 +168,69 @@ fn a_pending_large_snapshot_or_increment_manifest_that_landed_is_acknowledged_at
 fn native_sqlite_replication_pipeline_with_concurrent_changes_and_unknown_commits() {
     let mut fs = Fs::default();
     let mut store = Bucket::default();
-    let mut tracking = Tracking::new(Name::new("db").unwrap(), 65536).unwrap();
-    let mut marker = marker();
     let mut heap = vec![0u64; 512 * 1024];
-    let sql = |fs: &mut Fs,
-               tracking: &mut Tracking,
-               marker: &mut LocalMarker,
-               heap: &mut [u64],
-               text: &std::ffi::CStr| {
-        let mut vfs = tracking.wrap(fs, marker);
+    let mut r = Replica::prepare(
+        &mut fs,
+        &mut store,
+        support::writer(),
+        config(65536),
+        now(0),
+        |_, _| panic!("an empty store restores nothing"),
+    )
+    .unwrap();
+    let sql = |r: &Replica, fs: &mut Fs, heap: &mut [u64], text: &std::ffi::CStr| {
+        let mut vfs = r.vfs(fs).unwrap();
         // SAFETY: De enige SQLite-test in deze binary; iedere vorige engine is gesloten.
         let mut engine = unsafe { Engine::initialize(heap, &mut vfs) }.unwrap();
         let mut db = engine.open(c"db").unwrap();
         db.execute(text).unwrap();
     };
-    sql(&mut fs,&mut tracking,&mut marker,&mut heap,c"CREATE TABLE item(id INTEGER PRIMARY KEY,label TEXT); INSERT INTO item(label) VALUES('first');");
-    replication::renew(&mut fs, &mut marker, now(0)).unwrap();
-    Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536)
-        .unwrap()
-        .unwrap()
-        .publish(
-            &mut fs,
-            &mut store,
-            NS,
-            &mut marker,
-            &mut tracking,
-            now(1),
-            0,
-        )
-        .unwrap();
-    assert!(marker.value.complete && marker.value.clean);
-    assert_eq!(marker.value.sequence, 1);
-    assert!(
-        Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536)
-            .unwrap()
-            .is_none()
-    );
+    let publish = |r: &mut Replica, fs: &mut Fs, store: &mut Bucket, at: Time| {
+        support::publish(r, fs, store, at).map(|synced| synced.is_some_and(|s| s.published))
+    };
+    sql(&r,&mut fs,&mut heap,c"CREATE TABLE item(id INTEGER PRIMARY KEY,label TEXT); INSERT INTO item(label) VALUES('first');");
+    assert_eq!(publish(&mut r, &mut fs, &mut store, now(1)), Ok(true));
+    {
+        let marker = r.try_marker().unwrap();
+        assert!(marker.complete && marker.clean);
+        assert_eq!(marker.sequence, 1);
+    }
+    // Niets veranderd: geen capture.
+    assert!(r.capture(&mut fs, now(2)).unwrap().is_none());
     sql(
+        &r,
         &mut fs,
-        &mut tracking,
-        &mut marker,
         &mut heap,
         c"INSERT INTO item(label) VALUES('second')",
     );
-    let batch = Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536)
-        .unwrap()
-        .unwrap();
+    let publication = r.capture(&mut fs, now(3)).unwrap().unwrap();
     // SQL na capture, vóór de upload: page 2 moet opnieuw dirty blijven.
     sql(
+        &r,
         &mut fs,
-        &mut tracking,
-        &mut marker,
         &mut heap,
         c"INSERT INTO item(label) VALUES('third')",
     );
-    batch
-        .publish(
-            &mut fs,
-            &mut store,
-            NS,
-            &mut marker,
-            &mut tracking,
-            now(2),
-            0,
-        )
-        .unwrap();
-    assert!(!marker.value.clean);
-    assert!(!tracking.pending().unwrap().is_empty());
-    Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536)
-        .unwrap()
-        .unwrap()
-        .publish(
-            &mut fs,
-            &mut store,
-            NS,
-            &mut marker,
-            &mut tracking,
-            now(3),
-            0,
-        )
-        .unwrap();
-    assert!(marker.value.clean);
+    let sent = publication.send(&mut fs, &mut store);
+    assert!(
+        r.acknowledge(&mut fs, publication, sent, now(3))
+            .unwrap()
+            .published
+    );
+    assert!(!r.try_marker().unwrap().clean);
+    assert!(r.has_changes());
+    assert_eq!(publish(&mut r, &mut fs, &mut store, now(4)), Ok(true));
+    assert!(r.try_marker().unwrap().clean);
+    assert!(!r.has_changes());
     for before in [false, true] {
         sql(
+            &r,
             &mut fs,
-            &mut tracking,
-            &mut marker,
             &mut heap,
             c"INSERT INTO item(label) VALUES('uncertain')",
         );
-        let seq = marker.value.sequence;
+        let seq = r.try_marker().unwrap().sequence;
+        let at = now(5 + seq as i64);
         store.fail_put_match = Some("/L0/".into());
         store.fail_before_put = before;
         store.get_error = Some(StoreError::Transport);
@@ -258,34 +238,38 @@ fn native_sqlite_replication_pipeline_with_concurrent_changes_and_unknown_commit
         // send leaves it, and the same intent (same key, same bytes) goes
         // again: there is no second manifest on this sequence, whether the
         // first PUT landed or not.
-        let intent = Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536)
-            .unwrap()
-            .unwrap()
-            .intend(&mut fs, NS, &mut marker, now(4 + seq as i64), 0)
-            .unwrap();
-        assert!(intent.send(&mut fs, &mut store, None).is_err());
-        assert_eq!(marker.value.uncertain, seq + 1);
-        assert_eq!(marker.value.sequence, seq);
-        assert_eq!(store.data.contains_key(intent.key()), !before);
-        assert!(
-            Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536).is_err()
-        );
+        let publication = r.capture(&mut fs, at).unwrap().unwrap();
+        let key = publication.key().to_string();
+        let sent = publication.send(&mut fs, &mut store);
+        assert!(sent.is_err());
+        assert!(r.acknowledge(&mut fs, publication, sent, at).is_err());
+        {
+            let marker = r.try_marker().unwrap();
+            assert_eq!((marker.sequence, marker.uncertain), (seq, seq + 1));
+        }
+        assert_eq!(store.data.contains_key(&key), !before);
         store.fail_put_match = None;
         store.get_error = None;
         store.fail_before_put = false;
-        let key = intent.key().to_string();
-        intent.send(&mut fs, &mut store, None).unwrap();
-        intent.land(&mut fs, &mut marker, &mut tracking).unwrap();
-        assert_eq!(
-            (marker.value.sequence, marker.value.uncertain),
-            (seq + 1, 0)
+        let publication = r.capture(&mut fs, at).unwrap().unwrap();
+        assert_eq!(publication.key(), key, "the same intent goes again");
+        let sent = publication.send(&mut fs, &mut store);
+        assert!(
+            r.acknowledge(&mut fs, publication, sent, at)
+                .unwrap()
+                .published
         );
-        assert!(marker.value.clean);
+        {
+            let marker = r.try_marker().unwrap();
+            assert_eq!((marker.sequence, marker.uncertain), (seq + 1, 0));
+            assert!(marker.clean);
+        }
         let raw = format!("/L0/{:012}-", seq + 1);
         let on_sequence: Vec<_> = store.data.keys().filter(|k| k.contains(&raw)).collect();
         assert_eq!(on_sequence, [&key], "one manifest on the sequence");
     }
-    let prefix = replication::generation_prefix(NS, &marker.value.generation).unwrap();
+    let generation = r.try_marker().unwrap().generation.clone();
+    let prefix = replication::generation_prefix(NS, &generation).unwrap();
     let layout = object::layout(&mut store, &prefix).unwrap();
     let mut restored = Fs::default();
     let staged = restore::stage(
@@ -308,9 +292,7 @@ fn native_sqlite_replication_pipeline_with_concurrent_changes_and_unknown_commit
             Ok(())
         })
         .unwrap();
-    verified
-        .publish(&mut restored, &marker.value.generation)
-        .unwrap();
+    verified.publish(&mut restored, &generation).unwrap();
     let mut cold = restored.cold();
     {
         // SAFETY: Ook de verificatie-engine is gesloten; één native SQLite-eigenaar.
@@ -324,10 +306,7 @@ fn native_sqlite_replication_pipeline_with_concurrent_changes_and_unknown_commit
     let id = fs.open(c"db", OpenFlags(2)).unwrap();
     fs.write(id, 4096 + 100, &[0xee]).unwrap();
     fs.close(id).unwrap();
-    assert!(matches!(
-        Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536),
-        Err(Error::ForeignWrite)
-    ));
+    assert_eq!(r.capture(&mut fs, now(20)).err(), Some(Error::ForeignWrite));
 }
 #[test]
 fn marker_and_renewal_bytes_and_generation_identity() {
@@ -359,70 +338,33 @@ fn marker_and_renewal_bytes_and_generation_identity() {
 fn bounded_snapshot_segments_and_counter_failure_never_partially_advance_marker() {
     let mut fs = Fs::default();
     let mut store = Bucket::default();
-    let mut tracking = Tracking::new(Name::new("db").unwrap(), 512).unwrap();
-    let mut marker = marker();
     let mut source = vec![0u8; 257 * 512];
     source[..16].copy_from_slice(b"SQLite format 3\0");
     source[16..18].copy_from_slice(&512u16.to_be_bytes());
     for i in 1..257 {
         source[i * 512..(i + 1) * 512].fill(i as u8);
     }
-    {
-        let mut v = tracking.wrap(&mut fs, &mut marker);
+    let write = |r: &Replica, fs: &mut Fs, offset: u64, bytes: &[u8]| {
+        let mut v = r.vfs(fs).unwrap();
         let id = v.open(c"db", OpenFlags(0x106)).unwrap();
-        v.write(id, 0, &source).unwrap();
+        v.write(id, offset, bytes).unwrap();
         v.sync(id, 3).unwrap();
         v.close(id).unwrap();
-    }
-    replication::renew(&mut fs, &mut marker, now(0)).unwrap();
-    // The byte counter overflows: refused at the intent, before the marker
-    // and before the store. On a copy of the volume.
-    {
-        let (mut fs, mut store) = (fs.clone(), store.clone());
-        let mut tracking = Tracking::new(Name::new("db").unwrap(), 512).unwrap();
-        let mut marker = LocalMarker::load(&mut fs, Name::new("db").unwrap()).unwrap();
-        marker.value.bytes = i64::MAX as u64;
-        assert!(matches!(
-            Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536)
-                .unwrap()
-                .unwrap()
-                .publish(
-                    &mut fs,
-                    &mut store,
-                    NS,
-                    &mut marker,
-                    &mut tracking,
-                    now(1),
-                    0
-                ),
-            Err(Error::Limit)
-        ));
-        assert_eq!(marker.value.sequence, 0);
-        assert!(!marker.value.complete);
-        assert_eq!(marker.value.uncertain, 0);
-        let stored = LocalMarker::load(&mut fs, Name::new("db").unwrap()).unwrap();
-        assert_eq!((stored.value.sequence, stored.value.uncertain), (0, 0));
-        assert!(store.data.is_empty(), "nothing reached the store");
-    }
-    marker.value.bytes = 0;
+    };
+    let mut r = Replica::prepare(
+        &mut fs,
+        &mut store,
+        support::writer(),
+        config(512),
+        now(0),
+        |_, _| panic!("an empty store restores nothing"),
+    )
+    .unwrap();
+    write(&r, &mut fs, 0, &source);
     store.fail_put_match = Some("/current".into());
     store.get_error = Some(StoreError::Transport);
-    assert!(
-        Batch::capture(&mut fs, Name::new("db").unwrap(), &tracking, &marker, 65536)
-            .unwrap()
-            .unwrap()
-            .publish(
-                &mut fs,
-                &mut store,
-                NS,
-                &mut marker,
-                &mut tracking,
-                now(2),
-                0
-            )
-            .is_err()
-    );
-    assert_eq!(marker.value.uncertain, 1);
+    assert!(support::publish(&mut r, &mut fs, &mut store, now(2)).is_err());
+    assert_eq!(r.try_marker().unwrap().uncertain, 1);
     store.fail_put_match = None;
     store.get_error = None;
     // `current` landed although the client saw an error. At the next open
@@ -430,8 +372,9 @@ fn bounded_snapshot_segments_and_counter_failure_never_partially_advance_marker(
     // 3): no restore, the store untouched. A first snapshot has no dirty log
     // yet, so the open goes on with a new snapshot from the local database.
     let objects = store.data.clone();
-    let published = marker.value.generation.clone();
-    let destination = marker.value.destination.clone();
+    let published = r.try_marker().unwrap().generation.clone();
+    let destination = r.try_marker().unwrap().destination.clone();
+    drop(r);
     let prepared = prepare::reconcile(
         &mut fs,
         &mut store,
@@ -451,8 +394,7 @@ fn bounded_snapshot_segments_and_counter_failure_never_partially_advance_marker(
     assert_eq!(prepared.marker.value.previous[0].generation, published);
     assert_eq!(fs.cold().data("db").unwrap(), source);
     // The snapshot that landed is a complete restore point.
-    marker.value.generation = published;
-    let prefix = replication::generation_prefix(NS, &marker.value.generation).unwrap();
+    let prefix = replication::generation_prefix(NS, &published).unwrap();
     let layout = object::layout(&mut store, &prefix).unwrap();
     assert_eq!(layout.plan(None).unwrap()[0].parts.len(), 3);
     let mut target = Fs::default();
@@ -467,7 +409,44 @@ fn bounded_snapshot_segments_and_counter_failure_never_partially_advance_marker(
     .unwrap()
     .verify(&mut target, |_, _| Ok(()))
     .unwrap()
-    .publish(&mut target, &marker.value.generation)
+    .publish(&mut target, &published)
     .unwrap();
     assert_eq!(target.cold().data("copy").unwrap(), source);
+    // The byte counter of the generation overflows: refused at the intent,
+    // before the marker and before the store. On a volume of its own, with a
+    // confirmed snapshot and a counter at its end.
+    let (mut fs, mut store) = (Fs::default(), Bucket::default());
+    let mut r = Replica::prepare(
+        &mut fs,
+        &mut store,
+        support::writer(),
+        config(512),
+        now(0),
+        |_, _| panic!("an empty store restores nothing"),
+    )
+    .unwrap();
+    write(&r, &mut fs, 0, &source[..1024]);
+    assert!(
+        support::publish(&mut r, &mut fs, &mut store, now(1))
+            .unwrap()
+            .unwrap()
+            .published
+    );
+    drop(r);
+    let mut stored = LocalMarker::load(&mut fs, Name::new("db").unwrap()).unwrap();
+    stored.value.bytes = i64::MAX as u64;
+    stored.save(&mut fs).unwrap();
+    let mut r = Replica::open_local(&mut fs, support::writer(), config(512), now(2))
+        .unwrap()
+        .unwrap();
+    write(&r, &mut fs, 512, &[9; 512]);
+    let objects = store.data.clone();
+    assert_eq!(
+        support::publish(&mut r, &mut fs, &mut store, now(3)).err(),
+        Some(Error::Limit)
+    );
+    drop(r);
+    let stored = LocalMarker::load(&mut fs, Name::new("db").unwrap()).unwrap();
+    assert_eq!((stored.value.sequence, stored.value.uncertain), (1, 0));
+    assert_eq!(store.data, objects, "nothing reached the store");
 }
