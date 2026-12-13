@@ -3,7 +3,7 @@ use crate::{
     Error, Result,
     compact::{self, Window},
     manifest::{Layout, Manifest},
-    marker::{self, LocalMarker, Marker},
+    marker::{self, Marker},
     object::{self, Store},
     replication, reserve,
     time::Time,
@@ -181,46 +181,16 @@ pub struct Budget {
     /// Paginabytes per uitvoersegment.
     pub segment_bytes: usize,
 }
-/// Eén actorronde; de app plant dit hoogstens eens per minuut en bewaart het tijdstip
-/// ook na een fout, zodat een onbereikbare bucket geen hot retrylus veroorzaakt.
+/// Hoogstens zoveel DELETEs per leasecontrole en per ronde generatieopruiming.
+pub(crate) const DELETE_BUDGET: usize = 128;
+
+/// De eigenaar heeft `sealed_at` duurzaam vastgelegd en publiceert pas weer
+/// na deze taak. Een hogere sequence kan van de vorige houder zijn. Zo'n
+/// commit mag geen venster in, want dat zou de eigen publicatie op die
+/// sequence verbergen. Bij een afwijking volgt een verse snapshot.
 ///
-/// `fence` ([`Fence`]) loopt vóór elke PUT en DELETE van de ronde, en
-/// bevestigt de lease in de store vóór elke reeks DELETEs.
-#[allow(clippy::too_many_arguments)]
-pub fn run<B: Storage, S: Store, F: Fence<B, S>>(
-    b: &mut B,
-    store: &mut S,
-    namespace: &str,
-    local: &mut LocalMarker,
-    schedule: &Schedule,
-    now: Time,
-    budget: Budget,
-    fence: &mut F,
-) -> Result<Report> {
-    if now.seconds() < 1_577_836_800 {
-        return Err(Error::State);
-    }
-    let generation = crate::string(&local.value.generation)?;
-    let sequence = local.value.sequence;
-    run_with(
-        b,
-        store,
-        namespace,
-        &generation,
-        |last| last == sequence,
-        schedule,
-        now,
-        budget,
-        fence,
-        |b, store, fence, window, inputs| {
-            compact::merge(b, store, namespace, local, window, inputs, fence)
-        },
-    )
-}
-/// Zoals [`run`], als taak naast de eigenaar: de frontier `sealed_at` is al
-/// duurzaam vastgelegd (en ligt op of na `now`), de marker wordt niet geraakt,
-/// en commits die intussen landen horen erbij (`sequence` is een ondergrens).
-/// `fence` zoals bij [`run`].
+/// [`Fence`] toetst vóór elke PUT en DELETE het schrijfrecht en bevestigt
+/// vóór elke reeks DELETEs de lease in de store.
 #[allow(clippy::too_many_arguments)]
 pub fn run_sealed<B: Storage, S: Store, F: Fence<B, S>>(
     b: &mut B,
@@ -238,43 +208,9 @@ pub fn run_sealed<B: Storage, S: Store, F: Fence<B, S>>(
     if now.seconds() < 1_577_836_800 || sealed_at.seconds() < now.seconds() {
         return Err(Error::State);
     }
-    run_with(
-        b,
-        store,
-        namespace,
-        generation,
-        |last| last >= sequence,
-        schedule,
-        now,
-        budget,
-        fence,
-        |b, store, fence, window, inputs| {
-            compact::merge_sealed(
-                b, store, namespace, generation, sealed_at, window, inputs, fence,
-            )
-        },
-    )
-}
-#[allow(clippy::too_many_arguments)]
-fn run_with<B: Storage, S: Store, F: Fence<B, S>>(
-    b: &mut B,
-    store: &mut S,
-    namespace: &str,
-    generation: &str,
-    sequence: impl Fn(u64) -> bool,
-    schedule: &Schedule,
-    now: Time,
-    budget: Budget,
-    fence: &mut F,
-    mut merge: impl FnMut(&mut B, &mut S, &mut F, Window, &[&Manifest]) -> Result<Manifest>,
-) -> Result<Report> {
     let prefix = replication::generation_prefix(namespace, generation)?;
     let mut layout = object::layout(store, &prefix)?;
-    if !layout
-        .plan(None)?
-        .last()
-        .is_some_and(|m| sequence(m.sequence))
-    {
+    if layout.plan(None)?.last().map(|m| m.sequence) != Some(sequence) {
         return Err(Error::Gap);
     }
     let mut report = Report::default();
@@ -293,10 +229,12 @@ fn run_with<B: Storage, S: Store, F: Fence<B, S>>(
             if inputs.is_empty() {
                 continue;
             }
-            let manifest = merge(
+            let manifest = compact::merge_sealed(
                 b,
                 store,
-                fence,
+                namespace,
+                generation,
+                sealed_at,
                 Window {
                     level,
                     start,
@@ -305,6 +243,7 @@ fn run_with<B: Storage, S: Store, F: Fence<B, S>>(
                     segment_bytes: budget.segment_bytes,
                 },
                 &inputs,
+                fence,
             )?;
             layout.add_window(manifest, &prefix)?;
             report.merged += 1;
@@ -352,7 +291,7 @@ fn run_with<B: Storage, S: Store, F: Fence<B, S>>(
 }
 /// Verwijdert verlopen generaties in volgorde snapshot -> manifesten -> data.
 /// Iedere fout stopt vóór verdere dependencies verdwijnen. Current wordt nooit gepruned.
-/// `fence` zoals bij [`run`]: de lease in de store vóór elke reeks DELETEs.
+/// `fence` zoals bij [`run_sealed`]: de lease in de store vóór elke reeks DELETEs.
 ///
 /// Wijst current niet naar `keep`, dan is dat alleen goed te maken als de
 /// snapshot van die andere generatie een lager token heeft dan deze
@@ -397,7 +336,6 @@ pub fn generations<B: Storage, S: Store, F: Fence<B, S>>(
     let prefix = object::key(namespace, "/generations/")?;
     // Data segments can number in the millions; only generation prefixes belong
     // in this inventory. Deletion resumes in bounded batches on later ticks.
-    const DELETE_BUDGET: usize = 128;
     let mut generations = store.directories(&prefix, 4096)?;
     if generations.len() > 4096 {
         return Err(Error::Limit);

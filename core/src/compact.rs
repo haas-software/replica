@@ -1,12 +1,12 @@
 //! Gehele, aaneengesloten vensters samenvoegen; krimpgeschiedenis blijft behouden.
 use crate::{
     Error, Result, hash,
-    maintenance::Fence,
+    maintenance::{DELETE_BUDGET, Fence},
     manifest::{MAX_PARTS, Manifest, Part},
-    marker::{self, LocalMarker},
+    marker,
     object::{self, Store},
     replication::generation_prefix,
-    reserve, segment, string,
+    reserve, segment,
     time::Time,
 };
 use alloc::{string::String, vec::Vec};
@@ -32,39 +32,7 @@ pub struct Window {
 /// `fence` ([`Fence::write`]) loopt vóór elke PUT (segmenten en het venster);
 /// een fout (in de eigenaar [`Error::LeaseLost`]) stopt de compactie daar.
 /// Het venster krijgt zijn token ([`Fence::token`]).
-pub fn merge<B: Storage, S: Store, F: Fence<B, S>>(
-    b: &mut B,
-    store: &mut S,
-    namespace: &str,
-    local: &mut LocalMarker,
-    window: Window,
-    inputs: &[&Manifest],
-    fence: &mut F,
-) -> Result<Manifest> {
-    if !local.value.complete || local.value.uncertain != 0 {
-        return Err(Error::State);
-    }
-    // Frontier vóór remote publicatie: na een crash landen nieuwe commits erbuiten.
-    if window.end > local.value.sealed_at {
-        local.value.sealed_at = window.end;
-        local.save(b)?;
-    }
-    let generation = string(&local.value.generation)?;
-    merge_sealed(
-        b,
-        store,
-        namespace,
-        &generation,
-        local.value.sealed_at,
-        window,
-        inputs,
-        fence,
-    )
-}
-/// Zoals [`merge`], voor een venster dat al binnen de duurzame frontier
-/// `sealed_at` valt: raakt de marker niet, alleen de store (en `b` voor de
-/// willekeur van een poging-id). Zo kan het naast de eigenaar draaien.
-/// `fence` zoals bij [`merge`].
+/// Het venster moet binnen de al duurzaam vastgelegde `sealed_at` vallen.
 #[allow(clippy::too_many_arguments)]
 pub fn merge_sealed<B: Storage, S: Store, F: Fence<B, S>>(
     b: &mut B,
@@ -344,6 +312,7 @@ pub fn prune<B: Storage, S: Store, F: Fence<B, S>>(
     fence.deletes(b, store)?;
     fence.write(b)?;
     store.delete(key)?;
+    let mut remaining = DELETE_BUDGET - 1;
     for part in &old.parts {
         if replacement.parts.iter().any(|p| p.key == part.key)
             || live
@@ -352,8 +321,13 @@ pub fn prune<B: Storage, S: Store, F: Fence<B, S>>(
         {
             continue;
         }
+        if remaining == 0 {
+            fence.deletes(b, store)?;
+            remaining = DELETE_BUDGET;
+        }
         fence.write(b)?;
         store.delete(&part.key)?;
+        remaining -= 1;
     }
     Ok(())
 }

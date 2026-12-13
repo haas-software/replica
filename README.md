@@ -12,26 +12,24 @@ The vendored SQLite sources are public domain.
 
 ## Status
 
-Version **4.0.0**. Replica is a backup of a local SQLite database to S3, with
-care that nothing is written twice. It is not a real-time sync: it pumps as
-much as it can, and losing the latest writes is accepted. The local file is
-the primary copy. Two guarantees, no more: **one active writer** (a lease of
-about 30 s in the store; an instance that cannot keep its lease stops
-writing) and **a restorable previous backup** (after any failed or aborted
-backup an empty node still opens the last complete restore point, even if an
-old request lands later).
+**Version 4.0.2** backs up a local SQLite database to S3. The local file
+is primary. A takeover may lose recent writes. Replica guarantees **one
+active writer** and **a complete restore point from a single history**,
+even when a request lands after the writer has lost its lease.
 
-**Scope: [KAM.md](KAM.md) is normative.** It says what is kept, what is
-deliberately narrowed and what was removed, with the numbers and the rule for
-adding anything. This README and `docs/` summarize it; where they differ, KAM
-wins and the difference is a documentation bug. KAM's "Pending in code" lists
-the review decisions this branch does not carry yet.
+This patch prevents compaction from folding a previous writer's late commit
+into a new writer's history. It also preserves large pending increments
+across restarts, checks the lease every 128 deletes and shares one flush
+deadline between local capture and waiting for the pump. The bucket format
+is unchanged.
+
+[KAM.md](KAM.md) defines the scope, limits and rules for changes.
 
 The library covers change tracking, snapshots and increments, the open rules,
 restore, compaction, retention, generation cleanup, a restore-point catalogue
 and offline fetch. On top of that: several databases under one lease
 (`group`), store work on separate lanes next to the owner (`lanes`, on HopOS
-`replica_hopos::lanes::Lanes::spawn`) and a mirror that restores fully
+`replica_hopos::lanes::Lanes::spawn`) and a read-only development copy refreshed in full at open
 (`prepare::mirror`). Version 4 is not compatible with version 3 on one
 tenant; see the notes in [docs/group.md](docs/group.md).
 
@@ -86,11 +84,7 @@ those pages at a checkpoint.
 
 ## Versions and pins
 
-Replica follows the HopOS version numbers; a Replica-only patch may run ahead
-of its HopOS pin (3.2.5 and 3.2.6 pinned HopOS v3.2.4; 3.2.7 pinned HopOS
-v3.2.5; 3.2.8 and 3.2.9 pinned HopOS v3.2.6; 4.0.0 pinned HopOS v3.2.7, for
-`rename`, and is Replica's own major version; 4.0.1 pins HopOS v3.3.2, the one
-HopOS line). Consumers pin a tag, not a branch revision.
+Pin Replica by tag. Versions 4.0.1 and 4.0.2 use the same dependencies.
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
@@ -110,7 +104,8 @@ node and generation): one JSON object per namespace in the bucket, created
 with `If-None-Match: *` and renewed with `If-Match: <etag>`. A Hop cluster and
 Replica read each other's lease without translation; a Hop tag with a
 different lease format means a new Replica version. Replica never deletes
-the lease object: a writer that stops lets it run out.
+the lease object. On a clean stop with the data lane idle, a writer can
+expire the lease with one conditional write. Otherwise the lease runs out.
 
 ## Build and test
 
@@ -163,8 +158,8 @@ The caller owns storage, object store, clock/entropy and one SQLite runtime.
 The app must provide a reliable UTC clock and entropy source; the
 deterministic test environment is not a production entropy provider.
 `owner::Replica` is one database: open, VFS, capture, acknowledge and
-maintenance. It never calls the store itself and starts no thread: the host
-runs the lease task, the pump and its rest moments from its own executor.
+maintenance. The host runs the lease task, pump and rest moments from its
+own executor. Opening can read the store. Rest moments only do local work.
 Proven archive damage schedules a new snapshot from the local database;
 transport errors are retries. `core/tests/owner.rs` and
 `core/tests/open_rules.rs` test this with real SQLite.
@@ -212,8 +207,8 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
 
 2. **Open, never in a request.** `writer::take_over(volume, &lease)` says
    whether this life follows the previous life of the volume: the local token
-   (the file `replica-token`) equals the lease generation the claim found, so
-   nobody else held the lease.
+   (the file `replica-token`) matches both the generation and the owner suffix
+   of the lease found at claim.
 
    - It follows: `Replica::open_local` (or `Group::open_local`), without one
      store call. The local file is the truth; an increment that was on its
@@ -260,14 +255,16 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    transaction): the image goes to one reusable local spool and the intent is
    made durable; the manifest key and bytes are fixed from here. Local only.
 5. **Send** (`Publication::send`, on the pump, not at rest): segments,
-   manifest, and `current` for a snapshot. If it fails, exactly the same key
-   and bytes go again later, also after a restart of the same volume; a PUT
-   that lands late changes nothing.
+   manifest, and `current` for a snapshot. Retries reuse the same keys and
+   bytes. A following restart replays a pending increment from disk. An
+   interrupted snapshot starts fresh.
 6. **Acknowledge** (`Replica::acknowledge`, at rest): the marker moves to the
    new sequence. Writes after the capture stay dirty for the next one.
    Maintenance (compaction, retention, generations) is a separate job:
    `Replica::maintenance_begin`, `Maintenance::run`,
-   `Replica::maintenance_finish`, at most once per minute.
+   `Replica::maintenance_finish`, at most once per minute. A mismatch
+   between the store tip and the confirmed sequence stops compaction with
+   `Gap` and schedules a fresh snapshot.
 7. **Close.** Close SQL, give the pump a moment (`Group::flush` says honestly
    what is not published), then `Replica::close` / `Group::close`: the right
    is revoked locally, also for jobs still on a lane. Nothing is released
@@ -310,13 +307,17 @@ the connection.
 namespace, under one writer lease. The group only reads the `Right` of the
 lease task. At rest (`Group::rest`, local work only) the owner takes the
 image and records the intent; the pump on the data lane (`lanes::Offload`)
-sends; a later rest moment acknowledges. Each database has its own interval
-and backoff, so one that fails does not hold up the others, and the owner
-never calls the store. `Group::phase` tells the host whether writes must wait
-(`Unconfirmed`) or the lease is lost. Opening is `Group::open_local` (this
-life follows the previous one of the volume) after `Group::settle` (the five
-rules; a restore is the host's, in steps). `Group::flush` returns what is not
-published. The owner numbers its captures (`Replica::begun`,
+sends the data. A later rest moment acknowledges it. Each database has its
+own interval and backoff. `Group::phase` tells the host whether writes must
+wait (`Unconfirmed`) or the lease is lost.
+
+When the volume token matches at takeover, use `Group::open_local` directly
+for complete local files. Otherwise run `Group::settle` first and complete
+any required restore before opening. `Group::flush` shares a 1.5 s deadline
+across local capture and waiting for the pump. An active local step can
+finish. The result names files with unpublished changes.
+
+The owner numbers its captures (`Replica::begun`,
 `Synced::capture`, shared through `publications`), so a host knows which
 writes are in the store. Not atomic across databases. See
 [docs/group.md](docs/group.md).
@@ -343,8 +344,9 @@ whole database. The local spool must hold the captured data, and a restore
 also needs room for a complete scratch database beside the one it replaces
 (the install is a rename, so not for a third copy).
 
-A capture holds the source exclusively during the full local copy. Restore
-and compaction fetch segments in concurrent rounds within `Store::parallel`
+A snapshot spans local rest moments. SQL can run between steps, and the
+owner rereads any pages changed in the meantime. An increment takes one
+rest moment. Restore and compaction fetch segments in concurrent rounds within `Store::parallel`
 (count and bytes). `S3::new` takes a function that opens one connection and
 the app's `Gate` (`replica_hopos::s3::GATE`): one gate for the streams and
 bytes of all stores' rounds together. A store opens up to 16 connections,
@@ -352,8 +354,10 @@ only when a round needs them and as many as the gate allows; at roughly
 10 MB/s per stream that gave 40 to 69 MB/s. `S3::streams` sets another limit
 per store. The extra connections are dropped at the first call that is not a
 round (PUT, GET, LIST, DELETE) or at `S3::rest`, not on a timer; the lease
-bypasses the gate. Uploads of one capture are sequential. Writes after a
-capture conservatively keep the whole dirty superset.
+bypasses the gate. Uploads of one capture are sequential. A normal acknowledgement
+keeps pages rewritten since capture dirty. Replaying a pending increment
+after restart keeps the entire dirty set because the original capture is
+no longer in memory.
 
 The S3 adapter is tested with, among others, a 5 MiB response, aborted
 bodies, 403/404, incomplete listings and cancellation. The repository's own

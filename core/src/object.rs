@@ -177,7 +177,7 @@ pub fn layout<S: Store>(store: &mut S, prefix: &str) -> Result<Layout> {
     Layout::new(snapshot, commits, prefix)
 }
 /// Een onvindbaar gecommit object is beschadiging, een transportfout blijft transport.
-/// Een transportfout krijgt [`SEGMENT_RETRIES`] herkansingen: een committed object
+/// Een transportfout krijgt `SEGMENT_RETRIES` herkansingen: een committed object
 /// verandert niet, dus opnieuw lezen is veilig.
 pub fn committed<S: Store>(store: &mut S, key: &str, limit: usize) -> Result<Vec<u8>> {
     let reply = store.get(key, limit);
@@ -308,11 +308,4 @@ pub fn publish<S: Store>(store: &mut S, key: &str, manifest: &Manifest, prefix: 
         Ok(found) if found == bytes => Ok(()),
         _ => Err(original.into()),
     }
-}
-/// Gevalideerde kopie van een sleutel, bruikbaar bij een aparte publicatiefase.
-pub fn owned_key(value: &str) -> Result<String> {
-    if value.len() > 1024 || value.is_empty() {
-        return Err(Error::Limit);
-    }
-    string(value)
 }

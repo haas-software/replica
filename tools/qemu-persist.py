@@ -8,26 +8,14 @@ Hop wordt als bestand gebouwd uit zijn eigen repo ($HOP_DIR, standaard ../hop/ho
 import importlib.util
 import json
 import os
-from pathlib import Path
-import subprocess
 
-ROOT = Path(__file__).resolve().parents[1]
-TARGET = 'aarch64-unknown-none-softfloat'
+from qemu_job import ROOT, build
+
 OUT = ROOT / 'out/persist'
 
 
 def main():
-    env = os.environ.copy()
-    if Path('/opt/homebrew/opt/llvm/bin/clang').exists():
-        env.setdefault('SQLITE_CC', '/opt/homebrew/opt/llvm/bin/clang')
-        env.setdefault('SQLITE_AR', '/opt/homebrew/opt/llvm/bin/llvm-ar')
-    subprocess.run(['cargo', 'build', '--locked', '--release', '--target', TARGET,
-                    '-p', 'replica-sqlite-persist'], cwd=ROOT, env=env, check=True)
-    binary = ROOT / 'target' / TARGET / 'release/replica-sqlite-persist'
-    meta = json.loads(subprocess.check_output(
-        ['cargo', 'metadata', '--locked', '--format-version', '1'], cwd=ROOT))
-    sdk = Path(next(p['manifest_path'] for p in meta['packages']
-                    if p['name'] == 'applib')).parent.parent
+    sdk, binary = build('replica-sqlite-persist')
     # qemu-run.sh zoekt Hop naast zijn eigen repo; de cargo-checkout heeft die buur niet.
     os.environ.setdefault('HOP_DIR', str(ROOT.parent / 'hop/hop'))
     # Sinds HopOS 3.0.11 vergeet een koude boot standaard alles

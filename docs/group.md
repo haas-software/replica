@@ -14,7 +14,7 @@ De lokale SQLite-database is de primaire kopie. Twee garanties, meer niet:
    back-up opent een lege node het laatste complete herstelpunt, ook als een
    oud verzoek later nog landt.
 
-## Versie 4.0.0
+## Versie 4
 
 Herontwerp naar die twee garanties (12-12-2026, na de review van v3.2.9).
 
@@ -73,21 +73,25 @@ Op HopOS is de leasebaan de leasetaak (`Lanes::keep`, `Lanes::keep_lease`).
    dezelfde bytes opnieuw: een PUT die laat landt, verandert niets.
 3. `Replica::acknowledge` (in rust): de marker op de nieuwe sequence.
 
-De eigenaar roept de store nooit aan. Elke database heeft zijn eigen interval
+Tijdens een rustmoment blijft alle I/O lokaal. Elke database heeft zijn eigen interval
 en backoff (hoogstens TTL/6); een database die faalt, houdt de andere niet op.
-Het onderhoud is een losse job op dezelfde baan. `Publications` deelt de
-capturenummers (`begun`, `confirmed`) met wie op een write in de store wacht.
+Het onderhoud loopt apart op dezelfde baan. De sequence in de store moet
+overeenkomen met de bevestigde sequence van de eigenaar. Bij een afwijking
+stopt het onderhoud vóór de eerste wijziging met `Gap` en volgt een nieuwe
+snapshot. De lease wordt voor elke reeks van maximaal 128 DELETEs gelezen.
 
-`Group::flush` geeft de pomp hoogstens `SETTLE_MS` en geeft eerlijk terug
-welke databases dan nog iets hebben dat niet in de store staat. Dat blijft
-lokaal duurzaam (intentie en dirty log) voor het volgende leven van dit
-volume; een andere node krijgt het vorige herstelpunt.
+Wie op een write wacht, onthoudt daarna `Publications::begun(file)` en wacht
+tot `Publications::count(file)` dat nummer voorbij is.
+
+Bij `Group::flush` delen lokale capture en wachten op de pomp één monotone
+deadline van 1,5 s. Een begonnen lokale stap mag afmaken. De uitkomst noemt
+de bestanden met ongepubliceerde wijzigingen. Die blijven lokaal duurzaam.
 
 ## Openen: nooit in een verzoek
 
 Na de claim zegt `writer::take_over(volume, &lease)` of dit leven aansluit op
-het vorige van het volume: het lokale token (`replica-token`) is de generatie
-die de claim in de store aantrof, dus niemand anders had de lease.
+het vorige van het volume. Generatie en achtervoegsel van de eigenaar in
+`replica-token` moeten beide overeenkomen met de aangetroffen lease.
 
 - **Aansluitend:** `Group::open_local(file, sync)`, zonder één store-call. Het
   lokale bestand is de waarheid; een increment dat onderweg was gaat opnieuw
@@ -124,15 +128,16 @@ meteen vast. Anders blijft het token staan tot de host
 `settle` of een herstel ging. Een leven dat eerder eindigt, laat het volume
 zoals het was: het volgende vergelijkt opnieuw.
 
-Een **spiegel** (lezer zonder lease): `prepare::mirror` zet het bestand elke
-keer volledig terug uit `current`; `false` als de store het niet heeft. Geen
-marker, geen incrementeel volgen.
+Een **spiegel** is een alleen-lezen ontwikkelkopie van productie.
+`prepare::mirror` herstelt bij openen het volledige bestand uit `current`
+zonder lease of marker. Bij `false` ontbreekt het bestand in de store.
+De host opent de kopie met `open_read_only` of `open_read_only_with`.
 
 ## Inbouwen
 
 1. `writer::claim` op `<prefix>/<domain>/lease`; een `Role::Reader` maakt geen
    groep. De `Lease` naar de leasetaak, `take_over` op het volume.
-2. `Group::new(config, store, lease.right(), millis, report, &lanes)`;
+2. `Group::new(config, store, lease.right(), millis, mono, report, &lanes)`;
    `.with_publications(rc)` als iemand wacht.
 3. Per bestand `settle` of het herstel, dan `open_local`; `create` voor een
    bestand dat nog nergens bestaat (zie boven).

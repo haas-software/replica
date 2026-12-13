@@ -34,7 +34,7 @@
 //!
 //! [`Restoring`] is het ene herstel, in stappen: [`Restoring::begin`], een
 //! ronde GETs per [`Restoring::step`], [`Restoring::seal`], en dan
-//! [`install`] (de controle, de kopie, de marker). De pagina's gaan altijd
+//! [`install`] (de controle, de rename, de marker). De pagina's gaan altijd
 //! naar een scratchbestand; de bestemming verandert pas in [`install`]
 //! ([`crate::restore`]). [`reconcile`] doet de stappen achter elkaar; een
 //! host met een job-rij doet ze in een job en [`install`] op de eigenaar, in
@@ -206,7 +206,7 @@ fn restored_marker(options: &Options<'_>, tip: &Tip, result: &restore::Restored)
 /// De lokale staat van één bestand, zonder de store.
 struct Found {
     exists: bool,
-    /// Een herstel dat halverwege zijn kopie bleef: het bestand is half.
+    /// De installatie is onderbroken en de marker is nog niet betrouwbaar.
     interrupted: bool,
     marker: Option<LocalMarker>,
 }
@@ -381,7 +381,7 @@ fn judge<B: Storage, S: Store>(
                     let tip = tip(store, options.namespace, generation)?;
                     Ok((Verdict::Restore, found, Some(tip)))
                 }
-                // Een half teruggezet bestand waarvan de bron weg is.
+                // Een onderbroken installatie waarvan de bron weg is.
                 _ if found.interrupted => Err(Error::Corrupt),
                 _ if found.exists => Ok((Verdict::Snapshot(Reason::Bootstrap), found, None)),
                 _ => Ok((Verdict::Bootstrap, found, None)),
@@ -681,8 +681,9 @@ fn acknowledge<B: Storage>(b: &mut B, local: &mut LocalMarker, tip: &Tip) -> Res
 }
 /// Een spiegel (een lezer zonder lease): zet `options.path` volledig terug
 /// uit de `current`-generatie van de store, elke keer dat hij opent. Geen
-/// marker, geen tracking, geen incrementeel volgen: een spiegel die later
-/// schrijver wordt, vergelijkt zijn bestand gewoon met de store (regel 1).
+/// marker, geen tracking, geen incrementeel volgen. De host opent de
+/// ontwikkelkopie alleen-lezen met `Engine::open_read_only` of
+/// `Engine::open_read_only_with`.
 /// `false`: de store heeft dit bestand niet, en er is niets veranderd.
 pub fn mirror<B: Storage, S: Store>(
     b: &mut B,

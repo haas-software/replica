@@ -3,7 +3,7 @@
 //! 1. [`Batch::intend`] (lokaal, bij de capture): het manifest ligt vast
 //!    (sleutel en bytes: de delen hebben hun sleutel, grootte en hash al), de
 //!    marker staat duurzaam onzeker op zijn sequence, en van een increment
-//!    staat de intentie naast de spool ([`Intent::save`]).
+//!    staat de intentie naast de spool (`Intent::save`).
 //! 2. [`Intent::send`] (alleen spool en store, op welke stack ook): de delen,
 //!    dan het manifest, bij een snapshot `current`. Mislukt er iets, dan gaat
 //!    precies dezelfde sleutel met precies dezelfde bytes opnieuw: een PUT die
@@ -34,9 +34,10 @@ use hop_types::json::{self, Object, Value};
 use replica_sqlite::Storage;
 /// De intentie van een increment onderweg, naast de spool.
 const PENDING_SUFFIX: &str = ".replica-pending";
-/// De intentie draagt het manifest van een increment; een groter manifest
-/// (een snapshot) krijgt geen record en begint na een herstart opnieuw.
-const PENDING_BYTES: usize = 1 << 20;
+/// Het v2-record bevat het gecodeerde manifest als JSON-string. Aanhalingstekens
+/// en backslashes verdubbelen hoogstens. De overige velden (generatie, namespace,
+/// prefix, sleutel en getallen) passen ook met JSON-escapes in 32 KiB.
+const PENDING_BYTES: usize = 2 * crate::manifest::MAX_MANIFEST_BYTES + (32 << 10);
 /// Een capture blijft aan precies één generatie en voorganger gekoppeld.
 pub struct Batch {
     capture: Capture,
@@ -257,7 +258,7 @@ impl Intent {
     /// record: die begint na een herstart opnieuw vanaf de lokale database.
     fn save<B: Storage>(&self, b: &mut B, path: Name) -> Result {
         let name = path.suffix(PENDING_SUFFIX)?;
-        if self.snapshot || self.encoded.len() > PENDING_BYTES / 2 {
+        if self.snapshot {
             return local::write(b, &name, b"");
         }
         let push = |o: &mut Object, k, v| o.push(k, v).map_err(crate::manifest::json_error);
@@ -293,9 +294,12 @@ impl Intent {
         if bytes.is_empty() {
             return Ok(None);
         }
-        let Ok(value) = json::parse(&bytes) else {
-            return Ok(None);
+        let value = match json::parse_with_limit(&bytes, PENDING_BYTES) {
+            Ok(value) => value,
+            Err(hop_types::Error::OutOfMemory) => return Err(Error::Memory),
+            Err(_) => return Ok(None),
         };
+        drop(bytes);
         let Some(o) = value.as_object() else {
             return Ok(None);
         };
@@ -310,9 +314,17 @@ impl Intent {
             )
         };
         let (generation, prefix, key) = (text("generation")?, text("prefix")?, text("key")?);
+        let namespace = text("namespace")?;
+        let size = crate::manifest::uint(o, "size")?;
+        let page_size =
+            u32::try_from(crate::manifest::uint(o, "page_size")?).map_err(|_| Error::Corrupt)?;
         let encoded = text("manifest")?.into_bytes();
-        let Ok(manifest) = Manifest::decode(&encoded, &prefix) else {
-            return Ok(None);
+        // Laat het buitenste record los vóór de decoder het manifest uitpakt.
+        drop(value);
+        let manifest = match Manifest::decode(&encoded, &prefix) {
+            Ok(manifest) => manifest,
+            Err(Error::Memory) => return Err(Error::Memory),
+            Err(_) => return Ok(None),
         };
         if generation != local.value.generation
             || manifest.sequence != local.value.uncertain
@@ -345,11 +357,10 @@ impl Intent {
             bytes,
             spool,
             snapshot: false,
-            size: crate::manifest::uint(o, "size")?,
-            page_size: u32::try_from(crate::manifest::uint(o, "page_size")?)
-                .map_err(|_| Error::Corrupt)?,
+            size,
+            page_size,
             generation,
-            namespace: text("namespace")?,
+            namespace,
             prefix,
             key,
             manifest,
@@ -498,4 +509,77 @@ pub fn raw_key(prefix: &str, sequence: u64, at: Time) -> Result<String> {
     // Alle velden samen zijn hoogstens 47 bytes; deze fmt-write kan niet groeien.
     write!(&mut suffix, "L0/{sequence:012}-{ns:020}.json").map_err(|_| Error::Memory)?;
     object::key(prefix, &suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{format, vec};
+    use replica_sqlite::memory::{Memory, Slot};
+
+    #[test]
+    fn large_increment_reloads_the_exact_manifest() {
+        let path = Name::new("db").unwrap();
+        let at = Time::unix(1_790_765_296, 0).unwrap();
+        let generation = "20260930T123456Z-abcdef";
+        let prefix = generation_prefix("test", generation).unwrap();
+        let mut marker = Marker::new(&"1".repeat(64), generation, at).unwrap();
+        marker.complete = true;
+        marker.sequence = 1;
+        marker.at = at;
+        marker.size = 512;
+        marker.page_size = 512;
+        marker.uncertain = 2;
+        marker.uncertain_lease = 7;
+        let local = LocalMarker::new(path, marker).unwrap();
+
+        // Many small parts exercise the local JSON envelope independently of
+        // the size of the database or the HTTP parser's default limit.
+        let manifest = Manifest {
+            min_size: 512,
+            first: 2,
+            sequence: 2,
+            at: at.next().unwrap(),
+            level: 0,
+            start: Time::ZERO,
+            end: Time::ZERO,
+            lease: 7,
+            parts: (0..4096)
+                .map(|i| crate::manifest::Part {
+                    key: format!("{prefix}data/{}/{i}", "x".repeat(200)),
+                    size: 56,
+                    hash: [0; 32],
+                })
+                .collect(),
+        };
+        let encoded = manifest.encode(&prefix).unwrap();
+        assert!(encoded.len() > json::MAX_INPUT);
+        let spool = path.suffix(".replica-capture").unwrap();
+        let intent = Intent {
+            spool,
+            snapshot: false,
+            size: 512,
+            page_size: 512,
+            generation: generation.into(),
+            namespace: "test".into(),
+            key: raw_key(&prefix, 2, manifest.at).unwrap(),
+            prefix,
+            manifest,
+            encoded,
+            bytes: 4096 * 56,
+            sent: 0.into(),
+            tried: false.into(),
+            batch: None,
+        };
+        let mut data = vec![0; intent.bytes as usize];
+        let mut record = vec![0; 2 << 20];
+        let mut fs = Memory::new([Slot::new(&mut data), Slot::new(&mut record)], 0, 1);
+        let mut file = local::File::open(&mut fs, &spool, true).unwrap();
+        file.truncate(intent.bytes).unwrap();
+        file.close().unwrap();
+        intent.save(&mut fs, path).unwrap();
+        let recovered = Intent::load(&mut fs, path, &local).unwrap().unwrap();
+        assert_eq!(recovered.key, intent.key);
+        assert_eq!(recovered.encoded, intent.encoded);
+    }
 }

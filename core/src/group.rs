@@ -410,33 +410,32 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     /// [`Error::LeaseLost`] (het recht is blijvend weg) betekent sluiten; al
     /// het andere is gemeld ([`Report`]) en hier `Ok`.
     pub fn rest(&self) -> Result {
-        self.round(false)
+        self.round(None)
     }
-    /// Vóór het sluiten: van elke database met wijzigingen het beeld nemen,
-    /// de pomp hoogstens [`SETTLE_MS`] de tijd geven en bevestigen wat landde.
-    /// Een snapshot die in stappen gelezen wordt, leest de eigenaar hier door,
-    /// ook hoogstens [`SETTLE_MS`] (op de monotone klok): een kleine database
-    /// is dan uit, een grote niet. Geeft de databases terug die dan nog iets
-    /// hebben dat niet in de store staat: leeg als alles gepubliceerd is. Wat
-    /// overblijft, staat lokaal duurzaam (de intentie en de dirty log) voor de
-    /// volgende eigenaar van dit volume; een andere node krijgt het vorige
-    /// herstelpunt.
+    /// Lokale capture en wachten op de pomp delen één monotone deadline
+    /// van [`SETTLE_MS`]. Een begonnen stap mag afmaken. Zodra de tijd om
+    /// is bevestigt de eigenaar alleen nog wat de pomp al heeft verstuurd.
+    /// Geeft de namen terug van databases met ongepubliceerde wijzigingen.
+    /// Die staan lokaal duurzaam voor het volgende leven van dit volume.
     pub fn flush(&self) -> Result<Vec<String>> {
         let until = (self.mono)().saturating_add(SETTLE_MS);
         let mut left = SETTLE_MS;
         loop {
-            self.round(true)?;
+            self.round(Some(until))?;
             let (flying, reading) = {
                 let files = self.files.borrow();
                 (
                     files.iter().any(|f| f.flight.is_some()),
-                    files.iter().any(|f| f.replica.is_reading()),
+                    files
+                        .iter()
+                        .any(|f| f.replica.is_reading() && !self.publications.is_held(&f.name)),
                 )
             };
             // Lokaal werk: zolang het recht geldt, leest elke ronde verder.
             if reading && matches!(self.phase(), Phase::Valid(_)) && (self.mono)() < until {
                 continue;
             }
+            left = left.min(until.saturating_sub((self.mono)()));
             if !flying || left == 0 {
                 break;
             }
@@ -446,12 +445,12 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
             left -= part;
             self.offload.settle(part);
         }
-        self.round(true)?;
         Ok(self.unpublished())
     }
-    /// Eén ronde langs de databases; `all`: ook wie zijn interval nog niet
-    /// voorbij is (een flush), en geen onderhoud.
-    fn round(&self, all: bool) -> Result {
+    /// Bij een flush geldt de deadline ook voor lokaal werk. Na afloop
+    /// bevestigen we alleen nog wat de pomp al heeft afgemaakt.
+    fn round(&self, until: Option<u64>) -> Result {
+        let all = until.is_some();
         if self.right.is_lost() {
             return Err(Error::LeaseLost);
         }
@@ -473,7 +472,8 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
                 }
                 None => {}
             }
-            if !valid || (at < f.retry_at && !all) {
+            if !valid || (at < f.retry_at && !all) || until.is_some_and(|end| (self.mono)() >= end)
+            {
                 continue;
             }
             let due = f.replica.has_outstanding() || all || f.replica.is_due(now);

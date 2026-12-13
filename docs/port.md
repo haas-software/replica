@@ -73,11 +73,11 @@ HopOS/Hop.
 | `tracking` | Marker ongeldig vóór write; dirty-logrecords duurzaam vóór DB-sync; twee slots, header als laatste; foutinjectie op iedere rewritefase |
 | `marker`, `replication` | Previous/uncertain, onderdelen vóór manifest, exacte readback na onbekende PUT; een intentie gaat met dezelfde sleutel en bytes opnieuw |
 | `capture` | Consistente lokale spool, per-segment snapshotpaginabereik, gebundelde reads; detectie van externe wijzigingen en ongedekte groei |
-| `prepare` | Openen in vijf regels (zie [group.md](group.md)): ons eigen bevestigde of onderweg zijnde manifest gaat door, een lege, beschadigde of achterlopende store krijgt een nieuwe snapshot vanaf lokaal, anders wint de store (herstel, vervallen pagina's geteld); `open_local` zonder store voor een aansluitend leven; beschadiging onderscheiden van transportproblemen |
+| `prepare` | Openen in vijf regels (zie [group.md](group.md)): ons eigen bevestigde of onderweg zijnde manifest gaat door, een lege, beschadigde of achterlopende store krijgt een nieuwe snapshot vanaf lokaal, anders wint de store (herstel, vervanging gemeld); `open_local` zonder store voor een aansluitend leven; beschadiging onderscheiden van transportproblemen |
 | `restore` | Scratch + verplichte verificatie, duurzame intent, oud journal weg, rename (één stap, duurzaam), intent weg; koude foutinjectie vóór/na publicatiefasen |
 | `compact` | Vensters `(start,end]`, contiguous sequences, shrink/grow-uitvoer gelijk aan de vaste fixture en veilige verwijdervolgorde |
 | `maintenance` | Bewaarschema (standaard 15m:2h, 1h:24h, 24h:168h) en jaar-0001-tijdanker, multilevel samenvoegen; alle twaalf afgebroken verwijderstappen blijven herstelbaar |
-| `owner` | Prepare/VFS/Sync/Tick/Close samen, interval ook na fouten, herstelbeslissing duurzaam vóór nieuwe tracking, automatische reparatie met lineage |
+| `owner` | Openen, VFS, capture, bevestiging en sluiten, interval ook na fouten, herstelbeslissing duurzaam vóór nieuwe tracking, automatische reparatie met lineage |
 | `archive` | Begrensde catalogus met nanoseconden; offline Fetch weigert levende DB en sidecars, verificatie vóór publicatie |
 | `writer` | Hop-lease met CAS: tweede node is lezer, één leasetaak (`Lease::renew` elke TTL/6) die de `Phase` publiceert, schrijfdeadline op twee derde TTL, verloren PUT-antwoord alleen voor de eigen eigenaar, geen vrijgave, elke claim over een verlopen lease een hogere generatie, het lokale token (`take_over`), read-only opslag |
 | `replica-s3` | Lean SigV4, begrensde streaming-GET en complete listings; annulering vergiftigt het transport |
@@ -96,8 +96,8 @@ geen gedrag dat Replica bovenop een zwakkere backend kan verzinnen.
 
 Dit is een bibliotheek. `owner::Replica` verbindt de levensloop: openen
 vóór SQLite (`open_local` of `prepare`), een geleende tracking-VFS voor SQL,
-capture/versturen/bevestigen en een permanente Close. De eigenaar roept de
-store nooit aan; de host draait de leasetaak (`Lease::renew`), de pomp
+capture/versturen/bevestigen en een permanente Close. Een rustmoment doet alleen
+lokaal werk. De host draait de leasetaak (`Lease::renew`), de pomp
 (`Publication::send`) en het onderhoud vanuit zijn eigen executor. Er is geen
 verborgen thread. Bewezen archiefschade en ongetrackte writes leiden naar een
 nieuwe snapshot; transport blijft een retry met dezelfde intentie. Voorbij de
@@ -105,7 +105,7 @@ schrijfdeadline begint de VFS geen transactie en gaat er geen PUT meer uit.
 `group::Group` doet dit voor meer databases onder één lease (zie
 [group.md](group.md)).
 
-`archive::points` somt behouden herstelpunten op met nanoseconden, current en
+`archive::points_at` somt behouden herstelpunten op met nanoseconden, current en
 niveau, nieuwste eerst. Het resultaat is begrensd op maximaal 4.096 punten;
 een overschrijding geeft een fout in plaats van een onvolledige lijst.
 Beschadigde oude generaties blijven buiten de lijst, terwijl corrupt current
@@ -113,13 +113,11 @@ en transportfouten zichtbaar blijven. `archive::fetch` weigert de levende
 DB, padaliassen en zijn sidecars; het publiceert pas na de integriteitscallback.
 De host waarborgt ook hier exclusiviteit tegenover onderhoud.
 
-Performanceverschillen zijn expliciet: één exclusieve lokale kopie in plaats
-van meerdere korte leestransacties; sequentiële uploads (downloads in begrensde rondes); conservatieve
-retransmissie van de dirty superset bij writes na capture; een volledige snapshot
-als een manifest is gecommit maar de lokale marker na een crash achterloopt.
-De snapshotlijst en
-herstelplanner zijn wel begrensd en vermijden de eerdere volledige
-paginanummervector respectievelijk een volledige metadatascan per commit.
+De eigenaar leest een snapshot in stappen met ruimte voor SQL ertussen.
+Na een gewone bevestiging blijven alleen latere wijzigingen dirty. Bij
+herhaling van een opgeslagen intentie na herstart blijft de hele dirty set
+staan. Uploads gaan achter elkaar, downloads in begrensde rondes.
+
 Meet doorvoer en SQL-latency op een representatieve database voordat een
 host overgaat. Een HopOS-app draait Replica in productie-achtige tests tegen
 een echte S3-bucket, onder QEMU en op ijzer (Apple M4); de metingen staan bij
@@ -130,11 +128,4 @@ De objectstore op HopOS heeft sinds v3.0.1 een transport voor een app-slot:
 `replica_hopos::s3` (`leans3http::Http` over `leanhttps::WebDial` over
 `applib::tcp::Dialer`, `MOZILLA_ROOTS`, de wandklok en `applib::rand::Rng`), met
 de sleutels in de app (de env van de jobspec). Het bouwt voor ARM64 en RISC-V
-en draait tegen een echte bucket vanuit QEMU en op ijzer (ARM64). De
-andere weg, de
-store-ops van Hop (`store_push/pull/list/drop`), vraagt een `Store`-adapter in
-`replica-hopos`: een objectnaam los van het lokale spoolpad (de ABI kan het via
-`data`; de `store_*`-helpers van `applib` niet, `Client::call` met een eigen
-`Req` wel). In HopOS/Hop ontbreken nog gepagineerde listings boven 8 KiB
-en een limiet vóór download. Hop is dan de eigenaar van S3-sleutels en
-TLS.
+en draait tegen een echte bucket vanuit QEMU en op ijzer (ARM64).

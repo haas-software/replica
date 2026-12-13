@@ -6,7 +6,7 @@ use replica_core::{
     local::Name,
     maintenance::{self, Budget, Level, Schedule},
     manifest::{Layout, Manifest, Part},
-    marker::{self, LocalMarker, Marker},
+    marker::{self, Marker},
     object, replication, restore, segment,
     time::Time,
 };
@@ -130,7 +130,7 @@ fn schedule_validation_age_and_closed_boundaries() {
     assert!(maintenance::renewal_due(&marker, at(121), 120).unwrap());
     assert!(maintenance::renewal_due(&marker, Time::ZERO, 120).is_err());
 }
-fn fixture() -> (Fs, Bucket, LocalMarker) {
+fn fixture() -> (Fs, Bucket) {
     let mut bucket = Bucket::default();
     manifest(
         &mut bucket,
@@ -143,22 +143,7 @@ fn fixture() -> (Fs, Bucket, LocalMarker) {
     manifest(&mut bucket, 3, at(60), 1536, &[(3, &[7; 512])]);
     manifest(&mut bucket, 4, at(61), 1536, &[(2, &[6; 512])]);
     manifest(&mut bucket, 5, at(120), 1536, &[(1, &[8; 512])]);
-    let mut marker = Marker::new(
-        &marker::destination("e", "b", "p", "d").unwrap(),
-        GEN,
-        at(0),
-    )
-    .unwrap();
-    marker.complete = true;
-    marker.sequence = 5;
-    marker.page_size = 512;
-    marker.size = 1536;
-    marker.at = at(120);
-    (
-        Fs::default(),
-        bucket,
-        LocalMarker::new(Name::new("db").unwrap(), marker).unwrap(),
-    )
+    (Fs::default(), bucket)
 }
 fn assert_restore(bucket: &mut Bucket) {
     let prefix = replication::generation_prefix(NS, GEN).unwrap();
@@ -185,13 +170,15 @@ fn assert_restore(bucket: &mut Bucket) {
 #[test]
 fn multilevel_retention_and_every_failed_delete_preserve_restore() {
     for fail in 0..=12 {
-        let (mut fs, mut bucket, mut marker) = fixture();
+        let (mut fs, mut bucket) = fixture();
         bucket.fail_delete = if fail == 0 { None } else { Some(fail) };
-        let report = maintenance::run(
+        let report = maintenance::run_sealed(
             &mut fs,
             &mut bucket,
             NS,
-            &mut marker,
+            GEN,
+            5,
+            at(600),
             &schedule(),
             at(600),
             Budget {
@@ -213,11 +200,13 @@ fn multilevel_retention_and_every_failed_delete_preserve_restore() {
         }
         assert_restore(&mut bucket);
         bucket.fail_delete = None;
-        maintenance::run(
+        maintenance::run_sealed(
             &mut fs,
             &mut bucket,
             NS,
-            &mut marker,
+            GEN,
+            5,
+            at(600),
             &schedule(),
             at(600),
             Budget {

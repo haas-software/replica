@@ -5,7 +5,6 @@ use replica_core::{
     compact::{self, Window},
     local::Name,
     manifest::{Manifest, Part},
-    marker::{self, LocalMarker, Marker},
     object, replication, restore, segment,
     time::Time,
 };
@@ -36,7 +35,7 @@ fn part(store: &mut Bucket, prefix: &str, seq: u64, size: u64, pages: &[(u32, &[
         lease: 0,
     }
 }
-fn fixture() -> (Fs, Bucket, LocalMarker, Manifest, Manifest, String, String) {
+fn fixture() -> (Fs, Bucket, Manifest, Manifest, String, String) {
     let fs = Fs::default();
     let mut store = Bucket::default();
     let prefix = replication::generation_prefix(NS, GENERATION).unwrap();
@@ -57,19 +56,7 @@ fn fixture() -> (Fs, Bucket, LocalMarker, Manifest, Manifest, String, String) {
     );
     store.data.insert(key2.clone(), m2.encode(&prefix).unwrap());
     store.data.insert(key3.clone(), m3.encode(&prefix).unwrap());
-    let mut marker = Marker::new(
-        &marker::destination("e", "b", "replica", "test").unwrap(),
-        GENERATION,
-        at(0),
-    )
-    .unwrap();
-    marker.complete = true;
-    marker.sequence = 3;
-    marker.page_size = 512;
-    marker.size = 1536;
-    marker.at = at(2);
-    let local = LocalMarker::new(Name::new("db").unwrap(), marker).unwrap();
-    (fs, store, local, m2, m3, key2, key3)
+    (fs, store, m2, m3, key2, key3)
 }
 fn window() -> Window {
     Window {
@@ -82,12 +69,13 @@ fn window() -> Window {
 }
 #[test]
 fn merged_segment_matches_fixture_and_retains_truncation_history() {
-    let (mut fs, mut store, mut marker, m2, m3, _, _) = fixture();
-    let merged = compact::merge(
+    let (mut fs, mut store, m2, m3, _, _) = fixture();
+    let merged = compact::merge_sealed(
         &mut fs,
         &mut store,
         NS,
-        &mut marker,
+        GENERATION,
+        at(10),
         window(),
         &[&m2, &m3],
         &mut Open(0),
@@ -100,17 +88,24 @@ fn merged_segment_matches_fixture_and_retains_truncation_history() {
         store.data[&merged.parts[0].key],
         include_bytes!("fixtures/compact.bin")
     );
-    assert_eq!(
-        LocalMarker::load(&mut fs.cold(), Name::new("db").unwrap())
-            .unwrap()
-            .value
-            .sealed_at,
-        at(10)
-    );
+    // A window beyond the owner's durable frontier cannot be published.
+    assert!(matches!(
+        compact::merge_sealed(
+            &mut fs,
+            &mut store,
+            NS,
+            GENERATION,
+            at(9),
+            window(),
+            &[&m2, &m3],
+            &mut Open(0)
+        ),
+        Err(replica_core::Error::State)
+    ));
 }
 #[test]
 fn a_compressed_input_makes_a_compressed_merge_with_the_same_pages() {
-    let (mut fs, mut store, mut marker, m2, m3, _, _) = fixture();
+    let (mut fs, mut store, m2, m3, _, _) = fixture();
     // m3's segment opnieuw als SPINSEG2: zelfde pagina's, andere bytes.
     let key = m3.parts[0].key.clone();
     let packed = segment::encode_with(512, 1536, &[(3, &[7; 512])], true).unwrap();
@@ -119,11 +114,12 @@ fn a_compressed_input_makes_a_compressed_merge_with_the_same_pages() {
     m3.parts[0].size = packed.len() as u64;
     m3.parts[0].hash = leancrypto::sha256::Sha256::digest(&packed);
     store.data.insert(key, packed);
-    let merged = compact::merge(
+    let merged = compact::merge_sealed(
         &mut fs,
         &mut store,
         NS,
-        &mut marker,
+        GENERATION,
+        at(10),
         window(),
         &[&m2, &m3],
         &mut Open(0),
@@ -147,16 +143,17 @@ fn a_compressed_input_makes_a_compressed_merge_with_the_same_pages() {
 }
 #[test]
 fn parallel_downloads_merge_to_the_same_segment() {
-    let (mut fs, mut store, mut marker, m2, m3, _, _) = fixture();
+    let (mut fs, mut store, m2, m3, _, _) = fixture();
     store.parallel = Some(replica_core::object::Parallel {
         requests: 8,
         bytes: u64::MAX,
     });
-    let merged = compact::merge(
+    let merged = compact::merge_sealed(
         &mut fs,
         &mut store,
         NS,
-        &mut marker,
+        GENERATION,
+        at(10),
         window(),
         &[&m2, &m3],
         &mut Open(0),
@@ -173,15 +170,16 @@ fn parallel_downloads_merge_to_the_same_segment() {
 }
 #[test]
 fn gap_or_unpublished_replacement_never_removes_raw_history() {
-    let (mut fs, mut store, mut marker, m2, mut m3, key2, key3) = fixture();
+    let (mut fs, mut store, m2, mut m3, key2, key3) = fixture();
     m3.first = 4;
     m3.sequence = 4;
     assert!(
-        compact::merge(
+        compact::merge_sealed(
             &mut fs,
             &mut store,
             NS,
-            &mut marker,
+            GENERATION,
+            at(10),
             window(),
             &[&m2, &m3],
             &mut Open(0)
@@ -194,11 +192,12 @@ fn gap_or_unpublished_replacement_never_removes_raw_history() {
     store.fail_put_match = Some("/complete".into());
     store.fail_before_put = true;
     assert!(
-        compact::merge(
+        compact::merge_sealed(
             &mut fs,
             &mut store,
             NS,
-            &mut marker,
+            GENERATION,
+            at(10),
             window(),
             &[&m2, &m3],
             &mut Open(0)
@@ -206,18 +205,32 @@ fn gap_or_unpublished_replacement_never_removes_raw_history() {
         .is_err()
     );
     assert!(store.data.contains_key(&key2) && store.data.contains_key(&key3));
-    assert_eq!(marker.value.sealed_at, at(10));
 }
 
+#[derive(Default)]
+struct DeleteSeries(Vec<usize>);
+impl replica_core::maintenance::Fence<Fs, Bucket> for DeleteSeries {
+    fn token(&self) -> u64 {
+        0
+    }
+    fn write(&mut self, _: &mut Fs) -> replica_core::Result {
+        Ok(())
+    }
+    fn deletes(&mut self, _: &mut Fs, store: &mut Bucket) -> replica_core::Result {
+        self.0.push(store.deleted.len());
+        Ok(())
+    }
+}
 #[test]
 fn pruning_accepts_large_old_and_replacement_manifests() {
     for (large_old, large_replacement) in [(true, false), (false, true), (true, true)] {
-        let (mut fs, mut store, mut marker, mut old, m3, key, _) = fixture();
-        let mut replacement = compact::merge(
+        let (mut fs, mut store, mut old, m3, key, _) = fixture();
+        let mut replacement = compact::merge_sealed(
             &mut fs,
             &mut store,
             NS,
-            &mut marker,
+            GENERATION,
+            at(10),
             window(),
             &[&old, &m3],
             &mut Open(0),
@@ -252,6 +265,7 @@ fn pruning_accepts_large_old_and_replacement_manifests() {
             replacement_key.clone(),
             replacement.encode(&prefix).unwrap(),
         );
+        let mut series = DeleteSeries::default();
         compact::prune(
             &mut fs,
             &mut store,
@@ -259,9 +273,14 @@ fn pruning_accepts_large_old_and_replacement_manifests() {
             &old,
             &replacement,
             &[&replacement, &m3],
-            &mut Open(0),
+            &mut series,
         )
         .unwrap();
+        assert_eq!(store.deleted.len(), old.parts.len() + 1);
+        assert_eq!(
+            series.0,
+            (0..store.deleted.len()).step_by(128).collect::<Vec<_>>()
+        );
         assert!(!store.data.contains_key(&key));
         assert!(store.data.contains_key(&replacement_key));
         let layout = object::layout(&mut store, &prefix).unwrap();
@@ -288,12 +307,13 @@ fn pruning_accepts_large_old_and_replacement_manifests() {
 #[test]
 fn failed_delete_always_restores_through_confirmed_window() {
     for fail in 1..=4 {
-        let (mut fs, mut store, mut marker, m2, m3, key2, key3) = fixture();
-        let merged = compact::merge(
+        let (mut fs, mut store, m2, m3, key2, key3) = fixture();
+        let merged = compact::merge_sealed(
             &mut fs,
             &mut store,
             NS,
-            &mut marker,
+            GENERATION,
+            at(10),
             window(),
             &[&m2, &m3],
             &mut Open(0),

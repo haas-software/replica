@@ -10,8 +10,9 @@
 //! - `current`: the retry writes the same value. From a writer that is gone,
 //!   `current` then names that writer's complete snapshot until the holder's
 //!   next maintenance round puts it back: a restore in between is consistent
-//!   but misses what the holder published since (TODO.md, `current` with
-//!   `If-Match`).
+//!   but misses what the holder published since.
+//! - A raw manifest after takeover must never be compacted ahead of the
+//!   new holder's confirmed sequence.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
@@ -275,9 +276,49 @@ fn a_late_current(heap: &mut [u64]) {
     assert_eq!(tip(&mut bucket), (old, sequence + 2));
     assert_eq!(restored(heap, &mut bucket), "a1,a2,b3,b4");
 }
+/// A's third manifest lands after B restored through sequence 2. A window
+/// containing A's third transaction would hide B's own third transaction.
+fn a_late_manifest_before_maintenance(heap: &mut [u64]) {
+    let mut bucket = Bucket::default();
+    let mut lease = MemBackend::new();
+    let (mut ra, mut fa) = start(heap, &mut bucket, &mut lease, config());
+    insert(&ra, &mut fa, heap, "a3");
+    bucket.late = Some("/L0/".into());
+    assert_eq!(
+        sync_at(&mut ra, &mut fa, &mut bucket, 3_000).err(),
+        Some(Error::Object(StoreError::Transport))
+    );
+    drop(ra);
+
+    let mut fb = Fs::default();
+    fb.clock.set(40_000);
+    let lb = held(&mut lease, "b", 40_000);
+    let mut c = config();
+    // The first window closes at t = 44 s.
+    c.schedule = replica_core::maintenance::Schedule::parse("1m:2h").unwrap();
+    let mut rb = Replica::prepare(&mut fb, &mut bucket, lb.right(), c, at(40_000), |b, n| {
+        verify(heap, b, n)
+    })
+    .unwrap();
+    assert_eq!(rb.try_marker().unwrap().sequence, 2);
+    assert_eq!(bucket.land(), 1);
+    fb.clock.set(45_000);
+    let job = rb.maintenance_begin(&mut fb, at(45_000)).unwrap().unwrap();
+    let result = job.run(&mut fb, &mut bucket, support::lease_of(&rb));
+    assert_eq!(
+        rb.maintenance_finish(&mut fb, result).unwrap_err(),
+        Error::Gap
+    );
+    assert!(!bucket.data.keys().any(|k| k.ends_with("/complete")));
+
+    insert(&rb, &mut fb, heap, "b3");
+    assert!(sync_at(&mut rb, &mut fb, &mut bucket, 46_000).unwrap());
+    assert_eq!(restored(heap, &mut bucket), "a1,a2,b3");
+}
 #[test]
 fn a_put_that_lands_late_leaves_a_complete_restore_point() {
     let mut heap = vec![0u64; 512 * 1024];
+    a_late_manifest_before_maintenance(&mut heap);
     let mut run = |f: fn(&mut [u64])| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut heap))).is_ok()
     };

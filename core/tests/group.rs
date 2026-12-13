@@ -528,7 +528,7 @@ fn group_of<'h>(
     bed: &Bed,
     keeper: &Keeper,
     lines: &Lines,
-    lanes: &'h Lanes,
+    lanes: &'h dyn Offload,
 ) -> (TestGroup<'h>, Rc<Cell<usize>>) {
     let bucket = bed.bucket();
     let calls = bucket.calls.clone();
@@ -962,6 +962,39 @@ fn a_flush_reports_what_is_not_published() {
     assert!(!lines.has("failed"), "{:?}", lines.since(0));
 }
 
+/// Local work before the lane starts waiting consumes the same deadline.
+#[test]
+fn one_flush_deadline() {
+    struct Busy;
+    impl Offload for Busy {
+        fn push(&self, _job: Job) {
+            // Time already spent when the job reaches the queue.
+            advance(1_200);
+        }
+        fn settle(&self, ms: u64) -> bool {
+            advance(i64::try_from(ms).unwrap());
+            false
+        }
+    }
+    let bed = Bed::new("one-deadline");
+    sqlite!(engine);
+    let lines = Lines::default();
+    let keeper = bed.claim("a").unwrap();
+    let (group, _) = group_of(&bed, &keeper, &lines, &Busy);
+    group.create("main.db", bed.local("a")).unwrap();
+    write(
+        &engine,
+        &bed,
+        &group,
+        "a",
+        "main.db",
+        "CREATE TABLE t(v INTEGER)",
+    );
+    let before = mono();
+    assert_eq!(group.flush().unwrap(), ["main.db"]);
+    assert_eq!(mono() - before, group::SETTLE_MS);
+}
+
 /// The lease store stops answering: the right runs out on its own deadline.
 /// From then on no transaction begins (one in flight finishes), reads go on,
 /// the pump puts nothing and the owner pushes nothing. When a renewal lands,
@@ -1358,6 +1391,8 @@ fn a_mirror_restores_fully_every_time_it_opens() {
     };
     let rows = |copy: &mut Local| {
         let mut db = engine.open_read_only_with(c"main.db", copy).unwrap();
+        let err = try_exec(&mut db, "INSERT INTO t VALUES (99)").unwrap_err();
+        assert_eq!(err.code & 0xff, replica_sqlite::Error::READONLY.code);
         count(&mut db, "SELECT count(*) FROM t")
     };
     // The store has nothing yet: nothing changes.

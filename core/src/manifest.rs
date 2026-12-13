@@ -4,7 +4,7 @@ use alloc::{string::String, vec::Vec};
 use hop_types::json::{self, Object, Value};
 /// Bovenlimiet voor onderdelen per manifest.
 pub const MAX_PARTS: usize = 32768;
-/// Bytebudget voor grote snapshotmanifesten, los van de HTTP-JSON-limiet.
+/// Bytebudget per manifest, los van de HTTP-JSON-limiet.
 pub const MAX_MANIFEST_BYTES: usize = 16 << 20;
 /// Bovenlimiet voor manifesten in één geladen generatie.
 pub const MAX_COMMITS: usize = 65536;
@@ -47,7 +47,7 @@ pub struct Manifest {
     /// In deze volgorde toe te passen onderdelen.
     pub parts: Vec<Part>,
     /// Het fencing-token van de schrijver: de generatie van zijn lease
-    /// (`writer::Writer::generation`). Nul is onbekend: oudere versies
+    /// (`writer::Lease::generation`). Nul is onbekend: oudere versies
     /// schrijven het veld niet, en een lezer zonder dit veld negeert het.
     /// Bij twee raw-commits met dezelfde sequence wint het hoogste token
     /// ([`Layout::new`]); de andere is afval van een schrijver die zijn lease kwijt was.
@@ -329,23 +329,11 @@ impl Layout {
             top = Some(m.sequence);
             true
         });
-        let mut raw = Vec::new();
-        reserve(&mut raw, commits.len())?;
         for m in &commits {
             m.validate(prefix)?;
-            if m.first <= 1 {
+            if m.first <= 1 || (m.level == 0 && m.first != m.sequence) {
                 return Err(Error::Corrupt);
             }
-            if m.level == 0 {
-                if m.first != m.sequence {
-                    return Err(Error::Corrupt);
-                }
-                raw.push(m.sequence);
-            }
-        }
-        raw.sort_unstable();
-        if raw.windows(2).any(|s| s[0] == s[1]) {
-            return Err(Error::Corrupt);
         }
         // De keten eindigt vóór een raw-commit met een lager token dan zijn
         // voorganger die ook niet ná hem gemaakt is (de raw-commits staan

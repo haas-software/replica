@@ -216,8 +216,8 @@ pub struct Replica {
 }
 /// Een onderhoudsbeurt als losse taak: alleen de store (en willekeur voor
 /// poging-id's), nooit SQLite, marker of tracking. De frontier is bij
-/// [`Replica::maintenance_begin`] al duurzaam vastgelegd; commits die
-/// intussen landen, vallen erbuiten. Vóór elke PUT en DELETE kijkt hij naar
+/// [`Replica::maintenance_begin`] al duurzaam vastgelegd. De tip moet
+/// overeenkomen met de bevestigde sequence. Vóór elke PUT en DELETE toetst hij
 /// het schrijfrecht: zonder stopt hij met [`Error::LeaseLost`].
 pub struct Maintenance {
     right: Right,
