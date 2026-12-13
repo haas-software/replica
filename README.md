@@ -40,8 +40,30 @@ the job back (`maintenance_finish(b, job, result)`). `Group` hosts change
 nothing. `Report` steps of the maintenance now name where the round was
 (`maintain-list`, `-audit`, `-merge`, `-prune`, `-generations`) and, when a
 store call failed, the call, its key and what the store said
-(`step=maintain-generations:directories:<prefix>:<reason>`). A host that
-wraps the S3 store forwards `Store::detail` to keep that reason.
+(`step=maintain-generations:directories_after:<prefix>:<reason>`; of a
+refused request the reason is the operation, the key, the status and the S3
+error code, never the body).
+
+**A host that wraps the S3 store must forward four methods** besides the
+required ones: `list_batch` (now returns `Batch`, with `more` as the store
+says it; the default reads the whole prefix), `directories_after` (a page of
+generations in one request; the default lists them all and fails above
+65,536), `requests` (the maintenance pays per request really sent; without
+it, per call) and `detail`. A wrapper that leaves them out compiles, and
+pays for it in calls.
+
+Generation cleanup starts once a day and then goes on round after round, a
+page of 1,000 generations at a time from oldest to newest, until it has
+passed them all; a failure ends that day's sweep. An expired generation of
+22 objects costs about 23 calls, so 17,861 of them (easybase, 13 Dec 2026)
+are some 410,000 calls: 53 hours of rounds, spread over the days on which
+they expire. Complete generations stay for the retention (28 days).
+
+After an invalidation (a write outside the VFS, a gap, damage in the store)
+a fresh snapshot waits until 15 minutes after the start of the generation it
+replaces (`Config::snapshot_wait`). `Group` reports that once as
+`step=snapshot-held`. A fault that invalidates every publication makes at
+most four generations an hour, not two a minute.
 
 Until lean v3.3.1 is tagged, `Cargo.toml` patches `leans3` to a local
 worktree (`max-keys` on every LIST page, `Client::list_first`). That section
@@ -208,7 +230,7 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
 
    **The lease task.** The `Lease` belongs to one task of the host. It calls
    `Lease::renew` every `Lease::every_ms()` (a sixth of the TTL) with a store
-   call that may take at most that long, and does nothing else. Everyone else
+   call that may take at most `writer::CALL_MS` (10 s), and does nothing else. Everyone else
    reads the `Right` (`Lease::right()`), which carries one value, the `Phase`:
    `Valid(until)`, `Unconfirmed` (past the write deadline and the store did
    not answer: nothing new begins, the task keeps renewing, and a renewal that

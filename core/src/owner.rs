@@ -94,6 +94,9 @@ pub struct Config {
     pub schedule: Schedule,
     /// Expliciete toestemming voor lokale adoptie zonder bestaande marker.
     pub adopt_local: bool,
+    /// Seconden na het begin van een generatie waarin een invalidatie nog
+    /// geen verse snapshot krijgt, standaard [`SNAPSHOT_S`].
+    pub snapshot_wait: i64,
 }
 impl Config {
     /// Standaardwaarden, met expliciet databasebudget en bestemming.
@@ -110,6 +113,7 @@ impl Config {
             retention: 28 * 86400,
             schedule: Schedule::defaults()?,
             adopt_local: false,
+            snapshot_wait: SNAPSHOT_S,
         };
         out.validate()?;
         Ok(out)
@@ -195,6 +199,9 @@ pub struct Replica {
     maintenance_at: Option<Time>,
     /// Onderhoudsrondes op rij die mislukten: de backoff van [`MAINTENANCE_S`].
     failures: u32,
+    /// Een verse snapshot wacht ([`SNAPSHOT_S`]): de seconden die de host
+    /// nog te horen krijgt, nul als hij ze al hoorde.
+    held: Option<i64>,
     /// Wat de eigenaar van zijn generatie in de store weet; `None` zolang een
     /// ronde het heeft, en tot de eerste ronde van een leven of een generatie.
     known: Option<Known>,
@@ -286,6 +293,14 @@ impl Maintenance {
         self.known.failed()
     }
 }
+/// Zoveel seconden na het begin van een generatie neemt de eigenaar op zijn
+/// vroegst een verse snapshot omdat hij haar ongeldig verklaarde (een write
+/// buiten de VFS, een gat, schade in de store). Een fout die elke publicatie
+/// ongeldig maakt, schreef anders elke halve minuut een volledige snapshot:
+/// op 10 tot 12 december 2026 ruim 2.500 generaties per dag van één kleine
+/// database. Nu hoogstens 96 per dag. De vernieuwing op leeftijd en de
+/// eerste snapshot van een database wachten hier niet op.
+pub const SNAPSHOT_S: i64 = 900;
 /// Seconden tussen twee onderhoudsrondes van één database. Na een mislukte
 /// ronde het dubbele, tot [`MAINTENANCE_MOST_S`].
 pub const MAINTENANCE_S: i64 = 60;
@@ -624,6 +639,7 @@ impl Replica {
             status,
             maintenance_at: None,
             failures: 0,
+            held: None,
             known: None,
             pending: false,
             maintaining: false,
@@ -840,6 +856,13 @@ impl Replica {
             }
         };
         self.done(result, now)
+    }
+    /// Wacht een verse snapshot op [`SNAPSHOT_S`]? Eén keer per wachttijd de
+    /// seconden die het nog duurt, voor de logregel van de host.
+    pub fn snapshot_held(&mut self) -> Option<i64> {
+        let wait = self.held.filter(|wait| *wait > 0)?;
+        self.held = Some(0);
+        Some(wait)
     }
     /// Hoe lang na de vorige onderhoudsronde de volgende mag: een minuut,
     /// verdubbeld per mislukte ronde op rij, hoogstens een kwartier.
@@ -1059,6 +1082,18 @@ impl Replica {
     /// Het begin van een capture: de marker (een nieuwe generatie als die aan
     /// de beurt is) en het plan. `None`: niets veranderde.
     fn begin<B: Storage>(&mut self, st: &mut State, b: &mut B, now: Time) -> Result<Option<Plan>> {
+        // Een verse snapshot na een invalidatie, kort na het begin van de
+        // generatie die zij vervangt: wachten. De vorige blijft het
+        // herstelpunt, de writes staan lokaal.
+        let replaced = st.marker.value.previous.first().map(|m| m.started_at);
+        let age = replaced.map(|started| now.seconds() - started.seconds());
+        match age.filter(|_| st.marker.value.generation.is_empty()) {
+            Some(age) if (0..self.config.snapshot_wait).contains(&age) => {
+                self.held = Some(self.held.map_or(self.config.snapshot_wait - age, |_| 0));
+                return Ok(None);
+            }
+            _ => self.held = None,
+        }
         if st.marker.value.uncertain != 0 {
             // Een intentie die niet meer te versturen is (haar record of
             // spool ging verloren): de sequence komt vrij. Landde haar

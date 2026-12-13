@@ -27,6 +27,8 @@ fn config() -> Config {
     // The steps of these tests are a quarter of a minute apart.
     assert_eq!(config.interval, 60, "the default: KAM, publish interval");
     config.interval = 15;
+    // And a fresh snapshot follows its invalidation at once.
+    config.snapshot_wait = 0;
     config
 }
 #[test]

@@ -83,6 +83,8 @@ van zijn generatie één keer per leven en houdt daarna zelf bij wat er staat.
 Staat er bij dat lezen een raw-commit boven zijn bevestigde sequence, dan
 stopt het onderhoud vóór de eerste wijziging met `Gap` en volgt een nieuwe
 snapshot. De lease wordt vóór de eerste DELETE van elke ronde gelezen.
+Na een invalidatie wacht een verse snapshot tot een kwartier na het begin
+van de generatie die hij vervangt (`step=snapshot-held`, één regel).
 `Report` noemt de stap waar een ronde was (`maintain-list`, `-audit`,
 `-merge`, `-prune`, `-generations`) en bij een mislukte store-call ook de
 call, zijn sleutel en wat de store zei.

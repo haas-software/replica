@@ -35,6 +35,14 @@ pub struct Object {
     /// Grootte indien het listingtransport die levert; hashes valideren altijd GET.
     pub size: Option<u64>,
 }
+/// De eerste sleutels onder een prefix ([`Store::list_batch`]).
+pub struct Batch {
+    /// De sleutels, in volgorde.
+    pub objects: Vec<Object>,
+    /// Er staan er meer dan deze: ook waar als de store een kleinere pagina
+    /// gaf dan gevraagd. Nooit af te leiden uit het aantal.
+    pub more: bool,
+}
 /// Hoeveel GETs een store tegelijk doet, en hoeveel bytes die samen mogen zijn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Parallel {
@@ -122,18 +130,54 @@ pub trait Store {
         }
         Ok(out)
     }
-    /// Eerste begrensde batch; afkappen is hier bedoeld voor hervatbare opruiming.
+    /// De eerste directe kindprefixen onder `prefix` ná de kindprefix
+    /// `after` (leeg: vanaf het begin), hoogstens `limit`, op volgorde, en of
+    /// er meer zijn: voor een map die in stappen doorlopen wordt (de
+    /// generaties van een namespace, hoeveel het er ook zijn).
+    ///
+    /// Een store op afstand implementeert dit zelf, met één verzoek. De
+    /// standaard hier leest alle kindprefixen ([`Store::directories`]).
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), StoreError> {
+        let mut all = self.directories(prefix, MAX_COMMITS)?;
+        all.sort_unstable();
+        all.retain(|child| child.as_str() > after);
+        let more = all.len() > limit;
+        all.truncate(limit);
+        Ok((all, more))
+    }
+    /// De eerste sleutels onder `prefix`, hoogstens `limit`, en of er meer
+    /// zijn: voor het onderhoud, dat in stappen leest en per call betaalt.
+    ///
+    /// Een store op afstand implementeert dit zelf, met één verzoek per
+    /// pagina (S3: `max-keys`). De standaard hier leest de hele prefix
+    /// ([`Store::list`], tot [`MAX_COMMITS`] sleutels) en kapt daarna af: goed
+    /// voor een map op een host, niet voor een store waar elke pagina een
+    /// call is. Een wrapper om zo'n store geeft `list_batch`,
+    /// [`Store::directories_after`], [`Store::requests`] en
+    /// [`Store::detail`] door.
     fn list_batch(
         &mut self,
         prefix: &str,
         limit: usize,
-    ) -> core::result::Result<Vec<Object>, StoreError> {
+    ) -> core::result::Result<Batch, StoreError> {
         if limit == 0 {
             return Err(StoreError::Limit);
         }
         let mut objects = self.list(prefix, MAX_COMMITS)?;
+        let more = objects.len() > limit;
         objects.truncate(limit);
-        Ok(objects)
+        Ok(Batch { objects, more })
+    }
+    /// Hoeveel verzoeken deze store tot nu toe verstuurde (elke LIST-pagina,
+    /// elke herkansing), als hij dat telt: het onderhoud rekent dan per echt
+    /// verzoek af. Standaard niets; dan schat het onderhoud per call.
+    fn requests(&self) -> Option<u64> {
+        None
     }
 }
 /// Begrensd samenvoegen, zodat sleutels niet tijdens publicatie onbegrensd groeien.
@@ -287,9 +331,14 @@ pub(crate) fn read_manifest<S: Store>(store: &mut S, key: &str, prefix: &str) ->
 /// Eerst alleen aanmaken ([`Store::put_new`]). Staat de sleutel er al, dan
 /// beslist het fencing-token ([`Manifest::lease`]): een hoger token is van een
 /// nieuwere schrijver en dan is dit [`Error::LeaseLost`]; een gelijk of lager
-/// token (onze eigen eerdere poging, zoals een snapshot die opnieuw gaat
-/// omdat current nog niet stond) wordt vervangen. Zo overschrijft een oude
-/// schrijver nooit een vaste sleutel (`snapshot`, een venster) van een nieuwe.
+/// token met dezelfde sequences (onze eigen eerdere poging, waarvan het
+/// antwoord verloren ging) wordt vervangen. Zo overschrijft een oude
+/// schrijver nooit een venster van een nieuwe.
+///
+/// Staat er een venster met andere sequences, dan klopt wat de aanroeper van
+/// de generatie weet niet met de store: [`Error::State`], en er wordt niets
+/// overschreven. Een venster dat minder dekt dan het bestaande, zou een gat
+/// in het herstelpad slaan (13-12-2026, review van 4.0.3).
 pub fn publish<S: Store>(store: &mut S, key: &str, manifest: &Manifest, prefix: &str) -> Result {
     let bytes = manifest.encode(prefix)?;
     let original = match store.put_new(key, &bytes) {
@@ -297,9 +346,14 @@ pub fn publish<S: Store>(store: &mut S, key: &str, manifest: &Manifest, prefix: 
         Err(StoreError::Exists) => match store.get(key, crate::manifest::MAX_MANIFEST_BYTES) {
             Ok(found) if found == bytes => return Ok(()),
             Ok(found) => {
-                let lease = Manifest::decode(&found, prefix).map_or(0, |m| m.lease);
-                if lease > manifest.lease {
+                let there = Manifest::decode(&found, prefix).ok();
+                if there.as_ref().is_some_and(|m| m.lease > manifest.lease) {
                     return Err(Error::LeaseLost);
+                }
+                let other =
+                    |m: &Manifest| (m.first, m.sequence) != (manifest.first, manifest.sequence);
+                if there.as_ref().is_some_and(other) {
+                    return Err(Error::State);
                 }
                 match store.put(key, &bytes) {
                     Ok(()) => return Ok(()),

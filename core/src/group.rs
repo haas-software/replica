@@ -494,14 +494,22 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
                 Self::mirror(&self.publications, f);
                 match captured {
                     Ok(Some(publication)) => f.flight = Some(self.push_send(publication)),
-                    Ok(None) => {}
+                    // Een verse snapshot die moet wachten: één regel.
+                    Ok(None) => {
+                        if let Some(wait) = f.replica.snapshot_held() {
+                            let next = wait.saturating_mul(1000);
+                            self.report
+                                .retry(&f.name, "snapshot-held", Error::State, 0, next);
+                        }
+                    }
                     Err(e) => self.step_failed(f, "capture", e, at),
                 }
             } else if !all {
                 match f.replica.maintenance_begin(&mut f.sync, now) {
                     Ok(Some(round)) => f.flight = Some(self.push_maintenance(round)),
                     Ok(None) => {}
-                    Err(e) => self.step_failed(f, "maintain", e, at),
+                    // Van het onderhoud alleen: de publicaties gaan door.
+                    Err(e) => self.report.failed(&f.name, "maintain", e),
                 }
             }
         }

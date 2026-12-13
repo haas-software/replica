@@ -1995,3 +1995,93 @@ fn a_failing_maintenance_backs_off_and_the_publications_go_on() {
     rows += host.intervals(&mut keeper, HOUR, true);
     settles(&engine, &bed, group, rows);
 }
+
+/// Productie, tot 13 december 2026: de kleine database van easybase (een
+/// hartslag van elke instantie, om de paar seconden een write) kreeg elke
+/// halve minuut een nieuwe generatie. Twaalf uur van zo'n database: om de
+/// vijf seconden een hartslag en een logregel, elk uur opruimen, een
+/// publicatie per minuut, het onderhoud op zijn schema, en om de drie uur
+/// een herstart op hetzelfde volume (om en om netjes en zonder flush). Er is
+/// één generatie, en geen regel van een fout.
+#[test]
+fn a_small_busy_database_keeps_one_generation() {
+    let bed = Bed::new("busy");
+    CLOCK.store(BILL_START, SeqCst);
+    bed.ttl.set(BILL_TTL);
+    bed.interval.set(BILL_INTERVAL);
+    sqlite!(engine);
+    let verify = checker(&engine);
+    let lines = Lines::default();
+    let mut beats = 0_i64;
+    for life in 0..4 {
+        let lanes = Lanes::of(&bed, "a");
+        let mut keeper = bed
+            .claim("a")
+            .expect("the term of the previous life is over");
+        let follows = writer::take_over(&mut bed.local("a"), &keeper.lease).unwrap();
+        let (group, calls) = group_of(&bed, &keeper, &lines, &lanes);
+        if life == 0 {
+            assert!(!open(&group, &bed, "a", "main.db", &verify).unwrap());
+            writer::settled(&mut bed.local("a"), group.right()).unwrap();
+            let sql = "CREATE TABLE beat(node INTEGER PRIMARY KEY, at INTEGER);
+                       CREATE TABLE log(at INTEGER, note BLOB)";
+            write(&engine, &bed, &group, "a", "main.db", sql);
+        } else {
+            assert!(follows, "life {life} follows its volume");
+            group.open_local("main.db", bed.local("a")).unwrap();
+        }
+        let every = i64::try_from(keeper.lease.every_ms()).unwrap();
+        let mut renewed = millis();
+        for step in 0..3 * 720 {
+            let sql = format!(
+                "INSERT OR REPLACE INTO beat VALUES ({}, {beats});
+                 INSERT INTO log VALUES ({beats}, randomblob(300))",
+                beats % 8
+            );
+            write(&engine, &bed, &group, "a", "main.db", &sql);
+            beats += 1;
+            if step % 720 == 719 {
+                let sql = "DELETE FROM log WHERE at < (SELECT max(at) FROM log) - 400";
+                write(&engine, &bed, &group, "a", "main.db", sql);
+            }
+            advance(5_000);
+            if millis() - renewed >= every {
+                keeper.renew();
+                renewed = millis();
+            }
+            for _ in 0..2 {
+                rest(&group, &calls).unwrap();
+                lanes.run_all();
+            }
+        }
+        if life % 2 == 1 {
+            assert_eq!(group.flush().unwrap(), NONE);
+        }
+        group.close();
+        advance(i64::try_from(BILL_TTL).unwrap() + 1);
+    }
+    let found = bed
+        .bucket()
+        .dir
+        .directories("replica/demo/main.db/generations/", 100)
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let odd: Vec<String> = lines
+        .since(0)
+        .into_iter()
+        .filter(|l| !l.starts_with("published"))
+        .collect();
+    assert_eq!(odd, NONE);
+    let successor = bed.claim("b").expect("the term is over");
+    assert_eq!(
+        restored(
+            &engine,
+            &bed,
+            &successor,
+            "b",
+            "main.db",
+            "SELECT max(at) FROM beat"
+        ),
+        beats - 1
+    );
+}

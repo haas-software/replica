@@ -201,6 +201,7 @@ impl Lanes {
                 kept = Some(next);
                 wait = 0;
                 failing = false;
+                retry = RETRY_MS;
             }
             let Some((key, lease)) = kept.as_mut() else {
                 if sus.wait(self.lease.arrives()).is_err() {

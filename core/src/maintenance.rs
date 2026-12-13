@@ -11,7 +11,7 @@ use crate::{
     compact::{self, Window},
     manifest::{MAX_COMMITS, Manifest},
     marker::{self, Marker},
-    object::{self, Object, Parallel, Replies, Store, StoreError},
+    object::{self, Batch, Object, Parallel, Replies, Store, StoreError},
     replication, reserve, string,
     time::Time,
 };
@@ -179,6 +179,9 @@ const PAGE: usize = 1000;
 pub const KNOWN: usize = 4096;
 /// Seconden tussen twee rondes langs verlopen generaties.
 const SWEEP_SECONDS: i64 = 86_400;
+/// Zoveel generaties binnen de bewaartermijn toetst één ronde langs de
+/// generaties hoogstens op een ontbrekende snapshot.
+const SWEEP_CHECKS: usize = 64;
 /// Seconden tussen twee controles van wat een herstel als eerste leest:
 /// `current`, de snapshot en de tip. Zo lang kan een store die terugviel
 /// (een late `current` van de vorige houder, een verdwenen object) onder een
@@ -188,6 +191,8 @@ pub const AUDIT_SECONDS: i64 = 3600;
 /// de vorige houder die nog onderweg was toen deze eigenaar begon (zijn
 /// `current`), is dan geland of verlopen.
 pub const AUDIT_SOON_SECONDS: i64 = 120;
+/// Tekens van de logregel van een mislukte ronde ([`Known::failed`]).
+const FAILURE_CHARS: usize = 480;
 /// De controle begint alleen met ruimte voor haar drie GETs, en voor de
 /// leasecontrole en de PUT als `current` terug moet.
 const AUDIT_CALLS: usize = 6;
@@ -208,16 +213,17 @@ pub struct Task<'a> {
     /// Bewaartermijn van generaties in seconden.
     pub retention: u64,
 }
-/// De store van één ronde: telt elke call, zodat geen pad buiten het budget
-/// om kan, en onthoudt welke call het laatst mislukte.
+/// De store van één ronde: telt elk verzoek, zodat geen pad buiten het budget
+/// om kan, en onthoudt welke call het laatst mislukte en waarom.
 struct Round<'a, S> {
     store: &'a mut S,
     used: usize,
     allowed: usize,
-    /// De lease is deze ronde in de store bevestigd.
+    /// De lease is in de store bevestigd sinds de laatste compactie.
     leased: bool,
-    /// De call die het laatst mislukte, en zijn sleutel of prefix.
-    failed: (&'static str, String),
+    /// De call die het laatst mislukte, zijn sleutel of prefix, en wat de
+    /// store erover zei.
+    failed: (&'static str, String, Option<String>),
 }
 impl<S: Store> Round<'_, S> {
     fn left(&self) -> usize {
@@ -226,93 +232,121 @@ impl<S: Store> Round<'_, S> {
     fn fits(&self, calls: usize) -> bool {
         calls <= self.left()
     }
-    /// Vóór een DELETE (of het terugzetten van `current`): één keer per ronde
-    /// de lease in de store, en elke keer het schrijfrecht op de klok.
+    fn fail(&mut self, call: &'static str, key: &str) {
+        self.failed.0 = call;
+        self.failed.1.clear();
+        if self.failed.1.try_reserve(key.len()).is_ok() {
+            self.failed.1.push_str(key);
+        }
+        self.failed.2 = self.store.detail();
+    }
+    /// Vóór een DELETE (of het terugzetten van `current`): de lease in de
+    /// store, één keer per ronde en opnieuw na een compactie (die kan lang
+    /// duren), en elke keer het schrijfrecht op de klok.
     fn confirm<B, F: Fence<B, S>>(&mut self, b: &mut B, fence: &mut F) -> Result {
         if !self.leased {
             self.used += 1;
-            fence.deletes(b, self.store)?;
+            if let Err(e) = fence.deletes(b, self.store) {
+                self.fail("lease", "");
+                return Err(e);
+            }
             self.leased = true;
         }
         fence.write(b)
     }
-    /// Telt `calls` en onthoudt een mislukte call voor de logregel.
-    fn count<T>(
+    /// Eén call op de store: telt de verzoeken die hij echt verstuurde
+    /// ([`Store::requests`]: elke LIST-pagina, elke herkansing), of `guess`
+    /// voor een store die niet telt, en onthoudt een mislukte call.
+    fn call<T>(
         &mut self,
-        calls: usize,
+        guess: usize,
         call: &'static str,
         key: &str,
-        out: core::result::Result<T, StoreError>,
+        f: impl FnOnce(&mut S) -> core::result::Result<T, StoreError>,
     ) -> core::result::Result<T, StoreError> {
-        self.used += calls;
+        let before = self.store.requests();
+        let out = f(self.store);
+        let sent = match (before, self.store.requests()) {
+            (Some(before), Some(now)) => usize::try_from(now.wrapping_sub(before)).ok(),
+            _ => None,
+        };
+        self.used = self.used.saturating_add(sent.unwrap_or(guess));
         if out.is_err() {
-            self.failed.0 = call;
-            self.failed.1.clear();
-            if self.failed.1.try_reserve(key.len()).is_ok() {
-                self.failed.1.push_str(key);
-            }
+            self.fail(call, key);
         }
         out
     }
 }
 impl<S: Store> Store for Round<'_, S> {
     fn put(&mut self, key: &str, bytes: &[u8]) -> core::result::Result<(), StoreError> {
-        let out = self.store.put(key, bytes);
-        self.count(1, "put", key, out)
+        self.call(1, "put", key, |s| s.put(key, bytes))
     }
     fn put_new(&mut self, key: &str, bytes: &[u8]) -> core::result::Result<(), StoreError> {
-        let out = self.store.put_new(key, bytes);
-        self.count(1, "put_new", key, out)
+        self.call(1, "put_new", key, |s| s.put_new(key, bytes))
     }
     fn get(&mut self, key: &str, limit: usize) -> core::result::Result<Vec<u8>, StoreError> {
-        let out = self.store.get(key, limit);
-        self.count(1, "get", key, out)
+        self.call(1, "get", key, |s| s.get(key, limit))
     }
     fn parallel(&self) -> Parallel {
         self.store.parallel()
     }
     fn get_all(&mut self, keys: &[(&str, usize)]) -> core::result::Result<Replies, StoreError> {
-        let out = self.store.get_all(keys);
         let first = keys.first().map_or("", |k| k.0);
-        self.count(keys.len(), "get_all", first, out)
+        let out = self.call(keys.len(), "get_all", first, |s| s.get_all(keys))?;
+        if let Some(at) = out.iter().position(|reply| reply.is_err()) {
+            self.fail("get_all", keys.get(at).map_or("", |k| k.0));
+        }
+        Ok(out)
     }
     fn rest(&mut self) {
         self.store.rest();
     }
-    fn detail(&mut self) -> Option<String> {
-        self.store.detail()
-    }
     fn delete(&mut self, key: &str) -> core::result::Result<(), StoreError> {
-        let out = self.store.delete(key);
-        self.count(1, "delete", key, out)
+        self.call(1, "delete", key, |s| s.delete(key))
     }
-    /// Een volledige listing kost één call per begonnen pagina van wat zij gaf.
+    /// Zonder telling van de store: één call per begonnen pagina van wat de
+    /// listing gaf.
     fn list(
         &mut self,
         prefix: &str,
         limit: usize,
     ) -> core::result::Result<Vec<Object>, StoreError> {
-        let out = self.store.list(prefix, limit);
-        let pages = out.as_ref().map_or(1, |v| v.len() / PAGE + 1);
-        self.count(pages, "list", prefix, out)
+        let counted = self.store.requests().is_some();
+        let out = self.call(1, "list", prefix, |s| s.list(prefix, limit));
+        if let (false, Ok(found)) = (counted, &out) {
+            self.used = self.used.saturating_add(found.len() / PAGE);
+        }
+        out
     }
-    /// De generatielijst kost hoogstens de pagina's van haar grens.
+    /// Zonder telling van de store: de pagina's van de grens.
     fn directories(
         &mut self,
         prefix: &str,
         limit: usize,
     ) -> core::result::Result<Vec<String>, StoreError> {
-        let out = self.store.directories(prefix, limit);
-        self.count(limit.div_ceil(PAGE), "directories", prefix, out)
+        let guess = limit.div_ceil(PAGE);
+        self.call(guess, "directories", prefix, |s| {
+            s.directories(prefix, limit)
+        })
     }
-    /// Een eerste batch kost de pagina's van haar grens: één tot [`PAGE`].
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), StoreError> {
+        self.call(1, "directories_after", prefix, |s| {
+            s.directories_after(prefix, after, limit)
+        })
+    }
+    /// Zonder telling van de store: de pagina's van de grens, één tot [`PAGE`].
     fn list_batch(
         &mut self,
         prefix: &str,
         limit: usize,
-    ) -> core::result::Result<Vec<Object>, StoreError> {
-        let out = self.store.list_batch(prefix, limit);
-        self.count(limit.div_ceil(PAGE), "list_batch", prefix, out)
+    ) -> core::result::Result<Batch, StoreError> {
+        let guess = limit.div_ceil(PAGE);
+        self.call(guess, "list_batch", prefix, |s| s.list_batch(prefix, limit))
     }
 }
 /// Eén manifest van de generatie zoals de eigenaar het kent.
@@ -401,8 +435,10 @@ pub struct Known {
     audit_at: Option<Time>,
     /// De volgende ronde langs de generaties; `None`: nu.
     sweep_at: Option<Time>,
-    /// De generatie tot waar die ronde kwam, als ze niet af is.
+    /// De prefix van de generatie tot en met waar die ronde kwam, als ze
+    /// niet af is, en hoeveel snapshots zij al toetste.
     cursor: String,
+    checks: usize,
     /// Waar de ronde is, voor de logregel van een fout.
     stage: &'static str,
     /// De laatste fout: de stap, de call, zijn sleutel en wat de store zei.
@@ -423,6 +459,7 @@ impl Known {
             audit_at: None,
             sweep_at: None,
             cursor: String::new(),
+            checks: 0,
             stage: "maintain",
             failure: String::new(),
         })
@@ -543,9 +580,10 @@ impl Known {
         // staat telt, en de grens van de vorige poging niet.
         (self.tip, self.bound) = (u64::MAX, None);
         let all = round.list_batch(&object::key(prefix, "L")?, self.span)?;
-        if all.len() < self.span {
-            self.bound = None;
-            self.adopt(prefix, all, u64::MAX)?;
+        // Of dit alles is, zegt de store: een pagina mag korter zijn dan
+        // gevraagd terwijl er meer staat.
+        if !all.more {
+            self.adopt(prefix, all.objects, u64::MAX)?;
         } else {
             drop(all);
             for level in 1..=task.schedule.levels.len() {
@@ -559,19 +597,23 @@ impl Known {
         }
         if self.bound.is_some() {
             // De tip ligt voorbij wat gelezen is: het blok van duizend
-            // sequences waar de volgende in valt.
+            // sequences van de bevestigde, en dat van de volgende (waar een
+            // late PUT zou staan) als dat een ander is.
             let next = task.sequence.checked_add(1).ok_or(Error::Limit)?;
             if next >= 1_000_000_000_000 {
                 return Err(Error::Limit);
             }
-            let mut name = String::new();
-            name.try_reserve_exact(16).map_err(|_| Error::Memory)?;
-            write!(&mut name, "L0/{:09}", next / 1000).map_err(|_| Error::Memory)?;
-            let found = round.list_batch(&object::key(prefix, &name)?, 2 * PAGE)?;
-            if found.len() >= 2 * PAGE {
-                return Err(Error::Gap);
+            let blocks = [task.sequence / 1000, next / 1000];
+            for block in blocks
+                .iter()
+                .take(if blocks[0] == blocks[1] { 1 } else { 2 })
+            {
+                let mut name = String::new();
+                name.try_reserve_exact(16).map_err(|_| Error::Memory)?;
+                write!(&mut name, "L0/{block:09}").map_err(|_| Error::Memory)?;
+                let found = round.list(&object::key(prefix, &name)?, MAX_COMMITS)?;
+                self.adopt(prefix, found, u64::MAX)?;
             }
-            self.adopt(prefix, found, u64::MAX)?;
         }
         let raws = self.entries.partition_point(|e| e.level == 0);
         let top = raws.checked_sub(1).and_then(|i| self.entries.get(i));
@@ -587,24 +629,32 @@ impl Known {
     /// verder als wat hij kent is samengevoegd en weggegooid. Schuift de
     /// grens niet op, dan leest hij de volgende keer meer sleutels.
     fn relist<S: Store>(&mut self, round: &mut Round<'_, S>, prefix: &str) -> Result {
-        let found = round.list_batch(&object::key(prefix, "L0/")?, self.span)?;
-        if found.len() < self.span {
-            self.bound = None;
-            return self.adopt(prefix, found, u64::MAX);
-        }
-        let last = found.iter().rev().find_map(|o| parse(prefix, &o.key));
-        let bound = last.map(|(_, sequence, _, at)| (sequence, at));
-        if bound.is_none() || bound == self.bound {
+        loop {
+            let Batch {
+                objects: found,
+                more,
+            } = round.list_batch(&object::key(prefix, "L0/")?, self.span)?;
+            if !more {
+                self.bound = None;
+                return self.adopt(prefix, found, u64::MAX);
+            }
+            let last = found.iter().rev().find_map(|o| parse(prefix, &o.key));
+            let bound = last.map(|(_, sequence, _, at)| (sequence, at));
+            if bound.is_some() && bound != self.bound {
+                self.bound = bound;
+                return self.adopt(prefix, found, bound.map_or(0, |b| b.0));
+            }
+            // De grens schoof niet op (een korte pagina, of meer commits in
+            // één venster dan er gevraagd werden): meer sleutels, nu als het
+            // past, anders de volgende ronde.
             if self.span >= MAX_COMMITS {
                 return Err(Error::Limit);
             }
             self.span = (self.span * 2).min(MAX_COMMITS);
+            if !round.fits(self.span.div_ceil(PAGE)) {
+                return Ok(());
+            }
         }
-        if let Some(bound) = bound {
-            self.bound = Some(bound);
-            self.adopt(prefix, found, bound.0)?;
-        }
-        Ok(())
     }
     /// Twee raw-commits op één sequence: het hoogste token wint, dan het
     /// laatste `at` ([`crate::manifest::Layout::new`]). De andere is afval
@@ -692,6 +742,25 @@ impl Known {
                         e.start >= start && e.end <= end
                     }
             };
+            if level == 1 {
+                // Een raw-commit op of onder de sequence van het nieuwste
+                // venster is al gedekt: afval met een scheve klok, geen invoer.
+                let raws = self.entries.partition_point(|e| e.level == 0);
+                let fine = self.entries.partition_point(|e| e.level <= 1);
+                if let Some(newest) = fine.checked_sub(1).filter(|w| *w >= raws) {
+                    if !round.fits(1) {
+                        return Ok(false);
+                    }
+                    self.load(round, prefix, newest)?;
+                    let covered = self.entries.get(newest).and_then(|e| e.body.as_ref());
+                    let covered = covered.map_or(0, |m| m.sequence);
+                    let known = self.entries.len();
+                    self.entries.retain(|e| !(inside(e) && e.order <= covered));
+                    if self.entries.len() != known {
+                        continue;
+                    }
+                }
+            }
             for i in 0..self.entries.len() {
                 if self
                     .entries
@@ -727,7 +796,7 @@ impl Known {
             if !round.fits(parts * reads + 3) && !alone {
                 return Ok(false);
             }
-            let manifest = compact::merge_sealed(
+            let merged = compact::merge_sealed(
                 b,
                 round,
                 task.namespace,
@@ -743,7 +812,21 @@ impl Known {
                 &inputs,
                 fence.token(),
                 &mut |b| fence.write(b),
-            )?;
+            );
+            // Een compactie kan lang duren: vóór de volgende DELETE de lease
+            // opnieuw in de store.
+            round.leased = false;
+            let manifest = match merged {
+                // Er staat al een ander venster op deze sleutel: wat de
+                // eigenaar weet, klopt niet met de store. Niets overschreven;
+                // hij vergeet alles en leest de sleutels opnieuw.
+                Err(Error::State) => {
+                    self.entries.clear();
+                    self.listed = false;
+                    return Err(Error::State);
+                }
+                merged => merged?,
+            };
             self.insert(Entry {
                 key: compact::window_key(prefix, level, start, end)?,
                 level,
@@ -774,24 +857,29 @@ impl Known {
     /// andere schrijver op een sequence van de eigenaar), krijgt het venster
     /// dat er in de tijd het dichtst bij ligt: [`Known::prune`] zoekt van
     /// daaruit het venster dat zijn sequence dekt.
-    fn replacement(&self, i: usize) -> Option<usize> {
+    /// `newest` is [`Known::newest`] van niveau 1, één keer per doorloop
+    /// berekend; de vensters van één niveau staan op tijd, dus dit zoekt
+    /// binair.
+    fn replacement(&self, i: usize, newest: Option<Time>) -> Option<usize> {
         let e = self.entries.get(i)?;
         let from = self.entries.partition_point(|r| r.level <= e.level);
-        let level = self.entries.get(from..)?;
-        let above = |r: &&Entry| r.level == e.level + 1 && !r.hidden;
-        let inside = |r: &Entry| {
+        let to = self.entries.partition_point(|r| r.level <= e.level + 1);
+        let level = self.entries.get(from..to)?;
+        let at = level.partition_point(|r| r.end < e.end);
+        let holds = |r: &Entry| {
             if e.level == 0 {
-                r.start < e.end && e.end <= r.end
+                r.start < e.end
             } else {
-                r.start <= e.start && e.end <= r.end
+                r.start <= e.start
             }
         };
-        let found = level.iter().position(|r| above(&r) && inside(r));
-        let stray = e.level == 0 && self.newest(1).is_some_and(|newest| e.end <= newest);
-        let near = || level.iter().position(|r| above(&r) && r.end >= e.end);
-        let last = || level.iter().rposition(|r| above(&r));
-        let found = found.or_else(|| stray.then(|| near().or_else(last)).flatten())?;
-        Some(from + found)
+        let stray = e.level == 0 && newest.is_some_and(|newest| e.end <= newest);
+        let found = match level.get(at) {
+            Some(r) if holds(r) || stray => at,
+            None if stray => level.len().checked_sub(1)?,
+            _ => return None,
+        };
+        level.get(found).filter(|r| !r.hidden).map(|_| from + found)
     }
     /// Het venster van hetzelfde niveau naast `r`, ouder of nieuwer.
     fn beside(&self, r: usize, older: bool) -> Option<usize> {
@@ -815,11 +903,12 @@ impl Known {
         fence: &mut F,
         report: &mut Report,
     ) -> Result<bool> {
+        let newest = self.newest(1);
         let mut i = 0;
         'entries: while let Some(e) = self.entries.get(i) {
             if !e.hidden {
                 let Some(mut r) = Self::expired(e, task.schedule, task.now)?
-                    .then(|| self.replacement(i))
+                    .then(|| self.replacement(i, newest))
                     .flatten()
                 else {
                     i += 1;
@@ -1010,8 +1099,10 @@ impl Known {
         {
             return Ok(true);
         }
+        let newest = self.newest(1);
         for (i, e) in self.entries.iter().enumerate() {
-            if e.hidden || (Self::expired(e, schedule, now)? && self.replacement(i).is_some()) {
+            let covered = || self.replacement(i, newest).is_some();
+            if e.hidden || (Self::expired(e, schedule, now)? && covered()) {
                 return Ok(true);
             }
         }
@@ -1046,7 +1137,7 @@ impl Known {
             used: 0,
             allowed: ROUND_CALLS.saturating_sub(self.debt),
             leased: false,
-            failed: ("", String::new()),
+            failed: ("", String::new(), None),
         };
         let out = self.work(b, &mut round, &prefix, task, fence);
         self.debt = (self.debt + round.used).saturating_sub(ROUND_CALLS);
@@ -1056,13 +1147,16 @@ impl Known {
             // Voor de logregel: welke call, op welke sleutel, en wat de
             // store erover zei.
             Err(Error::Object(_)) => {
-                let detail = round.store.detail().unwrap_or_default();
-                let (call, key) = &round.failed;
+                let (call, key, detail) = &round.failed;
+                let detail = detail.as_deref().unwrap_or("");
                 // Past het niet in het geheugen, dan blijft de stap over.
                 if write!(self.failure, "{}:{call}:{key}:{detail}", self.stage).is_err() {
                     self.failure.clear();
                 }
-                self.failure = self.failure.trim_end_matches(':').replace(' ', "_");
+                // Eén woord voor de logregel, en niet langer dan een regel.
+                let line = self.failure.trim_end_matches(':').chars();
+                let line = line.filter(|c| !c.is_control()).take(FAILURE_CHARS);
+                self.failure = line.map(|c| if c == ' ' { '_' } else { c }).collect();
             }
             Err(_) => {}
         }
@@ -1124,6 +1218,7 @@ impl Known {
                     // samenvoegen en uitdunnen van de volgende niet op.
                     self.sweep_at = later(task.now, SWEEP_SECONDS);
                     self.cursor.clear();
+                    self.checks = 0;
                 }
                 expired = swept?;
             }
@@ -1135,9 +1230,15 @@ impl Known {
         Ok((report, expired))
     }
     /// Verwijdert verlopen generaties in volgorde snapshot -> manifesten ->
-    /// data, binnen het budget van de ronde; wat niet past, gaat de volgende
-    /// ronde verder waar deze ophield. Iedere fout stopt vóór verdere
-    /// dependencies verdwijnen. De generatie van de eigenaar blijft altijd.
+    /// data, van oud naar nieuw, een pagina generaties per keer en binnen
+    /// het budget van de ronde; wat niet past, gaat de volgende ronde verder
+    /// bij de generatie waar deze ophield, hoeveel het er ook zijn. Iedere
+    /// fout stopt vóór verdere dependencies verdwijnen. De generatie van de
+    /// eigenaar blijft altijd, en alles binnen de bewaartermijn.
+    ///
+    /// Een generatie zonder snapshot die ouder is dan een dag, is een
+    /// afgebroken poging en gaat ook weg. Die controle kost een call per
+    /// generatie: hoogstens [`SWEEP_CHECKS`] per dag, de oudste eerst.
     fn sweep<B: Storage, S: Store, F: Fence<B, S>>(
         &mut self,
         b: &mut B,
@@ -1149,87 +1250,110 @@ impl Known {
         if now.seconds() < 1_577_836_800 || retention == 0 || retention > i64::MAX as u64 {
             return Err(Error::State);
         }
-        // De generatielijst (haar pagina's), een snapshotcontrole, de
-        // leasecontrole en één DELETE.
-        if !round.fits(4096_usize.div_ceil(PAGE) + 3) {
-            return Ok(0);
-        }
-        let keep = self.generation.as_str();
         let prefix = object::key(namespace, "/generations/")?;
-        // Data segments can number in the millions; only generation prefixes belong
-        // in this inventory. Deletion resumes in bounded batches on later rounds.
-        let mut generations = round.directories(&prefix, 4096)?;
-        if generations.len() > 4096 {
-            return Err(Error::Limit);
-        }
-        generations.sort_unstable();
-        generations.dedup();
         let mut removed = 0;
-        for generation in generations {
-            let id = generation
-                .strip_prefix(&prefix)
-                .and_then(|s| s.strip_suffix('/'))
-                .ok_or(Error::Corrupt)?;
-            if id.is_empty() || id.contains('/') || generation.len() > 1024 {
-                return Err(Error::Corrupt);
-            }
-            if id == keep || id <= self.cursor.as_str() {
-                continue;
-            }
-            let Ok(created) = marker::generation_time(id) else {
-                continue;
-            };
-            let age = now.seconds().saturating_sub(created.seconds());
-            if age <= 86400 && age <= retention as i64 {
-                continue;
-            }
-            // De snapshotcontrole, de leasecontrole en ten minste één DELETE.
-            if !round.fits(3) {
-                return Ok(removed);
-            }
-            let snapshot = object::key(&generation, "snapshot")?;
-            let complete = !round.list_batch(&snapshot, 1)?.is_empty();
-            if age > retention as i64 || (!complete && age > 86400) {
-                // Remove the restoration entry point first, then manifests, then data.
-                // Failed metadata deletion must never remove its dependencies.
-                if complete {
-                    round.confirm(b, fence)?;
-                    round.delete(&snapshot)?;
-                    removed += 1;
+        // De pagina, een snapshotcontrole, de leasecontrole en één DELETE.
+        while round.fits(4) {
+            let (mut generations, more) = round.directories_after(&prefix, &self.cursor, PAGE)?;
+            generations.sort_unstable();
+            generations.dedup();
+            for generation in generations {
+                let id = generation
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix('/'))
+                    .ok_or(Error::Corrupt)?;
+                if id.is_empty() || id.contains('/') || generation.len() > 1024 {
+                    return Err(Error::Corrupt);
                 }
-                for suffix in ["L", ""] {
-                    let batch_prefix = object::key(&generation, suffix)?;
+                // Een store die niet verder leest dan gevraagd: klaar voor vandaag.
+                if generation.as_str() <= self.cursor.as_str() {
+                    return self.swept(now, removed);
+                }
+                let age = marker::generation_time(id)
+                    .map(|created| now.seconds().saturating_sub(created.seconds()));
+                // Verlopen: weg, met de snapshot voorop. Binnen de termijn
+                // alleen zonder snapshot (dan is er ook geen te verwijderen).
+                let (mut gone, mut complete) = (false, true);
+                if let (Ok(age), false) = (age, id == self.generation) {
+                    // Wat hierna komt, is jonger: niets meer te doen.
+                    if age <= 86400 && age <= retention as i64 {
+                        return self.swept(now, removed);
+                    }
+                    gone = age > retention as i64;
+                    if !gone {
+                        if self.checks >= SWEEP_CHECKS {
+                            return self.swept(now, removed);
+                        }
+                        if !round.fits(3) {
+                            return Ok(removed);
+                        }
+                        let snapshot = object::key(&generation, "snapshot")?;
+                        let found = round.list_batch(&snapshot, 1)?;
+                        // Een lege pagina met "er is meer" zegt niets over de snapshot.
+                        if found.objects.is_empty() && found.more {
+                            return Err(Error::Object(StoreError::Transport));
+                        }
+                        self.checks += 1;
+                        gone = found.objects.is_empty();
+                        complete = !gone;
+                    }
+                }
+                if gone {
+                    // Remove the restoration entry point first, then manifests, then data:
+                    // the snapshot by its key, the rest in the order of the
+                    // listing (`L…` before `data/`). Failed metadata deletion
+                    // must never remove its dependencies.
+                    if !round.fits(3) {
+                        return Ok(removed);
+                    }
+                    if complete {
+                        round.confirm(b, fence)?;
+                        round.delete(&object::key(&generation, "snapshot")?)?;
+                        removed += 1;
+                    }
                     loop {
                         // De listing, de leasecontrole en ten minste één DELETE.
                         if !round.fits(3) {
                             return Ok(removed);
                         }
                         let room = (round.left() - 2).min(PAGE);
-                        let batch = round.list_batch(&batch_prefix, room)?;
-                        if batch.is_empty() {
-                            break;
+                        let batch = round.list_batch(&generation, room)?;
+                        // Leeg is pas leeg als de store dat zegt.
+                        if batch.objects.is_empty() && batch.more {
+                            return Err(Error::Object(StoreError::Transport));
                         }
-                        if batch.len() > room {
+                        if batch.objects.len() > room {
                             return Err(Error::Limit);
                         }
-                        for entry in batch {
-                            if entry.key.len() > 1024 || !entry.key.starts_with(&batch_prefix) {
+                        for entry in batch.objects {
+                            if entry.key.len() > 1024 || !entry.key.starts_with(&generation) {
                                 return Err(Error::Corrupt);
                             }
                             round.confirm(b, fence)?;
                             round.delete(&entry.key)?;
                             removed += 1;
                         }
+                        if !batch.more {
+                            break;
+                        }
                     }
                 }
+                self.cursor.clear();
+                self.cursor
+                    .try_reserve(generation.len())
+                    .map_err(|_| Error::Memory)?;
+                self.cursor.push_str(&generation);
             }
-            self.cursor.clear();
-            self.cursor
-                .try_reserve(id.len())
-                .map_err(|_| Error::Memory)?;
-            self.cursor.push_str(id);
+            if !more {
+                return self.swept(now, removed);
+            }
         }
+        Ok(removed)
+    }
+    /// De ronde langs de generaties is af: morgen weer, van voren af aan.
+    fn swept(&mut self, now: Time, removed: usize) -> Result<usize> {
         self.cursor.clear();
+        self.checks = 0;
         self.sweep_at = later(now, SWEEP_SECONDS);
         Ok(removed)
     }

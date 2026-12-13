@@ -371,13 +371,19 @@ fn directory_pages_skip_data_and_batches_allow_explicit_truncation() {
     );
     reply(&world, 200, b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>later</NextContinuationToken><Contents><Key>gen/one/data/1</Key></Contents><Contents><Key>gen/one/data/2</Key></Contents></ListBucketResult>".to_vec(), None);
     let batch = s.list_batch("gen/one/data/", 1).unwrap();
-    assert_eq!(batch.len(), 1);
-    assert_eq!(batch[0].key, "gen/one/data/1");
+    assert_eq!((batch.objects.len(), batch.more), (1, true));
+    assert_eq!(batch.objects[0].key, "gen/one/data/1");
     // A first batch of at most a page is exactly one request, also when the
     // store answers with a smaller page than asked and says there is more.
     reply(&world, 200, b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>later</NextContinuationToken><Contents><Key>gen/one/data/1</Key></Contents></ListBucketResult>".to_vec(), None);
     let calls = world.borrow().calls.len();
-    assert_eq!(s.list_batch("gen/one/data/", 1000).unwrap().len(), 1);
+    let short = s.list_batch("gen/one/data/", 1000).unwrap();
+    assert_eq!(
+        (short.objects.len(), short.more),
+        (1, true),
+        "a short page is not the end"
+    );
+    assert_eq!(s.requests(), Some(world.borrow().calls.len() as u64));
     assert_eq!(world.borrow().calls.len(), calls + 1);
     assert!(world.borrow().calls[calls].contains("list-type=2&max-keys=1000&prefix="));
     assert_eq!(s.detail(), None);
@@ -412,6 +418,52 @@ fn directory_pages_skip_data_and_batches_allow_explicit_truncation() {
             Some("LIST with delimiter: a prefix that is not a direct child")
         );
     }
+    // A large directory in steps: one request a page, with the full page
+    // size, from the key right after everything under the previous child.
+    reply(&world, 200, b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>later</NextContinuationToken><CommonPrefixes><Prefix>gen/two/</Prefix></CommonPrefixes></ListBucketResult>".to_vec(), None);
+    let calls = world.borrow().calls.len();
+    assert_eq!(
+        s.directories_after("gen/", "gen/one/", 1000).unwrap(),
+        (vec!["gen/two/".to_string()], true)
+    );
+    assert_eq!(world.borrow().calls.len(), calls + 1);
+    assert!(
+        world.borrow().calls[calls].contains(
+            "?delimiter=%2F&list-type=2&max-keys=1000&prefix=gen%2F&start-after=gen%2Fone0"
+        ),
+        "{}",
+        world.borrow().calls[calls]
+    );
+    // A refused request: the reason names the operation, the key, the code
+    // and the S3 error code, and nothing else of the body (it holds the
+    // access key, the string to sign and the signature).
+    reply(&world, 403, b"<?xml version=\"1.0\"?>\n<Error><Code>SignatureDoesNotMatch</Code>\n<Message>The request signature we calculated does not match</Message><AWSAccessKeyId>AKIDEXAMPLE</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256\n20261213T000000Z</StringToSign><SignatureProvided>deadbeef</SignatureProvided></Error>".to_vec(), None);
+    assert!(matches!(
+        s.get("gen/one/data/1", 100),
+        Err(StoreError::Denied)
+    ));
+    let why = s.detail().unwrap();
+    assert_eq!(
+        why,
+        "leans3: Get gen/one/data/1: status 403 SignatureDoesNotMatch"
+    );
+    assert!(!why.contains("AKID") && !why.contains("deadbeef") && !why.contains('\n'));
+    // The next call that succeeds leaves no stale reason behind.
+    reply(
+        &world,
+        403,
+        b"<Error><Code>AccessDenied</Code></Error>".to_vec(),
+        None,
+    );
+    assert!(s.get("gen/one/data/1", 100).is_err());
+    reply(
+        &world,
+        200,
+        b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".to_vec(),
+        None,
+    );
+    s.list_batch("gen/one/data/", 10).unwrap();
+    assert_eq!(s.detail(), None);
     reply(&world, 200, b"<ListBucketResult><CommonPrefixes><Prefix>gen/one/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>gen/two/</Prefix></CommonPrefixes></ListBucketResult>".to_vec(), None);
     assert!(matches!(s.directories("gen/", 1), Err(StoreError::Limit)));
     assert_eq!(

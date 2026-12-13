@@ -21,6 +21,8 @@ fn config() -> Config {
     let mut c = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
     c.segment_bytes = 65536;
     c.interval = 1;
+    // These steps are seconds apart: no wait before a fresh snapshot.
+    c.snapshot_wait = 0;
     c
 }
 fn sql(r: &mut Replica, fs: &mut Fs, heap: &mut [u64], text: &CStr) {

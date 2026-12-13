@@ -2,14 +2,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, rc::Rc, string::String, vec::Vec};
+use core::{cell::Cell, future::Future};
 use core::{
     pin::Pin,
     sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll},
 };
 use leans3::{AsyncWrite, Client, IoError, Transport};
-use replica_core::object::{Object, Parallel, Replies, Store, StoreError};
+use replica_core::object::{Batch, Object, Parallel, Replies, Store, StoreError};
 use replica_core::writer::{
     Backend, LeaseState,
     discovery::{self, wire},
@@ -35,6 +36,8 @@ pub const APP_STREAMS: usize = 4;
 pub const APP_STREAM_BYTES: u64 = APP_STREAMS as u64 * PART_BYTES;
 /// Sleutels in één LIST-pagina: wat `leans3` per verzoek vraagt (`max-keys`).
 const PAGE_KEYS: usize = 1000;
+/// Tekens van de reden van een mislukte call ([`Store::detail`]).
+const WHY_BYTES: usize = 240;
 /// Bits van de bytes in [`Gate::used`]; de stromen staan erboven.
 const BYTE_BITS: u32 = 48;
 const BYTE_MASK: u64 = (1 << BYTE_BITS) - 1;
@@ -133,17 +136,35 @@ impl Drop for Permit {
         self.give_all();
     }
 }
+/// Een verbinding die haar verzoeken telt: elke LIST-pagina en elke
+/// herkansing is er één ([`Store::requests`]).
+struct Counted<T> {
+    inner: T,
+    sent: Rc<Cell<u64>>,
+}
+impl<T: Transport> Transport for Counted<T> {
+    type Response = T::Response;
+    fn send(
+        &mut self,
+        request: leans3::Request<'_, '_>,
+    ) -> impl Future<Output = Result<Self::Response, IoError>> {
+        self.sent.set(self.sent.get().wrapping_add(1));
+        self.inner.send(request)
+    }
+}
 /// Eén client en wachtbrug met hun eigen verbindingen; annulering maakt deze
 /// eigenaar onbruikbaar. Een herstel of compactie haalt tot [`STREAMS`]
 /// segmenten tegelijk op, ieder over een eigen verbinding, binnen de
 /// [`Gate`] van de app.
 pub struct S3<T, W> {
     client: Client,
-    transport: T,
+    transport: Counted<T>,
     /// De extra verbindingen van de rondes (`get_all`); ze vallen bij de
     /// eerste andere call ([`S3::rest`]), niet op een klok.
-    extra: Vec<T>,
+    extra: Vec<Counted<T>>,
     open: Box<dyn FnMut() -> T>,
+    /// Elk verzoek dat een verbinding van deze store verstuurde.
+    sent: Rc<Cell<u64>>,
     streams: usize,
     budget: u64,
     permit: Permit,
@@ -166,11 +187,16 @@ impl<T: Transport, W: Suspend> S3<T, W> {
         wait: W,
         gate: &'static Gate,
     ) -> Result<Self, StoreError> {
+        let sent = Rc::new(Cell::new(0));
         let out = Self {
             client,
-            transport: open(),
+            transport: Counted {
+                inner: open(),
+                sent: Rc::clone(&sent),
+            },
             extra: Vec::new(),
             open: Box::new(open),
+            sent,
             streams: STREAMS,
             budget: STREAM_BYTES,
             permit: Permit {
@@ -218,10 +244,79 @@ impl<T: Transport, W: Suspend> S3<T, W> {
         }
         Ok(())
     }
+    /// De directe kindprefixen onder `prefix`. Zonder `after` alle, in zoveel
+    /// pagina's als nodig, of [`StoreError::Limit`] boven `limit`; met `after`
+    /// één pagina in één verzoek, en of er meer zijn.
+    fn children(
+        &mut self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), StoreError> {
+        self.rest();
+        self.why = None;
+        self.ready()?;
+        if limit == 0 || limit > replica_core::manifest::MAX_COMMITS {
+            return Err(StoreError::Limit);
+        }
+        let listed = match after {
+            Some(after) => self.wait.wait(self.client.list_directories_first(
+                &mut self.transport,
+                prefix,
+                after,
+                limit,
+            )),
+            None => self.wait.wait(self.client.list_directories(
+                &mut self.transport,
+                prefix,
+                limit,
+            )),
+        };
+        match listed {
+            Ok(Ok((keys, more))) => {
+                if keys.iter().any(|key| {
+                    key.len() <= prefix.len()
+                        || !key.starts_with(prefix)
+                        || !key.ends_with('/')
+                        || key[prefix.len()..key.len() - 1].contains('/')
+                }) {
+                    let why = "LIST with delimiter: a prefix that is not a direct child";
+                    return Err(self.refuse(StoreError::Transport, why));
+                }
+                if more && after.is_none() {
+                    let why = "LIST with delimiter: more child prefixes than the limit";
+                    return Err(self.refuse(StoreError::Limit, why));
+                }
+                Ok((keys, more))
+            }
+            Ok(Err(e)) => Err(self.fail(e)),
+            Err(_) => {
+                self.poisoned = true;
+                Err(StoreError::Cancelled)
+            }
+        }
+    }
     /// De fout van `leans3` als [`StoreError`], met zijn tekst bewaard
     /// voor [`Store::detail`]: de operatie en de reden.
+    ///
+    /// Van een statusantwoord blijven alleen de operatie, de sleutel, de code
+    /// en het `<Code>`-element over: de body van een 403 draagt de
+    /// toegangssleutel, de te tekenen tekst en de handtekening (13-12-2026,
+    /// review van 4.0.3). Geen stuurtekens, hoogstens [`WHY_BYTES`].
     fn fail(&mut self, e: leans3::Error) -> StoreError {
-        self.why = Some(alloc::format!("{e}"));
+        let text = match &e {
+            leans3::Error::Status(s) => {
+                let body = core::str::from_utf8(&s.body).unwrap_or("");
+                let code = body
+                    .split_once("<Code>")
+                    .and_then(|(_, rest)| rest.split_once("</Code>"));
+                let code = code.map_or("", |(code, _)| code);
+                alloc::format!("leans3: {:?} {}: status {} {code}", s.op, s.key, s.code)
+            }
+            e => alloc::format!("{e}"),
+        };
+        let clean = text.chars().filter(|c| !c.is_control()).take(WHY_BYTES);
+        self.why = Some(clean.collect());
         map(e)
     }
     /// Een antwoord dat de store zelf weigert (een grens, een sleutel buiten
@@ -233,13 +328,9 @@ impl<T: Transport, W: Suspend> S3<T, W> {
     /// De sleutels onder `prefix`, hoogstens `limit`. `complete`: alles, in
     /// zoveel pagina's als nodig, of [`StoreError::Limit`]. Anders de eerste
     /// batch: tot één pagina (1.000 sleutels) in precies één verzoek.
-    fn objects(
-        &mut self,
-        prefix: &str,
-        limit: usize,
-        complete: bool,
-    ) -> Result<Vec<Object>, StoreError> {
+    fn objects(&mut self, prefix: &str, limit: usize, complete: bool) -> Result<Batch, StoreError> {
         self.rest();
+        self.why = None;
         self.ready()?;
         if limit == 0 || limit > replica_core::manifest::MAX_COMMITS {
             return Err(StoreError::Limit);
@@ -272,7 +363,10 @@ impl<T: Transport, W: Suspend> S3<T, W> {
             }
             out.push(Object { key, size: None });
         }
-        Ok(out)
+        Ok(Batch {
+            objects: out,
+            more: truncated,
+        })
     }
 }
 impl<T: Transport, W: Suspend> S3<T, W> {
@@ -303,7 +397,10 @@ impl<T: Transport, W: Suspend> S3<T, W> {
                 .try_reserve_exact(more - self.extra.len())
                 .map_err(|_| StoreError::Limit)?;
             while self.extra.len() < more {
-                self.extra.push((self.open)());
+                self.extra.push(Counted {
+                    inner: (self.open)(),
+                    sent: Rc::clone(&self.sent),
+                });
             }
         }
         let bytes = keys.iter().fold(0u64, |sum, &(_, limit)| {
@@ -610,43 +707,42 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
         prefix: &str,
         limit: usize,
     ) -> Result<Vec<alloc::string::String>, StoreError> {
-        self.rest();
-        self.ready()?;
-        if limit == 0 || limit > replica_core::manifest::MAX_COMMITS {
-            return Err(StoreError::Limit);
-        }
-        match self.wait.wait(
-            self.client
-                .list_directories(&mut self.transport, prefix, limit),
-        ) {
-            Ok(Ok((keys, false))) => {
-                if keys.iter().any(|key| {
-                    key.len() <= prefix.len()
-                        || !key.starts_with(prefix)
-                        || !key.ends_with('/')
-                        || key[prefix.len()..key.len() - 1].contains('/')
-                }) {
-                    let why = "LIST with delimiter: a prefix that is not a direct child";
-                    return Err(self.refuse(StoreError::Transport, why));
-                }
-                Ok(keys)
-            }
-            Ok(Ok((_, true))) => {
-                let why = "LIST with delimiter: more child prefixes than the limit";
-                Err(self.refuse(StoreError::Limit, why))
-            }
-            Ok(Err(e)) => Err(self.fail(e)),
-            Err(_) => {
-                self.poisoned = true;
-                Err(StoreError::Cancelled)
-            }
-        }
+        self.children(prefix, None, limit).map(|(found, _)| found)
     }
-    fn list_batch(&mut self, prefix: &str, limit: usize) -> Result<Vec<Object>, StoreError> {
+    /// Eén pagina kindprefixen in precies één verzoek, vanaf de prefix na
+    /// `after`: `start-after` op de sleutel vlak na alles onder `after` (het
+    /// teken na `/`). Altijd met de volle paginamaat: Bunny deed over een
+    /// delimiterpagina van vijf sleutels 26 s en over een van duizend 1 s
+    /// (GEMETEN 13-12-2026).
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), StoreError> {
+        let mut from = String::new();
+        if let Some(child) = after.strip_suffix('/') {
+            from.try_reserve_exact(child.len() + 1)
+                .map_err(|_| StoreError::Limit)?;
+            from.push_str(child);
+            from.push('0');
+        }
+        let (mut found, more) = self.children(prefix, Some(&from), PAGE_KEYS)?;
+        let more = more || found.len() > limit;
+        found.truncate(limit);
+        Ok((found, more))
+    }
+    /// De eerste sleutels: tot één pagina in precies één verzoek, met `more`
+    /// zoals de store het zegt (ook bij een kleinere pagina dan gevraagd).
+    fn list_batch(&mut self, prefix: &str, limit: usize) -> Result<Batch, StoreError> {
         self.objects(prefix, limit, false)
+    }
+    fn requests(&self) -> Option<u64> {
+        Some(self.sent.get())
     }
     fn put(&mut self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.rest();
+        self.why = None;
         self.ready()?;
         if bytes.len() > replica_core::segment::MAX_BYTES {
             return Err(StoreError::Limit);
@@ -668,6 +764,7 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
     /// [`StoreError::Exists`], het bestaande object blijft staan.
     fn put_new(&mut self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
         self.rest();
+        self.why = None;
         self.ready()?;
         if bytes.len() > replica_core::segment::MAX_BYTES {
             return Err(StoreError::Limit);
@@ -711,6 +808,7 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
     /// over de vaste verbinding. Annulering vergiftigt de hele eigenaar, zoals
     /// bij `get`.
     fn get_all(&mut self, keys: &[(&str, usize)]) -> Result<Replies, StoreError> {
+        self.why = None;
         self.ready()?;
         if keys.len() > self.streams
             || keys
@@ -746,10 +844,12 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
     }
     fn get(&mut self, key: &str, limit: usize) -> Result<Vec<u8>, StoreError> {
         self.rest();
+        self.why = None;
         self.fetch(key, limit)
     }
     fn delete(&mut self, key: &str) -> Result<(), StoreError> {
         self.rest();
+        self.why = None;
         self.ready()?;
         let options = leans3::DeleteOptions::default();
         match once_more(self, |s3| {
@@ -765,7 +865,7 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
         }
     }
     fn list(&mut self, prefix: &str, limit: usize) -> Result<Vec<Object>, StoreError> {
-        self.objects(prefix, limit, true)
+        self.objects(prefix, limit, true).map(|all| all.objects)
     }
 }
 struct Sink {

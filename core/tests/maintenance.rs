@@ -580,7 +580,7 @@ impl object::Store for NoDirectories {
         &mut self,
         prefix: &str,
         limit: usize,
-    ) -> Result<Vec<object::Object>, object::StoreError> {
+    ) -> Result<object::Batch, object::StoreError> {
         self.0.list_batch(prefix, limit)
     }
     fn directories(&mut self, _: &str, _: usize) -> Result<Vec<String>, object::StoreError> {
@@ -744,7 +744,7 @@ impl object::Store for FailList {
         &mut self,
         prefix: &str,
         limit: usize,
-    ) -> Result<Vec<object::Object>, object::StoreError> {
+    ) -> Result<object::Batch, object::StoreError> {
         if prefix.contains(&self.1) && !prefix.ends_with("snapshot") {
             self.0.calls += 1;
             return Err(object::StoreError::Limit);
@@ -778,7 +778,7 @@ fn a_sweep_that_fails_past_a_generation_is_retried_the_next_day() {
     );
     assert_eq!(
         known.failed(),
-        "maintain-generations:list_batch:replica/test/generations/20260925T120000Z-bbbbbb/L:LIST:_page_too_large"
+        "maintain-generations:list_batch:replica/test/generations/20260925T120000Z-bbbbbb/:LIST:_page_too_large"
     );
     for minute in 1..=30 {
         let now = at(600 + 60 * minute);
@@ -939,18 +939,18 @@ impl object::Store for Refusing {
         prefix: &str,
         limit: usize,
     ) -> Result<Vec<object::Object>, object::StoreError> {
+        if prefix.contains("/L0/0") && self.left > 0 {
+            self.left -= 1;
+            return Err(object::StoreError::Transport);
+        }
         self.bucket.list(prefix, limit)
     }
     fn list_batch(
         &mut self,
         prefix: &str,
         limit: usize,
-    ) -> Result<Vec<object::Object>, object::StoreError> {
+    ) -> Result<object::Batch, object::StoreError> {
         self.most = self.most.max(limit);
-        if prefix.contains("/L0/0") && self.left > 0 {
-            self.left -= 1;
-            return Err(object::StoreError::Transport);
-        }
         self.bucket.list_batch(prefix, limit)
     }
 }
@@ -986,8 +986,356 @@ fn a_first_listing_that_is_retried_asks_no_more_keys() {
             &mut Open(0),
         )
         .unwrap();
-    assert_eq!(
-        store.most, 2000,
-        "a page of keys, two for the block of the tip"
+    assert_eq!(store.most, 1000, "a page of keys");
+}
+/// Tweede review van 4.0.3 (13-12-2026): een store mag een kortere pagina
+/// geven dan gevraagd en zeggen dat er meer is. De eigenaar hield een korte
+/// pagina voor alles, kende na een herstart zijn vensters niet, bouwde een
+/// kwartier opnieuw uit wat er nog aan raw-commits stond en schreef dat over
+/// het bestaande venster heen: een gat in het herstelpad. Met pagina's van
+/// 40 sleutels, een eigenaar die om de drie rondes opnieuw begint, en een
+/// herstel na elke ronde.
+#[test]
+fn short_pages_are_never_taken_for_everything() {
+    let schedule = Schedule::defaults().unwrap();
+    let (mut fs, mut bucket, want) = backlog(300);
+    bucket.page = Some(40);
+    let mut now = at(15 * 300 + 3600);
+    let mut known = Known::new(GEN).unwrap();
+    for round in 0..400 {
+        known
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, 301, now),
+                &mut Open(0),
+            )
+            .unwrap_or_else(|e| panic!("round {round}: {e:?} at {}", known.failed()));
+        assert_eq!(restored(&mut bucket), want, "round {round}");
+        now = Time::unix(now.seconds() + 60, 0).unwrap();
+        if round % 3 == 2 {
+            known = Known::new(GEN).unwrap();
+        }
+    }
+    assert_eq!(raws(&bucket), 0);
+}
+/// Een venster dat er al staat met andere sequences, wordt nooit
+/// overschreven: wat de eigenaar weet, klopt dan niet met de store.
+#[test]
+fn a_window_never_replaces_one_with_other_sequences() {
+    let schedule = schedule();
+    let (mut fs, mut bucket) = fixture();
+    let prefix = replication::generation_prefix(NS, GEN).unwrap();
+    let mut known = Known::new(GEN).unwrap();
+    // (0, 60] holds sequences 2 and 3.
+    known
+        .round(
+            &mut fs,
+            &mut bucket,
+            &task(&schedule, 5, at(70)),
+            &mut Open(0),
+        )
+        .unwrap();
+    let window = bucket
+        .data
+        .keys()
+        .find(|k| k.ends_with("/complete"))
+        .cloned()
+        .unwrap();
+    let stored = bucket.data[&window].clone();
+    assert_eq!(Manifest::decode(&stored, &prefix).unwrap().first, 2);
+    // An owner that knows the raw commit of sequence 3 and no window.
+    let third = replication::raw_key(&prefix, 3, at(60)).unwrap();
+    let m = Manifest::decode(&bucket.data[&third], &prefix).unwrap();
+    let merged = replica_core::compact::merge_sealed(
+        &mut fs,
+        &mut bucket,
+        NS,
+        GEN,
+        at(70),
+        replica_core::compact::Window {
+            level: 1,
+            start: at(0),
+            end: at(60),
+            page_limit: 100,
+            segment_bytes: 65536,
+        },
+        &[&m],
+        0,
+        &mut |_| Ok(()),
     );
+    assert_eq!(merged.err(), Some(Error::State));
+    assert_eq!(bucket.data[&window], stored);
+}
+/// De bevestigde sequence op de laatste plaats van haar blok van duizend:
+/// de eigenaar leest bij een achterstand ook dat blok, niet alleen dat van
+/// de volgende sequence, en vindt zijn tip.
+#[test]
+fn the_tip_at_the_end_of_its_block_is_found() {
+    let schedule = Schedule::defaults().unwrap();
+    let (mut fs, mut bucket, _) = backlog(1998);
+    let mut known = Known::new(GEN).unwrap();
+    let now = at(15 * 1998 + 3600);
+    for minute in 0..3 {
+        let now = Time::unix(now.seconds() + 60 * minute, 0).unwrap();
+        known
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, 1999, now),
+                &mut Open(0),
+            )
+            .unwrap_or_else(|e| panic!("{e:?} at {}", known.failed()));
+    }
+}
+/// Een raw-commit met een scheve klok op een sequence die het nieuwste
+/// venster al dekt, in de tijd in een kwartier dat nog moet komen: geen
+/// invoer voor dat venster.
+#[test]
+fn a_raw_commit_under_the_newest_window_is_no_input() {
+    let schedule = schedule();
+    let (mut fs, mut bucket) = fixture();
+    for now in [125, 600, 660] {
+        // A new life every round; the stray lands after the first, when the
+        // owner's own third commit is merged and pruned.
+        Known::new(GEN)
+            .unwrap()
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, 5, at(now)),
+                &mut Open(0),
+            )
+            .unwrap_or_else(|e| panic!("at {now}: {e:?}"));
+        assert_restore(&mut bucket);
+        if now == 125 {
+            stamped(&mut bucket, 3, at(130), 1, "skewed", 99);
+        }
+    }
+    let prefix = replication::generation_prefix(NS, GEN).unwrap();
+    let late = replica_core::compact::window_key(&prefix, 1, at(120), at(180)).unwrap();
+    assert!(!bucket.data.contains_key(&late));
+}
+/// Een store die zijn verzoeken telt en voor elke eerste batch er drie
+/// nodig heeft (korte pagina's daarbinnen): het budget rekent per echt
+/// verzoek af.
+struct Paging(Bucket, u64);
+impl object::Store for Paging {
+    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.1 += 1;
+        self.0.put(key, bytes)
+    }
+    fn put_new(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.1 += 1;
+        self.0.put_new(key, bytes)
+    }
+    fn get(&mut self, key: &str, limit: usize) -> Result<Vec<u8>, object::StoreError> {
+        self.1 += 1;
+        self.0.get(key, limit)
+    }
+    fn delete(&mut self, key: &str) -> Result<(), object::StoreError> {
+        self.1 += 1;
+        self.0.delete(key)
+    }
+    fn list(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<object::Object>, object::StoreError> {
+        self.1 += 3;
+        self.0.list(prefix, limit)
+    }
+    fn list_batch(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<object::Batch, object::StoreError> {
+        self.1 += 3;
+        self.0.list_batch(prefix, limit)
+    }
+    fn requests(&self) -> Option<u64> {
+        Some(self.1)
+    }
+}
+#[test]
+fn the_budget_counts_the_requests_a_store_really_sent() {
+    let schedule = Schedule::defaults().unwrap();
+    let (mut fs, bucket, want) = backlog(2500);
+    let mut store = Paging(bucket, 0);
+    let mut now = at(15 * 2500 + 3600);
+    let mut known = Known::new(GEN).unwrap();
+    let (mut rounds, mut most) = (0_u64, 0);
+    while raws(&store.0) > 0 {
+        let before = store.1;
+        known
+            .round(
+                &mut fs,
+                &mut store,
+                &task(&schedule, 2501, now),
+                &mut Open(0),
+            )
+            .unwrap();
+        most = most.max(store.1 - before);
+        rounds += 1;
+        now = Time::unix(now.seconds() + 60, 0).unwrap();
+        assert!(rounds < 1000);
+    }
+    // One call may end past the budget by its own requests; the next round
+    // pays it back.
+    assert!(most <= ROUND_CALLS as u64 + 3, "{most} requests in a round");
+    assert!(
+        store.1 <= rounds * ROUND_CALLS as u64,
+        "{} in {rounds} rounds",
+        store.1
+    );
+    assert_eq!(restored(&mut store.0), want);
+}
+/// Productie, 13-12-2026: 17.861 generaties onder één database, en een
+/// opruiming die bij meer dan 4.096 `Object(Limit)` gaf. De opruiming leest
+/// een pagina generaties per keer, van oud naar nieuw, en gaat ronde na
+/// ronde door tot zij langs alle generaties is: elke ronde binnen het
+/// budget, geen ronde met een fout. Daarna pas de volgende dag weer.
+#[test]
+fn five_thousand_expired_generations_drain_round_after_round() {
+    let schedule = schedule();
+    let mut bucket = Bucket::default();
+    bucket
+        .data
+        .insert(format!("{NS}/current"), GEN.as_bytes().to_vec());
+    manifest(&mut bucket, 1, at(0), 512, &[(1, &[1; 512])]);
+    let mut fs = Fs::default();
+    // 5,000 from July (expired), then within the 28 days: 30 complete ones
+    // and 3 without a snapshot, and one of this morning.
+    let id = |day: u32, n: u32| format!("202607{:02}T{:02}{:02}00Z-churn", 1 + day, n / 60, n % 60);
+    for n in 0..5000 {
+        old_objects(&mut bucket, &id(n / 1000, n % 1000), true);
+    }
+    let mut kept = Vec::new();
+    for n in 0..30 {
+        kept.extend(old_objects(
+            &mut bucket,
+            &format!("202609{:02}T000000Z-kept", 5 + n % 20),
+            true,
+        ));
+    }
+    for n in 0..3 {
+        old_objects(&mut bucket, &format!("2026092{n}T010000Z-broken"), false);
+    }
+    kept.extend(old_objects(&mut bucket, "20260930T060000Z-young", false));
+    let objects = bucket.data.len();
+    let mut known = Known::new(GEN).unwrap();
+    let (mut rounds, mut removed) = (0, 0);
+    let mut now = at(600);
+    loop {
+        let before = bucket.calls;
+        let (_, expired) = known
+            .round(&mut fs, &mut bucket, &task(&schedule, 1, now), &mut Open(0))
+            .unwrap_or_else(|e| panic!("round {rounds}: {e:?} at {}", known.failed()));
+        assert!(bucket.calls - before <= ROUND_CALLS, "round {rounds}");
+        removed += expired;
+        rounds += 1;
+        now = Time::unix(now.seconds() + 60, 0).unwrap();
+        if expired == 0 && rounds > 1 {
+            break;
+        }
+        assert!(rounds < 1000);
+    }
+    // Three objects each, and of the three broken ones two.
+    // Three objects each, and of the three broken ones two. (A generation
+    // cut by the end of a round gets the DELETE of its snapshot once more.)
+    let gone = 5000 * 3 + 3 * 2;
+    assert_eq!(bucket.data.len(), objects - gone);
+    assert!((gone..=gone + rounds).contains(&removed), "{removed}");
+    assert!(
+        bucket
+            .deleted
+            .iter()
+            .all(|k| k.contains("-churn/") || k.contains("-broken/"))
+    );
+    assert!(kept.iter().all(|k| bucket.data.contains_key(k)));
+    // About four calls a generation of three objects: some 160 rounds.
+    assert!(rounds <= 200, "{rounds} rounds");
+    // Done for today: an hour of rounds is the audit and nothing else.
+    let before = bucket.calls;
+    for _ in 0..60 {
+        known
+            .round(&mut fs, &mut bucket, &task(&schedule, 1, now), &mut Open(0))
+            .unwrap();
+        now = Time::unix(now.seconds() + 60, 0).unwrap();
+    }
+    assert!(
+        bucket.calls - before <= 4,
+        "{} calls",
+        bucket.calls - before
+    );
+    assert!(
+        known
+            .wants(
+                &schedule,
+                Time::unix(at(600).seconds() + 86_400 + 60 * rounds as i64, 0).unwrap()
+            )
+            .unwrap()
+    );
+}
+/// De lease in de store, elke keer dat een ronde hem bevestigt.
+struct Checks(usize, u64);
+impl replica_core::maintenance::Fence<Fs, Bucket> for Checks {
+    fn token(&self) -> u64 {
+        self.1
+    }
+    fn write(&mut self, _: &mut Fs) -> replica_core::Result {
+        Ok(())
+    }
+    fn deletes(&mut self, _: &mut Fs, _: &mut Bucket) -> replica_core::Result {
+        self.0 += 1;
+        Ok(())
+    }
+}
+/// Een compactie kan lang duren: wat de ronde daarna weggooit, krijgt een
+/// nieuwe controle van de lease in de store, ook als de ronde hem vóór de
+/// compactie al bevestigde (hier: om `current` terug te zetten).
+#[test]
+fn the_lease_is_confirmed_again_after_a_merge() {
+    let schedule = schedule();
+    let (mut fs, mut bucket) = fixture();
+    // An older writer (token 1) moved current to its own generation.
+    let zombie = "20260930T110000Z-zombie";
+    let prefix = replication::generation_prefix(NS, zombie).unwrap();
+    let bytes = segment::encode(512, 512, &[(1, &[1; 512])]).unwrap();
+    let part = Part {
+        key: format!("{prefix}data/one"),
+        size: bytes.len() as u64,
+        hash: leancrypto::sha256::Sha256::digest(&bytes),
+    };
+    let snapshot = Manifest {
+        min_size: 512,
+        first: 1,
+        sequence: 1,
+        at: at(0),
+        level: 0,
+        start: Time::ZERO,
+        end: Time::ZERO,
+        parts: vec![part],
+        lease: 1,
+    };
+    bucket.data.insert(
+        format!("{prefix}snapshot"),
+        snapshot.encode(&prefix).unwrap(),
+    );
+    bucket
+        .data
+        .insert(format!("{NS}/current"), zombie.as_bytes().to_vec());
+    let mut fence = Checks(0, 2);
+    let (report, _) = Known::new(GEN)
+        .unwrap()
+        .round(
+            &mut fs,
+            &mut bucket,
+            &task(&schedule, 5, at(600)),
+            &mut fence,
+        )
+        .unwrap();
+    assert_eq!((report.merged, report.pruned), (3, 6));
+    assert_eq!(bucket.data[&format!("{NS}/current")], GEN.as_bytes());
+    assert_eq!(fence.0, 2, "before current, and again after the merges");
 }

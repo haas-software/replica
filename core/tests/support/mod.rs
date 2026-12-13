@@ -1,6 +1,6 @@
 #![allow(dead_code, clippy::unwrap_used)]
 use replica_core::{
-    object::{Object, Parallel, Replies, Store, StoreError},
+    object::{Batch, Object, Parallel, Replies, Store, StoreError},
     time::Time,
     writer::{LeaseState, MemBackend, Right, Role, claim},
 };
@@ -49,6 +49,9 @@ pub(crate) struct Bucket {
     pub flying: Vec<(String, Vec<u8>, bool)>,
     /// Every call that reached the store: PUT, GET, DELETE and LIST.
     pub calls: usize,
+    /// A store that gives short pages: at most this many keys per
+    /// `list_batch`, with "there is more".
+    pub page: Option<usize>,
 }
 impl Bucket {
     /// The server commits every PUT that was on its way, in order. A
@@ -177,23 +180,37 @@ impl Store for Bucket {
         }
         Ok(v)
     }
-    /// One page, as S3 gives it: the first `limit` keys in order.
+    /// One page, as S3 gives it: the first `limit` keys in order, or fewer
+    /// when the store gives short pages ([`Bucket::page`]), and whether there
+    /// are more.
     fn list_batch(
         &mut self,
         prefix: &str,
         limit: usize,
-    ) -> core::result::Result<Vec<Object>, StoreError> {
+    ) -> core::result::Result<Batch, StoreError> {
         self.calls += 1;
-        Ok(self
+        // A first batch of at most a page is one request, and that may be
+        // a short page; a larger one follows the pages to its limit.
+        let limit = match self.page {
+            Some(page) if limit <= 1000 => limit.min(page),
+            _ => limit,
+        };
+        let mut found = self
             .data
             .range(prefix.to_string()..)
-            .take_while(|(k, _)| k.starts_with(prefix))
+            .take_while(|(k, _)| k.starts_with(prefix));
+        let objects = found
+            .by_ref()
             .take(limit)
             .map(|(k, _)| Object {
                 key: k.clone(),
                 size: None,
             })
-            .collect())
+            .collect();
+        Ok(Batch {
+            objects,
+            more: found.next().is_some(),
+        })
     }
 }
 #[derive(Clone, Default)]

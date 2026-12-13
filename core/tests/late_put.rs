@@ -41,6 +41,8 @@ fn mono(ms: i64) -> u64 {
 fn config() -> Config {
     let mut config = Config::new(NS, &"1".repeat(64), Name::new("db").unwrap(), 65536).unwrap();
     config.interval = 1;
+    // These steps are seconds apart: no wait before a fresh snapshot.
+    config.snapshot_wait = 0;
     config
 }
 fn held(lease: &mut MemBackend, node: &str, t: i64) -> Lease {

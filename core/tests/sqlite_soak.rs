@@ -25,6 +25,8 @@ fn config() -> Config {
     c.generation = 600;
     c.retention = 1200;
     c.schedule = Schedule::parse("1m:2m,2m:4m").unwrap();
+    // These steps are seconds apart: no wait before a fresh snapshot.
+    c.snapshot_wait = 0;
     c
 }
 fn sql(r: &mut Replica, fs: &mut Fs, heap: &mut [u64], text: &CStr) {

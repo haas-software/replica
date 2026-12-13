@@ -220,3 +220,64 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
         }
     }
 }
+
+/// Productie, 10 tot 12 december 2026: één kleine database kreeg elke halve
+/// minuut een nieuwe generatie met een volledige snapshot, ruim 2.500 per
+/// dag. Wat een publicatie ook ongeldig maakt (hier: elke minuut een write
+/// buiten de VFS), een verse snapshot daarna komt op zijn vroegst een
+/// kwartier na het begin van de generatie die hij vervangt: hoogstens vier
+/// per uur, en de host hoort één keer per wachttijd hoe lang het duurt.
+#[test]
+fn a_fault_that_invalidates_every_publication_makes_four_generations_an_hour() {
+    let mut fs = Fs::default();
+    let mut store = Bucket::default();
+    let mut c = config();
+    assert_eq!(c.snapshot_wait, 900, "the default: KAM, new generation");
+    c.interval = 15;
+    let mut r = Replica::prepare(&mut fs, &mut store, support::writer(), c, at(0), |_, _| {
+        Ok(())
+    })
+    .unwrap();
+    let mut header = vec![0; 1024];
+    header[..16].copy_from_slice(b"SQLite format 3\0");
+    header[16..18].copy_from_slice(&512u16.to_be_bytes());
+    write(&mut r, &mut fs, 0, &header);
+    support::sync(&mut r, &mut fs, &mut store, at(1)).unwrap();
+    let mut generations = vec![r.try_marker().unwrap().generation.clone()];
+    let (mut refused, mut told) = (0, 0);
+    for step in 1..=480_u32 {
+        // Every quarter of a minute a turn; every minute the fault.
+        let t = 15 * i64::from(step);
+        if step % 4 == 0 {
+            let id = fs.open(c"db", OpenFlags(2)).unwrap();
+            fs.write(id, 24, &(1000 + step).to_be_bytes()).unwrap();
+            fs.sync(id, 3).unwrap();
+            fs.close(id).unwrap();
+        }
+        let out = support::sync(&mut r, &mut fs, &mut store, at(t));
+        if out.is_err() {
+            refused += 1;
+        }
+        told += usize::from(r.snapshot_held().is_some());
+        let generation = r.try_marker().unwrap().generation.clone();
+        if !generation.is_empty() && generations.last() != Some(&generation) {
+            generations.push(generation);
+        }
+    }
+    // Two hours: the first generation and at most one more per quarter.
+    assert!(
+        (3..=9).contains(&generations.len()),
+        "{} generations",
+        generations.len()
+    );
+    assert!(refused >= generations.len() - 1, "{refused} refused");
+    assert_eq!(told, generations.len() - 1, "one line per wait");
+    // The last one is whole: a restore gives the local database.
+    support::sync(&mut r, &mut fs, &mut store, at(15 * 481 + 900)).ok();
+    support::sync(&mut r, &mut fs, &mut store, at(15 * 482 + 900)).unwrap();
+    let generation = r.try_marker().unwrap().generation.clone();
+    assert_eq!(
+        stored(&mut store, &generation),
+        fs.cold().data("db").unwrap()
+    );
+}

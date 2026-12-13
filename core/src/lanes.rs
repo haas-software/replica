@@ -20,7 +20,7 @@
 //! gebruikt een `Offload` die de jobs bewaart en ze op commando draait.
 use crate::Result;
 use crate::group::Bucket;
-use crate::object::{Object, Parallel, Replies, Store, StoreError};
+use crate::object::{Batch, Object, Parallel, Replies, Store, StoreError};
 use crate::writer::{Backend, LeaseState, discovery};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::ffi::CStr;
@@ -184,7 +184,18 @@ impl Store for DynStore<'_> {
         &mut self,
         prefix: &str,
         limit: usize,
-    ) -> core::result::Result<Vec<Object>, StoreError> {
+    ) -> core::result::Result<Batch, StoreError> {
         self.0.list_batch(prefix, limit)
+    }
+    fn requests(&self) -> Option<u64> {
+        self.0.requests()
+    }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), StoreError> {
+        self.0.directories_after(prefix, after, limit)
     }
 }

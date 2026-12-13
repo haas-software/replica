@@ -11,7 +11,7 @@
 //! [`claim`] geeft een [`Lease`]. Die is van één taak, de leasetaak van de
 //! host: zij roept [`Lease::renew`] aan op haar eigen timer, elke
 //! [`Lease::every_ms`] (een zesde termijn), met een store-call die hoogstens
-//! zo lang mag duren. Verder raakt niemand de lease aan.
+//! [`CALL_MS`] mag duren. Verder raakt niemand de lease aan.
 //!
 //! De taak publiceert één waarde, de [`Phase`], in het [`Right`] dat iedereen
 //! leest (de VFS, de pomp, het onderhoud, de host):
@@ -291,8 +291,8 @@ impl Lease {
     pub fn ttl_ms(&self) -> u64 {
         self.ttl_ms
     }
-    /// Hoe vaak de leasetaak vernieuwt, en hoe lang één store-call van een
-    /// vernieuwing hoogstens mag duren (ms): een zesde termijn.
+    /// Hoe vaak de leasetaak vernieuwt (ms): een zesde termijn. Eén
+    /// store-call van een vernieuwing duurt hoogstens [`CALL_MS`].
     pub fn every_ms(&self) -> u64 {
         self.ttl_ms / 6
     }
