@@ -74,11 +74,16 @@ Op HopOS is de leasebaan de leasetaak (`Lanes::keep`, `Lanes::keep_lease`).
 3. `Replica::acknowledge` (in rust): de marker op de nieuwe sequence.
 
 Tijdens een rustmoment blijft alle I/O lokaal. Elke database heeft zijn eigen interval
-en backoff (hoogstens TTL/6); een database die faalt, houdt de andere niet op.
-Het onderhoud loopt apart op dezelfde baan. De sequence in de store moet
-overeenkomen met de bevestigde sequence van de eigenaar. Bij een afwijking
+en backoff (hoogstens TTL/2); een database die faalt, houdt de andere niet op.
+Het onderhoud loopt apart op dezelfde baan, alleen als er iets te doen is en
+met hoogstens 128 store-calls per ronde; een mislukte ronde wacht langer (tot
+een kwartier) en houdt de publicaties niet op. De eigenaar leest de sleutels
+van zijn generatie één keer per leven en houdt daarna zelf bij wat er staat.
+Staat er bij dat lezen een raw-commit boven zijn bevestigde sequence, dan
 stopt het onderhoud vóór de eerste wijziging met `Gap` en volgt een nieuwe
-snapshot. De lease wordt voor elke reeks van maximaal 128 DELETEs gelezen.
+snapshot. De lease wordt vóór de eerste DELETE van elke ronde gelezen.
+`Report` noemt de stap waar een ronde was (`maintain-list`, `-audit`,
+`-merge`, `-prune`, `-generations`).
 
 Wie op een write wacht, onthoudt daarna `Publications::begun(file)` en wacht
 tot `Publications::count(file)` dat nummer voorbij is.

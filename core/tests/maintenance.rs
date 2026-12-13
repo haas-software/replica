@@ -4,8 +4,8 @@ mod support;
 use replica_core::{
     Error,
     local::Name,
-    maintenance::{self, Budget, Level, Schedule},
-    manifest::{Layout, Manifest, Part},
+    maintenance::{self, Budget, Known, Level, ROUND_CALLS, Report, Schedule, Task},
+    manifest::{Manifest, Part},
     marker::{self, Marker},
     object, replication, restore, segment,
     time::Time,
@@ -83,40 +83,26 @@ fn schedule_validation_age_and_closed_boundaries() {
     ] {
         assert!(Schedule::parse(bad).is_err(), "{bad}");
     }
-    let mut bucket = Bucket::default();
-    let snapshot = manifest(&mut bucket, 1, at(0), 512, &[(1, &[1; 512])]);
-    manifest(&mut bucket, 2, at(60), 512, &[(1, &[2; 512])]);
-    let prefix = replication::generation_prefix(NS, GEN).unwrap();
-    let layout = object::layout(&mut bucket, &prefix).unwrap();
-    assert!(schedule().elapsed(&layout, 1, at(59)).unwrap().is_empty());
-    assert_eq!(
-        schedule().elapsed(&layout, 1, at(60)).unwrap(),
-        [(at(0), at(60))]
-    );
-    assert!(schedule().elapsed(&layout, 0, at(60)).is_err());
+    // Een grenspunt hoort bij het venster ervoor.
+    assert_eq!(schedule().window(1, at(1)).unwrap(), (at(0), at(60)));
+    assert_eq!(schedule().window(1, at(60)).unwrap(), (at(0), at(60)));
+    assert_eq!(schedule().window(1, at(61)).unwrap(), (at(60), at(120)));
+    assert_eq!(schedule().window(2, at(60)).unwrap(), (at(0), at(120)));
+    assert!(schedule().window(0, at(60)).is_err());
+    assert!(schedule().window(3, at(60)).is_err());
     // Afronden op een week gebruikt maandag als weekanker, niet de Unix-epoch op donderdag.
-    let mut m = manifest(
-        &mut bucket,
-        3,
-        Time::parse("2026-09-30T12:00:00Z").unwrap(),
-        512,
-        &[(1, &[3; 512])],
-    );
-    m.first = 2;
-    m.sequence = 2;
-    let layout = Layout::new(snapshot, vec![m], &prefix).unwrap();
     let week = Schedule::new(&[Level {
         window: 604800,
         keep: 604800,
     }])
     .unwrap();
     assert_eq!(
-        week.elapsed(&layout, 1, Time::parse("2026-10-05T00:00:00Z").unwrap())
+        week.window(1, Time::parse("2026-09-30T12:00:00Z").unwrap())
             .unwrap(),
-        [(
+        (
             Time::parse("2026-09-28T00:00:00Z").unwrap(),
             Time::parse("2026-10-05T00:00:00Z").unwrap()
-        )]
+        )
     );
     let mut marker = Marker::new(
         &marker::destination("e", "b", "p", "d").unwrap(),
@@ -132,6 +118,9 @@ fn schedule_validation_age_and_closed_boundaries() {
 }
 fn fixture() -> (Fs, Bucket) {
     let mut bucket = Bucket::default();
+    bucket
+        .data
+        .insert(format!("{NS}/current"), GEN.as_bytes().to_vec());
     manifest(
         &mut bucket,
         1,
@@ -145,7 +134,21 @@ fn fixture() -> (Fs, Bucket) {
     manifest(&mut bucket, 5, at(120), 1536, &[(1, &[8; 512])]);
     (Fs::default(), bucket)
 }
-fn assert_restore(bucket: &mut Bucket) {
+fn task(schedule: &Schedule, sequence: u64, now: Time) -> Task<'_> {
+    Task {
+        namespace: NS,
+        sequence,
+        sealed_at: now,
+        schedule,
+        now,
+        budget: Budget {
+            pages: 100,
+            segment_bytes: 65536,
+        },
+        retention: 28 * 86400,
+    }
+}
+fn restored(bucket: &mut Bucket) -> Vec<u8> {
     let prefix = replication::generation_prefix(NS, GEN).unwrap();
     let layout = object::layout(bucket, &prefix).unwrap();
     let mut fs = Fs::default();
@@ -162,69 +165,188 @@ fn assert_restore(bucket: &mut Bucket) {
     .unwrap()
     .publish(&mut fs, GEN)
     .unwrap();
+    fs.cold().data("restored").unwrap().to_vec()
+}
+fn assert_restore(bucket: &mut Bucket) {
     assert_eq!(
-        fs.cold().data("restored").unwrap(),
+        restored(bucket),
         [vec![8; 512], vec![6; 512], vec![7; 512]].concat()
     );
 }
+/// Elke DELETE die mislukt, laat een herstelpad staan; de volgende ronde
+/// maakt het af, met wat de eigenaar nog wist of (een nieuw leven) opnieuw
+/// uit de store gelezen.
 #[test]
 fn multilevel_retention_and_every_failed_delete_preserve_restore() {
-    for fail in 0..=12 {
-        let (mut fs, mut bucket) = fixture();
-        bucket.fail_delete = if fail == 0 { None } else { Some(fail) };
-        let report = maintenance::run_sealed(
-            &mut fs,
-            &mut bucket,
-            NS,
-            GEN,
-            5,
-            at(600),
-            &schedule(),
-            at(600),
-            Budget {
-                pages: 100,
-                segment_bytes: 65536,
-            },
-            &mut Open(0),
-        );
-        if fail == 0 {
-            assert_eq!(
-                report.unwrap(),
-                maintenance::Report {
-                    merged: 3,
-                    pruned: 6
-                }
+    let schedule = schedule();
+    for fresh in [false, true] {
+        for fail in 0..=12 {
+            let (mut fs, mut bucket) = fixture();
+            bucket.fail_delete = if fail == 0 { None } else { Some(fail) };
+            let mut known = Known::new(GEN).unwrap();
+            let report = known.round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, 5, at(600)),
+                &mut Open(0),
             );
-        } else {
-            assert!(report.is_err(), "delete {fail}");
+            if fail == 0 {
+                assert_eq!(
+                    report.unwrap().0,
+                    Report {
+                        merged: 3,
+                        pruned: 6
+                    }
+                );
+            } else {
+                assert!(report.is_err(), "delete {fail}");
+            }
+            assert!(bucket.calls <= ROUND_CALLS, "{} calls", bucket.calls);
+            assert_restore(&mut bucket);
+            bucket.fail_delete = None;
+            if fresh {
+                known = Known::new(GEN).unwrap();
+            }
+            known
+                .round(
+                    &mut fs,
+                    &mut bucket,
+                    &task(&schedule, 5, at(600)),
+                    &mut Open(0),
+                )
+                .unwrap();
+            assert_restore(&mut bucket);
+            let prefix = replication::generation_prefix(NS, GEN).unwrap();
+            let layout = object::layout(&mut bucket, &prefix).unwrap();
+            assert_eq!(layout.commits().len(), 1);
+            assert_eq!(layout.commits()[0].level, 2);
+            if !fresh {
+                // Wie de ronde afmaakte met wat hij wist, laat geen deel achter.
+                let data = format!("{prefix}data/");
+                assert_eq!(
+                    bucket.data.keys().filter(|k| k.starts_with(&data)).count(),
+                    layout.commits()[0].parts.len() + 1,
+                    "delete {fail}"
+                );
+            }
+            // Alles is gedaan: een ronde heeft niets meer te doen, en doet
+            // dan ook geen call.
+            assert!(!known.wants(&schedule, at(660)).unwrap());
+            let calls = bucket.calls;
+            assert_eq!(
+                known
+                    .round(
+                        &mut fs,
+                        &mut bucket,
+                        &task(&schedule, 5, at(660)),
+                        &mut Open(0)
+                    )
+                    .unwrap(),
+                (Report::default(), 0)
+            );
+            assert_eq!(bucket.calls, calls);
         }
-        assert_restore(&mut bucket);
-        bucket.fail_delete = None;
-        maintenance::run_sealed(
-            &mut fs,
-            &mut bucket,
-            NS,
-            GEN,
-            5,
-            at(600),
-            &schedule(),
-            at(600),
-            Budget {
-                pages: 100,
-                segment_bytes: 65536,
-            },
-            &mut Open(0),
-        )
-        .unwrap();
-        assert_restore(&mut bucket);
-        let layout = object::layout(
-            &mut bucket,
-            &replication::generation_prefix(NS, GEN).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(layout.commits().len(), 1);
-        assert_eq!(layout.commits()[0].level, 2);
     }
+}
+/// Wat v4.0.2 achterliet toen zijn onderhoud elke ronde faalde: `n`
+/// raw-commits, om de 15 s één, nooit samengevoegd. Elke commit schrijft één
+/// van drie pagina's.
+fn backlog(n: u64) -> (Fs, Bucket, Vec<u8>) {
+    let mut bucket = Bucket::default();
+    bucket
+        .data
+        .insert(format!("{NS}/current"), GEN.as_bytes().to_vec());
+    manifest(
+        &mut bucket,
+        1,
+        at(0),
+        1536,
+        &[(1, &[1; 512]), (2, &[2; 512]), (3, &[3; 512])],
+    );
+    let mut want = [1u8, 2, 3];
+    for seq in 2..=n + 1 {
+        let page = (seq % 3) as usize;
+        let byte = (seq % 251) as u8;
+        manifest(
+            &mut bucket,
+            seq,
+            at(15 * (seq as i64 - 1)),
+            1536,
+            &[(page as u32 + 1, &[byte; 512])],
+        );
+        want[page] = byte;
+    }
+    let want = want.iter().flat_map(|b| [*b; 512]).collect();
+    (Fs::default(), bucket, want)
+}
+fn raws(bucket: &Bucket) -> usize {
+    let prefix = replication::generation_prefix(NS, GEN).unwrap();
+    bucket
+        .data
+        .range(format!("{prefix}L0/")..format!("{prefix}L1"))
+        .count()
+}
+/// Een achterstand van duizenden raw-commits loopt weg in rondes die elk
+/// binnen het budget blijven en geen van alle falen; halverwege en na afloop
+/// geeft een herstel de laatste stand. `lives`: zoveel rondes per leven, dan
+/// begint een eigenaar die niets meer weet opnieuw.
+fn drains(n: u64, lives: usize, check: usize) -> (usize, usize) {
+    let schedule = Schedule::defaults().unwrap();
+    let (mut fs, mut bucket, want) = backlog(n);
+    let sequence = n + 1;
+    // Een uur na de laatste commit: elk kwartier is gesloten.
+    let mut now = at(15 * n as i64 + 3600);
+    let mut known = Known::new(GEN).unwrap();
+    let (mut rounds, mut calls) = (0, 0);
+    while raws(&bucket) > 0 {
+        let before = bucket.calls;
+        known
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, sequence, now),
+                &mut Open(0),
+            )
+            .unwrap_or_else(|e| panic!("round {rounds}: {e:?} at {}", known.stage()));
+        assert!(bucket.calls - before <= ROUND_CALLS, "round {rounds}");
+        calls += bucket.calls - before;
+        assert!(known.len() <= 2 * 1000 + 200, "{} known", known.len());
+        rounds += 1;
+        now = Time::unix(now.seconds() + 60, 0).unwrap();
+        if rounds % check == 0 {
+            assert_eq!(restored(&mut bucket), want, "round {rounds}");
+        }
+        if rounds % lives == 0 {
+            known = Known::new(GEN).unwrap();
+        }
+        assert!(rounds < 100_000);
+    }
+    assert_eq!(restored(&mut bucket), want);
+    (rounds, calls)
+}
+#[test]
+fn a_backlog_drains_in_rounds_within_the_budget() {
+    // 5.000 raw-commits: ruim 4 calls per commit (het manifest, het deel,
+    // en van beide de DELETE), dus ruim 160 rondes van 128.
+    let (rounds, calls) = drains(5_000, usize::MAX, 50);
+    assert!(
+        rounds <= 200 && calls <= 5 * 5_000,
+        "{rounds} rounds, {calls} calls"
+    );
+    // Een eigenaar die om de twintig rondes opnieuw begint (de app herstart
+    // steeds), komt er ook: wat hij las, hoeft hij niet opnieuw te doen.
+    let (again, _) = drains(5_000, 20, 50);
+    assert!(again <= 2 * rounds, "{again} rounds against {rounds}");
+}
+#[test]
+fn a_backlog_of_fifty_thousand_drains_too() {
+    // Zonder herstel halverwege: het herstelpad van tienduizenden
+    // raw-commits plant elke stap opnieuw en doet er minuten over.
+    let (rounds, calls) = drains(50_000, usize::MAX, usize::MAX);
+    assert!(
+        rounds <= 2_000 && calls <= 5 * 50_000,
+        "{rounds} rounds, {calls} calls"
+    );
 }
 fn old_objects(bucket: &mut Bucket, id: &str, complete: bool) -> Vec<String> {
     let prefix = replication::generation_prefix(NS, id).unwrap();
@@ -393,4 +515,146 @@ fn interrupted_generation_batches_finish_metadata_before_deleting_data() {
             assert!(!bucket.data.keys().any(|key| key.starts_with(&prefix)));
         }
     }
+}
+/// Een raw-commit die landt nadat de eigenaar zijn generatie las (een late
+/// PUT van de vorige houder), komt in geen venster: de eigenaar voegt alleen
+/// samen wat hij las of zelf schreef. Wie de generatie daarna voor het eerst
+/// leest (een nieuw leven), ziet een tip boven zijn eigen sequence: `Gap`,
+/// en dus een verse snapshot.
+#[test]
+fn a_late_put_after_the_first_round_enters_no_window() {
+    let schedule = schedule();
+    let (mut fs, mut bucket) = fixture();
+    let mut known = Known::new(GEN).unwrap();
+    let (report, _) = known
+        .round(
+            &mut fs,
+            &mut bucket,
+            &task(&schedule, 5, at(125)),
+            &mut Open(0),
+        )
+        .unwrap();
+    assert_eq!(report.merged, 3);
+    let late = manifest(&mut bucket, 6, at(121), 1536, &[(1, &[66; 512])]);
+    let prefix = replication::generation_prefix(NS, GEN).unwrap();
+    let key = replication::raw_key(&prefix, 6, late.at).unwrap();
+    for now in [600, 660, 4300] {
+        known
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, 5, at(now)),
+                &mut Open(0),
+            )
+            .unwrap();
+    }
+    assert!(bucket.data.contains_key(&key) && bucket.deleted.iter().all(|k| *k != key));
+    let windows: Vec<&String> = bucket
+        .data
+        .keys()
+        .filter(|k| k.ends_with("/complete"))
+        .collect();
+    // (0, 120] over the owner's own commits; none of (120, 180].
+    assert_eq!(windows.len(), 1, "{windows:?}");
+    assert!(windows[0].contains("/L2/"));
+    assert_eq!(
+        Known::new(GEN).unwrap().round(
+            &mut fs,
+            &mut bucket,
+            &task(&schedule, 5, at(4360)),
+            &mut Open(0)
+        ),
+        Err(Error::Gap)
+    );
+}
+/// Een store waarvan de generatielijst niet lukt.
+struct NoDirectories(Bucket);
+impl object::Store for NoDirectories {
+    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.0.put(key, bytes)
+    }
+    fn put_new(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.0.put_new(key, bytes)
+    }
+    fn get(&mut self, key: &str, limit: usize) -> Result<Vec<u8>, object::StoreError> {
+        self.0.get(key, limit)
+    }
+    fn delete(&mut self, key: &str) -> Result<(), object::StoreError> {
+        self.0.delete(key)
+    }
+    fn list(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<object::Object>, object::StoreError> {
+        self.0.list(prefix, limit)
+    }
+    fn list_batch(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<object::Object>, object::StoreError> {
+        self.0.list_batch(prefix, limit)
+    }
+    fn directories(&mut self, _: &str, _: usize) -> Result<Vec<String>, object::StoreError> {
+        self.0.calls += 1;
+        Err(object::StoreError::Limit)
+    }
+}
+/// De opruiming van generaties die niet lukt (een listing die de store niet
+/// geeft zoals S3 dat doet), is de fout van één ronde per dag: het
+/// samenvoegen en uitdunnen is dan al gedaan, en de rondes erna doen hun werk
+/// zonder haar.
+#[test]
+fn a_generation_listing_that_fails_holds_nothing_up() {
+    let schedule = schedule();
+    let (mut fs, bucket) = fixture();
+    let mut store = NoDirectories(bucket);
+    let mut known = Known::new(GEN).unwrap();
+    assert_eq!(
+        known.round(
+            &mut fs,
+            &mut store,
+            &task(&schedule, 5, at(600)),
+            &mut Open(0)
+        ),
+        Err(Error::Object(object::StoreError::Limit))
+    );
+    assert_eq!(known.stage(), "maintain-generations");
+    assert_restore(&mut store.0);
+    let prefix = replication::generation_prefix(NS, GEN).unwrap();
+    assert_eq!(
+        object::layout(&mut store.0, &prefix)
+            .unwrap()
+            .commits()
+            .len(),
+        1
+    );
+    // De volgende rondes: geen fout, en geen call behalve de controle van
+    // current, de snapshot en de tip (de tweede van dit leven na twee
+    // minuten, dan elk uur). Na een dag nog één poging.
+    let calls = store.0.calls;
+    for now in [660, 720, 4320] {
+        assert_eq!(known.wants(&schedule, at(now)).unwrap(), now != 660);
+        known
+            .round(
+                &mut fs,
+                &mut store,
+                &task(&schedule, 5, at(now)),
+                &mut Open(0),
+            )
+            .unwrap();
+    }
+    assert_eq!(store.0.calls, calls + 2 * 3);
+    assert!(known.wants(&schedule, at(600 + 86_400)).unwrap());
+    assert!(
+        known
+            .round(
+                &mut fs,
+                &mut store,
+                &task(&schedule, 5, at(600 + 86_400)),
+                &mut Open(0)
+            )
+            .is_err()
+    );
 }

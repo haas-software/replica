@@ -82,50 +82,62 @@ fn repair_missing_metadata(compacted: bool, current: bool) {
                 &mut store,
                 support::writer(),
                 config(),
-                at(720),
+                at(4300),
                 |_, _| panic!("the proven local database must stay authoritative"),
             )
             .unwrap();
             assert_eq!(r.status().reason, Reason::Repair);
             assert!(!r.try_marker().unwrap().complete);
         } else {
+            // Een draaiende eigenaar ziet het bij zijn eerstvolgende controle
+            // van current, de snapshot en de tip: de tweede van zijn leven
+            // komt na twee minuten (hier op t=600 al geweest als er
+            // samengevoegd is), daarna elk uur.
+            let seen = if compacted {
+                assert!(support::sync(&mut r, &mut fs, &mut store, at(720)).is_ok());
+                4300
+            } else {
+                720
+            };
             assert!(matches!(
-                support::sync(&mut r, &mut fs, &mut store, at(720)),
+                support::sync(&mut r, &mut fs, &mut store, at(seen)),
                 Err(Error::Gap | Error::Corrupt)
             ));
             assert_eq!(r.status().reason, Reason::Repair);
             assert!(!r.try_marker().unwrap().complete);
         }
-        support::sync(&mut r, &mut fs, &mut store, at(721)).unwrap();
+        support::sync(&mut r, &mut fs, &mut store, at(4301)).unwrap();
         assert_ne!(r.try_marker().unwrap().generation, old);
         assert!(r.try_marker().unwrap().complete && r.try_marker().unwrap().clean);
         assert_eq!(
             store.data[&format!("{NS}/current")],
             r.try_marker().unwrap().generation.as_bytes()
         );
-        let prefix =
-            replication::generation_prefix(NS, &r.try_marker().unwrap().generation).unwrap();
-        let layout = object::layout(&mut store, &prefix).unwrap();
-        let mut restored = Fs::default();
-        restore::stage(
-            &mut restored,
-            &mut store,
-            &layout,
-            None,
-            Name::new("copy").unwrap(),
-            100,
-        )
-        .unwrap()
-        .verify(&mut restored, |_, _| Ok(()))
-        .unwrap()
-        .publish(&mut restored, &r.try_marker().unwrap().generation)
-        .unwrap();
-        assert_eq!(
-            restored.cold().data("copy").unwrap(),
-            fs.cold().data("db").unwrap()
-        );
-        assert_eq!(&restored.cold().data("copy").unwrap()[512..], &[9; 512]);
+        let generation = r.try_marker().unwrap().generation.clone();
+        let restored = stored(&mut store, &generation);
+        assert_eq!(restored, fs.cold().data("db").unwrap());
+        assert_eq!(&restored[512..], &[9; 512]);
     }
+}
+/// Wat een herstel van `generation` uit de store geeft.
+fn stored(store: &mut Bucket, generation: &str) -> Vec<u8> {
+    let prefix = replication::generation_prefix(NS, generation).unwrap();
+    let layout = object::layout(store, &prefix).unwrap();
+    let mut restored = Fs::default();
+    restore::stage(
+        &mut restored,
+        store,
+        &layout,
+        None,
+        Name::new("copy").unwrap(),
+        100,
+    )
+    .unwrap()
+    .verify(&mut restored, |_, _| Ok(()))
+    .unwrap()
+    .publish(&mut restored, generation)
+    .unwrap();
+    restored.cold().data("copy").unwrap().to_vec()
 }
 #[test]
 fn missing_last_raw_manifest_triggers_a_new_snapshot() {
@@ -167,7 +179,7 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
                     .data
                     .insert(format!("{prefix}snapshot"), b"broken".to_vec());
                 assert!(matches!(
-                    support::sync(&mut r, &mut fs, &mut store, at(121)),
+                    support::sync(&mut r, &mut fs, &mut store, at(3700)),
                     Err(Error::Corrupt)
                 ));
             } else {
@@ -178,14 +190,14 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
                 fs.sync(id, 3).unwrap();
                 fs.close(id).unwrap();
                 assert!(matches!(
-                    support::sync(&mut r, &mut fs, &mut store, at(121)),
+                    support::sync(&mut r, &mut fs, &mut store, at(3700)),
                     Err(Error::ForeignWrite)
                 ));
             }
             store.fail_put_match = Some("snapshot".into());
             store.fail_before_put = !accepted;
             store.get_error = Some(replica_core::object::StoreError::Transport);
-            assert!(support::sync(&mut r, &mut fs, &mut store, at(122)).is_err());
+            assert!(support::sync(&mut r, &mut fs, &mut store, at(3701)).is_err());
             assert_eq!(r.try_marker().unwrap().uncertain, 1);
             // The last confirmed publication stays as the base (v4 fix): a
             // life that does not follow this one still sees whose tip it is.
@@ -201,7 +213,7 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
             store.fail_put_match = None;
             store.fail_before_put = false;
             store.get_error = None;
-            support::sync(&mut r, &mut fs, &mut store, at(123)).unwrap();
+            support::sync(&mut r, &mut fs, &mut store, at(3702)).unwrap();
             assert!(r.try_marker().unwrap().complete && r.try_marker().unwrap().clean);
             assert_eq!(r.try_marker().unwrap().uncertain, 0);
             assert_ne!(r.try_marker().unwrap().generation, old);

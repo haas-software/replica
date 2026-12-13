@@ -262,16 +262,17 @@ fn a_late_current(heap: &mut [u64]) {
     // `current` names A's snapshot: complete and consistent, without b3.
     assert_eq!(current(&mut bucket), zombie);
     assert_eq!(restored(heap, &mut bucket), "a1,a2,a3");
-    // B keeps its lease; its next maintenance round (a minute after the
-    // previous one) puts `current` back, and B's commit is in every restore.
-    for t in [50_000, 60_000, 70_000, 80_000, 90_000, 100_000] {
+    // B keeps its lease; the second audit of its life (two minutes after
+    // the first, which ran before the PUT landed) puts `current` back, and
+    // B's commit is in every restore.
+    for t in (50_000..=170_000).step_by(10_000) {
         assert!(matches!(
             held.renew(&mut lease, at(t), mono(t)),
             Phase::Valid(_)
         ));
     }
     insert(&rb, &mut fb, heap, "b4");
-    assert!(sync_at(&mut rb, &mut fb, &mut bucket, 102_000).unwrap());
+    assert!(sync_at(&mut rb, &mut fb, &mut bucket, 172_000).unwrap());
     assert_eq!(current(&mut bucket), old, "the holder put current back");
     assert_eq!(tip(&mut bucket), (old, sequence + 2));
     assert_eq!(restored(heap, &mut bucket), "a1,a2,b3,b4");
@@ -303,10 +304,10 @@ fn a_late_manifest_before_maintenance(heap: &mut [u64]) {
     assert_eq!(rb.try_marker().unwrap().sequence, 2);
     assert_eq!(bucket.land(), 1);
     fb.clock.set(45_000);
-    let job = rb.maintenance_begin(&mut fb, at(45_000)).unwrap().unwrap();
+    let mut job = rb.maintenance_begin(&mut fb, at(45_000)).unwrap().unwrap();
     let result = job.run(&mut fb, &mut bucket, support::lease_of(&rb));
     assert_eq!(
-        rb.maintenance_finish(&mut fb, result).unwrap_err(),
+        rb.maintenance_finish(&mut fb, job, result).unwrap_err(),
         Error::Gap
     );
     assert!(!bucket.data.keys().any(|k| k.ends_with("/complete")));

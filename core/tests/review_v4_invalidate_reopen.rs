@@ -203,8 +203,14 @@ fn review_an_invalidate_keeps_the_local_database_when_nobody_else_wrote() {
     let (mut ra, mut fa) = start(heap, &mut bucket, &mut lease);
     // The maintenance proved damage in the archive: the owner plans a new
     // snapshot from the local database (`Group::landed` does exactly this).
+    // (A day later the next round is due: the generations.)
+    let job = ra
+        .maintenance_begin(&mut fa, at(86_500_000))
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        ra.maintenance_finish(&mut fa, Err(Error::Corrupt)).err(),
+        ra.maintenance_finish(&mut fa, job, Err(Error::Corrupt))
+            .err(),
         Some(Error::Corrupt)
     );
     assert_eq!(ra.status().reason, Reason::Repair);

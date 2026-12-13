@@ -95,11 +95,15 @@ impl Config {
     }
 }
 /// Wat een groep de host meldt (zijn log). Elke methode krijgt de database
-/// en de stap (`capture`, `publish`, `maintain`, `prepare`).
+/// en de stap (`capture`, `publish`, `prepare`, en van het onderhoud
+/// `maintain`, `maintain-list`, `maintain-audit`, `maintain-merge`, `maintain-prune` of
+/// `maintain-generations`: waar de ronde was).
 pub trait Report {
     /// De publicatie van `file` mislukte (de store antwoordde niet, of het
     /// schrijfrecht was er even niet) en gaat na `next_ms` opnieuw, met
     /// dezelfde sleutel en bytes; de `retry`-de fout op rij van deze database.
+    /// Van het onderhoud: de ronde mislukte op de store en de volgende komt
+    /// op zijn vroegst na `next_ms`.
     fn retry(&self, file: &str, step: &str, error: Error, retry: u32, next_ms: i64);
     /// Een andere fout van `step` (een beschadigd bestand, een limiet).
     fn failed(&self, file: &str, step: &str, error: Error);
@@ -117,7 +121,7 @@ enum Landed {
     /// De pomp verstuurde (of niet): [`Replica::acknowledge`].
     Sent(Box<Publication>, Result),
     /// Een onderhoudsbeurt liep: [`Replica::maintenance_finish`].
-    Maintained(Result<Synced>),
+    Maintained(Box<Maintenance>, Result<Synced>),
 }
 /// Het antwoordvak van een job: `None` zolang hij loopt.
 type Slot<T> = Rc<RefCell<Option<T>>>;
@@ -138,9 +142,12 @@ struct Member<D> {
 /// heeft 2,5 s: wat dan nog onderweg is, blijft als intentie en in de dirty
 /// log staan voor de volgende eigenaar.
 pub const SETTLE_MS: u64 = 1_500;
-/// De langste backoff tussen twee pogingen van één database: een zesde lease.
+/// De langste backoff tussen twee pogingen van één database: een halve
+/// lease. Binnen één termijn komt er een herkansing, en bij de standaardlease
+/// (30 s) is dat het publicatie-interval: een store die niet antwoordt, kost
+/// niet meer pogingen dan een die het doet.
 fn backoff_ms(retries: u32, ttl_ms: u64) -> i64 {
-    let most = i64::try_from(ttl_ms / 6).unwrap_or(i64::MAX).max(1000);
+    let most = i64::try_from(ttl_ms / 2).unwrap_or(i64::MAX).max(1000);
     let shift = retries.saturating_sub(1).min(16);
     (1000_i64 << shift).min(most)
 }
@@ -272,6 +279,7 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     }
     /// Zet een onderhoudsbeurt op de databaan.
     fn push_maintenance(&self, round: Maintenance) -> Slot<Landed> {
+        let mut round = Box::new(round);
         let slot: Slot<Landed> = Rc::new(RefCell::new(None));
         let back = slot.clone();
         let domain = self.config.domain.clone();
@@ -289,7 +297,7 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
             if opened.is_err() {
                 out = Err(Error::Object(StoreError::Transport));
             }
-            *back.borrow_mut() = Some(Landed::Maintained(out));
+            *back.borrow_mut() = Some(Landed::Maintained(round, out));
         }));
         slot
     }
@@ -498,15 +506,11 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     }
     /// Wat een job terugbracht: bevestigen, of de fout van deze database.
     fn landed(&self, f: &mut Member<D>, landed: Landed, now: Time, at: i64) {
-        let (step, out) = match landed {
-            Landed::Sent(publication, sent) => (
-                "publish",
-                f.replica.acknowledge(&mut f.sync, *publication, sent, now),
-            ),
-            Landed::Maintained(round) => {
-                ("maintain", f.replica.maintenance_finish(&mut f.sync, round))
-            }
+        let (publication, sent) = match landed {
+            Landed::Sent(publication, sent) => (publication, sent),
+            Landed::Maintained(round, ran) => return self.maintained(f, *round, ran),
         };
+        let out = f.replica.acknowledge(&mut f.sync, *publication, sent, now);
         // Alleen het eigen nummer van de capture landt: een capture die
         // onderweg was toen een write kwam, bevestigt die write niet.
         Self::mirror(&self.publications, f);
@@ -518,7 +522,24 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
                     self.report.published(&f.name);
                 }
             }
-            Err(e) => self.step_failed(f, step, e, at),
+            Err(e) => self.step_failed(f, "publish", e, at),
+        }
+    }
+    /// Een onderhoudsronde is terug. Een fout is van het onderhoud alleen:
+    /// de eigenaar wacht langer met de volgende ronde
+    /// ([`Replica::maintenance_wait`]) en de publicaties gaan gewoon door.
+    /// Gemeld met de stap waar de ronde was (`maintain-merge`, ...).
+    fn maintained(&self, f: &mut Member<D>, round: Maintenance, ran: Result<Synced>) {
+        let step = round.stage();
+        let Err(e) = f.replica.maintenance_finish(&mut f.sync, round, ran) else {
+            return;
+        };
+        if matches!(e, Error::Object(_) | Error::LeaseLost) {
+            let next = f.replica.maintenance_wait().saturating_mul(1000);
+            self.report
+                .retry(&f.name, step, e, f.replica.maintenance_failures(), next);
+        } else {
+            self.report.failed(&f.name, step, e);
         }
     }
     /// Een mislukte stap van één database: de store (of het recht even) is

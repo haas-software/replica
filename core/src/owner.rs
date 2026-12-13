@@ -54,7 +54,7 @@ use crate::{
     Error, Result,
     capture::{Capture, Plan},
     local::Name,
-    maintenance::{self, Budget, Fence, Report, Schedule},
+    maintenance::{self, Budget, Fence, Known, Report, Schedule, Task},
     marker::{LocalMarker, Marker},
     object::{Store, StoreError},
     prepare::{self, Reason},
@@ -193,6 +193,11 @@ pub struct Replica {
     closed: Rc<Cell<bool>>,
     status: Status,
     maintenance_at: Option<Time>,
+    /// Onderhoudsrondes op rij die mislukten: de backoff van [`MAINTENANCE_S`].
+    failures: u32,
+    /// Wat de eigenaar van zijn generatie in de store weet; `None` zolang een
+    /// ronde het heeft, en tot de eerste ronde van een leven of een generatie.
+    known: Option<Known>,
     /// Een publicatie is bij de pomp, tussen [`Replica::capture`] en
     /// [`Replica::acknowledge`].
     pending: bool,
@@ -216,13 +221,17 @@ pub struct Replica {
 }
 /// Een onderhoudsbeurt als losse taak: alleen de store (en willekeur voor
 /// poging-id's), nooit SQLite, marker of tracking. De frontier is bij
-/// [`Replica::maintenance_begin`] al duurzaam vastgelegd. De tip moet
-/// overeenkomen met de bevestigde sequence. Vóór elke PUT en DELETE toetst hij
-/// het schrijfrecht: zonder stopt hij met [`Error::LeaseLost`].
+/// [`Replica::maintenance_begin`] al duurzaam vastgelegd. Vóór elke PUT en
+/// DELETE toetst hij het schrijfrecht: zonder stopt hij met
+/// [`Error::LeaseLost`].
+///
+/// De taak draagt wat de eigenaar van zijn generatie weet ([`Known`]) naar
+/// de databaan en terug: [`Replica::maintenance_finish`] neemt het weer over,
+/// ook na een fout, met wat de ronde tot dan toe deed.
 pub struct Maintenance {
     right: Right,
     namespace: String,
-    generation: String,
+    known: Known,
     sequence: u64,
     sealed_at: Time,
     now: Time,
@@ -231,14 +240,16 @@ pub struct Maintenance {
     retention: u64,
 }
 impl Maintenance {
-    /// Compactie, uitdunnen en verlopen generaties; mag lang duren. Elke PUT
-    /// en DELETE alleen met een geldig schrijfrecht, gemeten op de klok
-    /// van `b` vlak ervoor; vóór elke reeks DELETEs leest `lease` de lease in
-    /// de store (S3: `|s| s.lease(key, ttl).read()`), en die moet nog van
-    /// deze schrijver zijn (eigenaar en generatie). Een onbereikbare lease
-    /// stopt de ronde als transportfout: wat blijft staan, is hoogstens afval.
+    /// Compactie, uitdunnen en verlopen generaties, binnen het budget van
+    /// één ronde ([`maintenance::ROUND_CALLS`] store-calls); wat niet past,
+    /// doet de volgende. Elke PUT en DELETE alleen met een geldig
+    /// schrijfrecht, gemeten op de klok van `b` vlak ervoor; vóór de eerste
+    /// DELETE leest `lease` de lease in de store (S3:
+    /// `|s| s.lease(key, ttl).read()`), en die moet nog van deze schrijver
+    /// zijn (eigenaar en generatie). Een onbereikbare lease stopt de ronde
+    /// als transportfout: wat blijft staan, is hoogstens afval.
     pub fn run<B: Storage, S: Store>(
-        &self,
+        &mut self,
         b: &mut B,
         store: &mut S,
         mut lease: impl FnMut(&mut S) -> discovery::Result<(LeaseState, String)>,
@@ -248,30 +259,19 @@ impl Maintenance {
             read: &mut lease,
         };
         let schedule = Schedule::new(&self.levels)?;
-        let maintenance = maintenance::run_sealed(
-            b,
-            store,
-            &self.namespace,
-            &self.generation,
-            self.sequence,
-            self.sealed_at,
-            &schedule,
-            self.now,
-            Budget {
+        let task = Task {
+            namespace: &self.namespace,
+            sequence: self.sequence,
+            sealed_at: self.sealed_at,
+            schedule: &schedule,
+            now: self.now,
+            budget: Budget {
                 pages: self.budget.0,
                 segment_bytes: self.budget.1,
             },
-            &mut fence,
-        )?;
-        let expired_objects = maintenance::generations(
-            b,
-            store,
-            &self.namespace,
-            &self.generation,
-            self.now,
-            self.retention,
-            &mut fence,
-        )?;
+            retention: self.retention,
+        };
+        let (maintenance, expired_objects) = self.known.round(b, store, &task, &mut fence)?;
         Ok(Synced {
             published: false,
             capture: 0,
@@ -279,7 +279,18 @@ impl Maintenance {
             expired_objects,
         })
     }
+    /// De stap waar de ronde was (`maintain-list`, `maintain-audit`, `maintain-merge`,
+    /// `maintain-prune`, `maintain-generations`), voor de logregel van een fout.
+    pub fn stage(&self) -> &'static str {
+        self.known.stage()
+    }
 }
+/// Seconden tussen twee onderhoudsrondes van één database. Na een mislukte
+/// ronde het dubbele, tot [`MAINTENANCE_MOST_S`].
+pub const MAINTENANCE_S: i64 = 60;
+/// De langste wachttijd na mislukte onderhoudsrondes op rij: een kwartier,
+/// één venster van het fijnste niveau.
+pub const MAINTENANCE_MOST_S: i64 = 900;
 /// Eén publicatie onderweg, tussen [`Replica::capture`] en
 /// [`Replica::acknowledge`]: de intentie staat duurzaam, de pomp verstuurt.
 pub struct Publication {
@@ -611,6 +622,8 @@ impl Replica {
             closed: Rc::new(Cell::new(false)),
             status,
             maintenance_at: None,
+            failures: 0,
+            known: None,
             pending: false,
             maintaining: false,
             outstanding,
@@ -792,7 +805,16 @@ impl Replica {
             Ok(()) => {
                 let State { marker, tracking } = &mut *st;
                 match publication.intent.land(b, marker, tracking) {
-                    Ok(()) => {
+                    Ok(landed) => {
+                        // Een snapshot begint een generatie: de eigenaar
+                        // leest haar bij de eerste ronde. Een raw-commit komt
+                        // bij wat hij al weet; past dat niet, dan vergeet
+                        // hij alles en leest hij opnieuw.
+                        let known = self.known.take().filter(|_| !landed.snapshot);
+                        self.known = known.and_then(|mut known| {
+                            let kept = known.published(&landed.prefix, landed.key, landed.manifest);
+                            kept.is_ok().then_some(known)
+                        });
                         self.confirmed = self.confirmed.max(capture);
                         Ok(Synced {
                             published: true,
@@ -818,9 +840,20 @@ impl Replica {
         };
         self.done(result, now)
     }
-    /// Het onderhoud als losse taak: hoogstens eens per minuut, nooit naast
-    /// een andere taak. Legt de frontier op `now` duurzaam vast, zodat elk
-    /// venster dat de taak samenvoegt binnen de frontier valt en nieuwe
+    /// Hoe lang na de vorige onderhoudsronde de volgende mag: een minuut,
+    /// verdubbeld per mislukte ronde op rij, hoogstens een kwartier.
+    pub fn maintenance_wait(&self) -> i64 {
+        (MAINTENANCE_S << self.failures.min(4)).min(MAINTENANCE_MOST_S)
+    }
+    /// Onderhoudsrondes op rij die mislukten.
+    pub fn maintenance_failures(&self) -> u32 {
+        self.failures
+    }
+    /// Het onderhoud als losse taak: hoogstens eens per minuut (na een
+    /// mislukte ronde later, zie [`Replica::maintenance_wait`]), nooit naast
+    /// een andere taak, en alleen als er iets te doen is: een database in
+    /// rust kost geen ronde. Legt de frontier op `now` duurzaam vast, zodat
+    /// elk venster dat de taak samenvoegt binnen de frontier valt en nieuwe
     /// commits erbuiten. In rust.
     pub fn maintenance_begin<B: Storage>(
         &mut self,
@@ -837,12 +870,26 @@ impl Replica {
             || st.marker.value.uncertain != 0
             || self
                 .maintenance_at
-                .is_some_and(|last| now.seconds() - last.seconds() < 60)
+                .is_some_and(|last| now.seconds() - last.seconds() < self.maintenance_wait())
         {
             return Ok(None);
         }
-        self.right.check(b)?;
         self.maintenance_at = Some(now);
+        // Wat de eigenaar weet, geldt voor één generatie.
+        let generation = st.marker.value.generation.as_str();
+        let known = self.known.take().filter(|k| k.generation() == generation);
+        let known = match known {
+            Some(known) => known,
+            None => Known::new(generation)?,
+        };
+        if !known.wants(&self.config.schedule, now)? {
+            self.known = Some(known);
+            return Ok(None);
+        }
+        if let Err(e) = self.right.check(b) {
+            self.known = Some(known);
+            return Err(e);
+        }
         let sealed = Time::unix(now.seconds(), 0)?;
         if sealed > st.marker.value.sealed_at {
             st.marker.value.sealed_at = sealed;
@@ -855,7 +902,7 @@ impl Replica {
         Ok(Some(Maintenance {
             right: self.right.clone(),
             namespace: string(&self.config.namespace)?,
-            generation: string(&st.marker.value.generation)?,
+            known,
             sequence: st.marker.value.sequence,
             sealed_at: st.marker.value.sealed_at,
             now,
@@ -864,20 +911,29 @@ impl Replica {
             retention: self.config.retention,
         }))
     }
-    /// Rondt een [`Maintenance::run`] af. Bewezen archiefschade plant een
+    /// Rondt een [`Maintenance::run`] af en neemt van `job` terug wat de
+    /// eigenaar van zijn generatie weet. Bewezen archiefschade plant een
     /// nieuwe snapshot; een transportfout is alleen de fout van deze beurt.
-    /// In rust.
+    /// Na een fout wacht de volgende ronde langer
+    /// ([`Replica::maintenance_wait`]). In rust.
     pub fn maintenance_finish<B: Storage>(
         &mut self,
         b: &mut B,
+        job: Maintenance,
         result: Result<Synced>,
     ) -> Result<Synced> {
+        // Vóór de lening: ook als de SQL-kant niet in rust is, is de taak terug.
+        self.maintaining = false;
+        self.known = Some(job.known);
         let state = Rc::clone(&self.state);
         let mut st = rest(&state)?;
-        self.maintaining = false;
         match result {
-            Ok(synced) => Ok(synced),
+            Ok(synced) => {
+                self.failures = 0;
+                Ok(synced)
+            }
             Err(e) => {
+                self.failures = self.failures.saturating_add(1);
                 let e = self.archive_error(&mut st, b, e);
                 self.status.error = Some(e);
                 Err(e)
@@ -908,12 +964,12 @@ impl Replica {
         st.marker = local;
         st.tracking = tracking;
         self.capturing = None;
+        self.known = None;
         self.status.reason = if damaged {
             Reason::Repair
         } else {
             Reason::NewSnapshot
         };
-        self.maintenance_at = None;
         Ok(())
     }
     fn archive_error<B: Storage>(&mut self, st: &mut State, b: &mut B, error: Error) -> Error {
@@ -1020,7 +1076,6 @@ impl Replica {
                 self.status.reason = Reason::NewSnapshot;
             }
             replication::renew(b, &mut st.marker, now)?;
-            self.maintenance_at = None;
         }
         let local = &st.marker.value;
         if local.generation.is_empty() || (!local.complete && local.sequence != 0) {

@@ -241,10 +241,10 @@ fn sync_runs_between_statements_while_the_vfs_stays_open() {
             assert!(synced.published);
             published += 1;
             // Het onderhoud als losse taak, met SQL ertussen.
-            if let Some(job) = r.maintenance_begin(&mut sync_side, at(t + 3)).unwrap() {
+            if let Some(mut job) = r.maintenance_begin(&mut sync_side, at(t + 3)).unwrap() {
                 round(&mut db, n * 100_000);
                 let result = job.run(&mut sync_side, &mut bucket, support::lease_of(&r));
-                r.maintenance_finish(&mut sync_side, result).unwrap();
+                r.maintenance_finish(&mut sync_side, job, result).unwrap();
             }
         }
         assert_eq!(published, 8);

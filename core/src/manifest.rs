@@ -255,15 +255,6 @@ impl Layout {
     pub fn commits(&self) -> &[Manifest] {
         &self.commits
     }
-    pub(crate) fn add_window(&mut self, manifest: Manifest, prefix: &str) -> Result {
-        manifest.validate(prefix)?;
-        if manifest.level == 0 || manifest.first <= 1 {
-            return Err(Error::Corrupt);
-        }
-        crate::grow(&mut self.commits, 1, MAX_COMMITS)?;
-        self.commits.push(manifest);
-        Ok(())
-    }
     /// Hoogste reeds gepubliceerde venstereinde, ook buiten het gekozen herstelpunt.
     pub fn frontier(&self) -> Time {
         self.commits

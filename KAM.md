@@ -1,6 +1,6 @@
 # KAM — Replica v4 backup profile
 
-This document defines the scope of Replica 4.0.2 across all four crates,
+This document defines the scope of Replica 4.0.3 across all four crates,
 apps and tools. The README and other docs summarize it. Where they differ,
 this contract takes precedence.
 
@@ -44,7 +44,9 @@ v3 and v4 on one tenant. A v3 writer can delete the lease and reset its token.
 - One host task owns the lease, its connections and its timer. It renews
   conditionally on the last handle. On 412 it reads once. The same owner
   and generation recover the handle. Another owner or generation means
-  `Lost`, permanently. Log one line per failed renewal.
+  `Lost`, permanently. A renewal the store did not confirm is tried again
+  after a second while the write window is open, and on the ordinary tick
+  after it. Log one line per outage.
 - Everybody else reads the `Right`. The write deadline uses monotonic time.
   Wall time determines lease expiry in the store. A missed deadline means
   `Unconfirmed`. A successful conditional renewal can restore `Valid` with
@@ -52,7 +54,7 @@ v3 and v4 on one tenant. A v3 writer can delete the lease and reset its token.
 - The VFS checks the right at the first journal write. A transaction already
   in progress may commit or roll back locally. The pump and maintenance
   check before every PUT and DELETE. Maintenance also reads the lease in the
-  store before each series of DELETEs.
+  store before the first DELETE of each round.
 - On close revoke locally. Only when the data lane has no running or queued
   work may the lease task try one conditional expiry with the same token
   (`Lanes::revoked`, `Lease::expire`). Otherwise, or on failure, let it
@@ -127,28 +129,55 @@ on HopFS (kernel 3.3.1 or later). Test interruption at every local change.
 ### Maintenance
 
 Run compaction, retention and generation cleanup as a separate job on the
-data lane. Preserve `Schedule::parse` for Spin. The store tip must equal
-the owner's confirmed sequence before compaction. A higher sequence could
-be a late PUT from the previous writer. Compacting it could hide the
-holder's next commit and mix two histories even with a passing SQLite
-integrity check. On mismatch, return `Gap` before any PUT or DELETE and
-schedule a new local snapshot (`core/tests/late_put.rs`).
+data lane. Preserve `Schedule::parse` for Spin.
+
+**A round costs what there is to do, not what is stored.** The owner keeps
+what it knows of its generation in memory (`maintenance::Known`): every
+manifest key, and the manifests it published or fetched. It lists the keys
+once per life (one LIST when they fit one page), adds its own publications,
+merges and prunes, and fetches a manifest only when a window needs it. The
+job carries this to the data lane and hands it back, also after a failure,
+with the work done so far. A database with nothing due starts no round.
+
+**One budget.** Every store call of a round counts: each LIST page, GET, PUT,
+DELETE and the lease check. A round stops at the budget and the next one
+continues. A backlog is read oldest first, a page of keys at a time, and
+drains in bounded rounds. A window whose merge alone exceeds the budget runs
+alone in its round and later rounds repay it. A failed round keeps its
+progress and the next round waits longer. Publishing has its own backoff and
+is not held up.
+
+**The tip.** When the owner first lists a generation, no raw commit may be
+above its confirmed sequence. A higher one could be a late PUT from the
+previous writer. Compacting it could hide the holder's next commit and mix
+two histories even with a passing SQLite integrity check. On mismatch, return
+`Gap` before any PUT or DELETE and schedule a new local snapshot
+(`core/tests/late_put.rs`). After that the owner compacts only manifests it
+listed then or published itself, so a later stray never enters a window.
+
+**The audit.** Once an hour, and two minutes into a life, the round reads
+what a restore opens first: `current`, the snapshot, and the manifest that
+ends on the confirmed sequence. A missing or different one is `Corrupt` or
+`Gap` and schedules a new snapshot. A `current` that an older writer moved
+is put back.
 
 Read back the replacement before pruning. Remove visibility before data.
 For expired generations delete the snapshot manifest, other metadata, then
-data. Preserve the generation named by `current`. Generation cleanup gets
-one delete budget per round. When pruning a large manifest, count the
-manifest itself and recheck the lease before each new batch of parts.
+data. Preserve the generation named by `current`. Generation cleanup runs
+once a day inside the round budget and resumes where it stopped. Its failure
+is that round's error only. A manifest whose parts do not fit the budget
+stays hidden in memory until its parts are gone.
 
 A late `current` PUT can temporarily expose an older complete snapshot,
-hiding newer publications until the holder's maintenance moves it back.
+hiding newer publications until the holder's audit moves it back.
 This can happen after a timeout even when the data lane is idle at close.
 This loss is accepted. Combining writes from separate histories is forbidden.
 
 ### Group and readers
 
 - `Group` serves several independent namespaces under one lease. Each
-  database has its own interval and backoff. No cross-file atomicity.
+  database has its own interval, publish backoff and maintenance backoff.
+  No cross-file atomicity.
   `rest` does local work only. Report retry, failure, publication and
   replacement per file. `flush` shares a deadline between capture and
   waiting, returning the names still unpublished. Their changes remain
@@ -172,7 +201,8 @@ This loss is accepted. Combining writes from separate histories is forbidden.
   connections and cancellation. Use EXCLUSIVE, DELETE and synchronous=EXTRA.
   The database file is the sole source for capture.
 - S3 requires strong GET/LIST consistency, atomic PUT and enforced
-  conditions. Keep complete listings, bounded GET rounds under the app
+  conditions. Keep complete listings (maintenance reads one page of keys
+  with `list_batch`), bounded GET rounds under the app
   Gate and one adapter attempt per data call. Drop extra connections on
   the first non-round call. The lease bypasses the Gate and handles
   quoted ETags and ghost objects.
@@ -190,13 +220,19 @@ This loss is accepted. Combining writes from separate histories is forbidden.
 | Lease TTL | 30 s (minimum 15 s) | bounds takeover delay when expiry is needed. The minimum allows a renewal and a slow read |
 | Renew interval | TTL/6 = 5 s | three chances inside the write window before writes stop |
 | Renewal call budget | TTL/6 = 5 s | keeps the task from queuing behind its previous renewal |
-| Retry after a failed renewal | 1 s | sooner than the interval, without a loop on a dead store |
+| Retry after a failed renewal | 1 s while the write window is open, then the renew interval | a quick retry can still save the writes. After the deadline a dead store costs no more than a live one |
 | Write window | 2/3 TTL = 20 s after the last confirmed renewal | the last third absorbs clock skew and a slow store before another node may claim |
 | Data call budget | under TTL/3 (10 s) minus clock skew | leaves time for a PUT to land before takeover |
 | Publish interval | 15 s per database | target cadence, with no bound on lost writes during an outage |
-| Backoff | 1 s doubling, at most TTL/6 = 5 s, per database | a failing store is retried within one lease term |
+| Publish backoff | 1 s doubling, at most TTL/2 = 15 s, per database | a failing store is retried within one lease term, and no more often than the publish interval |
 | Flush | 1.5 s (`SETTLE_MS`) | a stop on HopOS has 2.5 s |
-| Maintenance | at most once a minute, 128 DELETEs per lease check | bounds the time between checks in number of requests |
+| Maintenance round | at most once a minute per database, only with work due, at most 128 store calls (`maintenance::ROUND_CALLS`) | one quarter of 60 single-part commits fits (60 GETs, a PUT, the window, its read-back). Bounds a database at 128 calls a minute whatever its backlog, and the DELETEs per lease check |
+| Maintenance backoff | 1 min doubling, at most 15 min, per database | a step that keeps failing costs four rounds an hour. 15 min is the finest window |
+| Audit | every hour, and 2 min after the first of a life: `current`, the snapshot, the tip (3 GETs) | bounds how long a store that fell back goes unnoticed under a running owner. A late PUT of the previous writer has landed after 2 min |
+| Generation cleanup | once a day per database, inside the round budget | generations live 28 d |
+| Manifests in memory | at most 4,096 per database (`maintenance::KNOWN`) | 17 h of publications. Above it the owner forgets and lists again |
+| Data calls per hour, per database | steady (a publication every 15 s): at most 1,500. Idle: at most 3 (16 in the first hour of a life). Store failing every call: at most 500. Draining a backlog: at most 7,680 | steady is 5 per publication of one part (part and manifest PUT, one GET to merge, two DELETEs) plus the windows: 1,277 measured, against 6,478 in v4.0.2. Idle is the audit: 240 in v4.0.2. Failing is 2 calls per attempt every 15 s: 43 measured in 10 min. A maintenance step that keeps failing: 745 an hour and flat, against 12,658 rising to 42,058 in the third hour in v4.0.2. A backlog is 128 a minute. `core/tests/group.rs` and `core/tests/maintenance.rs` count them |
+| Lease calls per hour, per domain | 720, also against a dead store (at most 15 more per outage) | one renewal per interval on the lease lane |
 | Retention | 15 min for 2 h, 1 h for 24 h, 24 h for 7 d, generations 28 d | the default schedule |
 | Generation | 7 d generation age at capture | the snapshot is read in steps over rest moments (`owner::STEP_MS` = 25 ms before the next 4 MiB segment starts). On 12 Dec 2026 a 3 GiB snapshot on an M4 Pro took 42 ms per step on average and 62 ms at most. A single capture blocked the owner for 19.6 s |
 | Manifest | 16 MiB, at most 32,768 parts | the v2 local record allows twice the encoded length for escaping plus 32 KiB for keys and metadata |
@@ -210,7 +246,8 @@ A number changes only with its reason.
 - Lease deletion, token reset, reclaim, shared renewal and a second registry
   lease. They can produce competing claims or reuse a token.
 - Inline publishing or maintenance, shadow capture, uncertain-manifest
-  resolution and snapshot resume from listings. Keep a single publish
+  resolution and snapshot resume from listings. Reading the whole
+  generation every maintenance round: it cost a GET per manifest per minute. Keep a single publish
   path with immutable retries and no S3 calls during rest. Only the data
   lane compacts windows after the owner has persisted their time boundary.
 - Manual conflict states, dropped-page counts, direct restore, a second

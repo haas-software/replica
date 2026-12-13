@@ -230,6 +230,18 @@ pub struct Intent {
     /// intentie van vóór een herstart ([`Intent::load`]).
     batch: Option<Batch>,
 }
+/// Een gelande publicatie ([`Intent::land`]): het manifest zoals het in de
+/// store staat.
+pub struct Published {
+    /// Een snapshot: het begin van een generatie.
+    pub snapshot: bool,
+    /// De prefix van de generatie.
+    pub prefix: String,
+    /// De sleutel van het manifest.
+    pub key: String,
+    /// Het manifest.
+    pub manifest: Manifest,
+}
 impl Intent {
     /// De sequence die dit manifest publiceert.
     pub fn sequence(&self) -> u64 {
@@ -408,13 +420,14 @@ impl Intent {
     /// nieuwe sequence, de tracking bevestigd en het record weg. Writes van
     /// na de capture blijven dirty, ook die tijdens het versturen. Een
     /// intentie van vóór een herstart kent haar beeld niet meer: dan blijft
-    /// de hele dirty set staan (een veilige superset).
+    /// de hele dirty set staan (een veilige superset). Geeft terug wat er nu
+    /// in de store staat, voor wat de eigenaar van zijn generatie bijhoudt.
     pub fn land<B: Storage>(
         self,
         b: &mut B,
         local: &mut LocalMarker,
         tracking: &mut Tracking,
-    ) -> Result {
+    ) -> Result<Published> {
         let seq = self.manifest.sequence;
         if local.value.generation != self.generation
             || local.value.uncertain != seq
@@ -445,7 +458,13 @@ impl Intent {
             local.value.clean = clean;
             local.save(b)?;
         }
-        Batch::clear_pending(b, local.database())
+        Batch::clear_pending(b, local.database())?;
+        Ok(Published {
+            snapshot: self.snapshot,
+            prefix: self.prefix,
+            key: self.key,
+            manifest: self.manifest,
+        })
     }
     /// Geeft een intentie op die niet meer te versturen is (een lokale fout:
     /// de spool is weg of beschadigd): de sequence komt vrij en de pagina's

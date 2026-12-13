@@ -47,6 +47,8 @@ pub(crate) struct Bucket {
     pub late: Option<String>,
     /// The PUTs on their way: key, bytes, and whether it was a `put_new`.
     pub flying: Vec<(String, Vec<u8>, bool)>,
+    /// Every call that reached the store: PUT, GET, DELETE and LIST.
+    pub calls: usize,
 }
 impl Bucket {
     /// The server commits every PUT that was on its way, in order. A
@@ -91,6 +93,7 @@ impl Store for Bucket {
         self.rests += 1;
     }
     fn put(&mut self, key: &str, bytes: &[u8]) -> core::result::Result<(), StoreError> {
+        self.calls += 1;
         if self.hold(key, bytes, false) {
             return Err(StoreError::Transport);
         }
@@ -112,14 +115,17 @@ impl Store for Bucket {
     }
     fn put_new(&mut self, key: &str, bytes: &[u8]) -> core::result::Result<(), StoreError> {
         if self.data.contains_key(key) {
+            self.calls += 1;
             return Err(StoreError::Exists);
         }
         if self.hold(key, bytes, true) {
+            self.calls += 1;
             return Err(StoreError::Transport);
         }
         self.put(key, bytes)
     }
     fn get(&mut self, key: &str, limit: usize) -> core::result::Result<Vec<u8>, StoreError> {
+        self.calls += 1;
         if let Some(e) = self.get_error {
             return Err(e);
         }
@@ -137,6 +143,7 @@ impl Store for Bucket {
         Ok(b.clone())
     }
     fn delete(&mut self, key: &str) -> core::result::Result<(), StoreError> {
+        self.calls += 1;
         self.deleted.push(key.into());
         let fail = self.fail_delete == Some(self.deleted.len());
         if fail && !self.fail_after_delete {
@@ -154,10 +161,11 @@ impl Store for Bucket {
         prefix: &str,
         limit: usize,
     ) -> core::result::Result<Vec<Object>, StoreError> {
+        self.calls += 1;
         let v: Vec<_> = self
             .data
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
             // As strict as S3 through `replica-s3`: a listing gives keys, no sizes.
             .map(|(k, _)| Object {
                 key: k.clone(),
@@ -168,6 +176,24 @@ impl Store for Bucket {
             return Err(StoreError::Limit);
         }
         Ok(v)
+    }
+    /// One page, as S3 gives it: the first `limit` keys in order.
+    fn list_batch(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> core::result::Result<Vec<Object>, StoreError> {
+        self.calls += 1;
+        Ok(self
+            .data
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .take(limit)
+            .map(|(k, _)| Object {
+                key: k.clone(),
+                size: None,
+            })
+            .collect())
     }
 }
 #[derive(Clone, Default)]
@@ -420,10 +446,10 @@ pub(crate) fn sync<B: Storage, S: Store>(
         }
         None => replica_core::owner::Synced::default(),
     };
-    if let Some(round) = r.maintenance_begin(b, now)? {
+    if let Some(mut round) = r.maintenance_begin(b, now)? {
         let lease = lease_of::<S>(r);
         let ran = round.run(b, store, lease);
-        let ran = r.maintenance_finish(b, ran)?;
+        let ran = r.maintenance_finish(b, round, ran)?;
         out.maintenance = ran.maintenance;
         out.expired_objects = ran.expired_objects;
     }

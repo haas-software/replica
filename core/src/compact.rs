@@ -1,7 +1,7 @@
 //! Gehele, aaneengesloten vensters samenvoegen; krimpgeschiedenis blijft behouden.
 use crate::{
     Error, Result, hash,
-    maintenance::{DELETE_BUDGET, Fence},
+    maintenance::Fence,
     manifest::{MAX_PARTS, Manifest, Part},
     marker,
     object::{self, Store},
@@ -28,6 +28,10 @@ pub struct Window {
 }
 /// Houdt per pagina alleen het nummer van het laatste bronsegment bij; de data
 /// wordt in een tweede pass nogmaals gehasht en met één segment tegelijk gelezen.
+/// Zijn de bronsegmenten samen niet groter dan één uitvoersegment
+/// (`segment_bytes`), dan blijven ze na de eerste pass staan en haalt de
+/// tweede ze niet opnieuw uit de store: een gewoon venster kost zo één GET
+/// per deel.
 ///
 /// `fence` ([`Fence::write`]) loopt vóór elke PUT (segmenten en het venster);
 /// een fout (in de eigenaar [`Error::LeaseLost`]) stopt de compactie daar.
@@ -100,6 +104,12 @@ pub fn merge_sealed<B: Storage, S: Store, F: Fence<B, S>>(
     let mut source_index = 0;
     let mut packed = false;
     let mut minimum = inputs[0].min_size;
+    let total = refs.iter().fold(0u64, |n, p| n.saturating_add(p.size));
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    let keep = total <= segment_bytes as u64;
+    if keep {
+        reserve(&mut kept, refs.len())?;
+    }
     let mut prefetch = object::Prefetch::new(&refs);
     for m in inputs {
         minimum = minimum.min(m.min_size);
@@ -134,6 +144,9 @@ pub fn merge_sealed<B: Storage, S: Store, F: Fence<B, S>>(
             page_size = seg.page_size();
             size = seg.database_size();
             source_index += 1;
+            if keep {
+                kept.push(bytes);
+            }
         }
     }
     let mut output = Output {
@@ -150,7 +163,10 @@ pub fn merge_sealed<B: Storage, S: Store, F: Fence<B, S>>(
     reserve(&mut output.data, segment_pages * page_size as usize)?;
     let mut prefetch = object::Prefetch::new(&refs);
     for (index, part) in refs.iter().enumerate() {
-        let bytes = prefetch.next(store)?;
+        let bytes = match kept.get_mut(index) {
+            Some(bytes) => core::mem::take(bytes),
+            None => prefetch.next(store)?,
+        };
         let seg = part.read(&bytes)?;
         for (page, data) in seg.pages() {
             if winners.get((page - 1) as usize).copied() != Some(index as u32) {
@@ -259,75 +275,4 @@ pub fn window_key(prefix: &str, level: u32, start: Time, end: Time) -> Result<St
     )
     .map_err(|_| Error::Memory)?;
     object::key(prefix, &suffix)
-}
-/// Verwijder zichtbaarheid vóór data, uitsluitend na een bevestigd dekkend venster.
-/// `live` bevat alle overblijvende manifesten; gedeelde onderdelen blijven staan.
-/// Vóór de DELETEs bevestigt `fence` de lease in de store ([`Fence::deletes`]),
-/// en vóór elke DELETE de deadline ([`Fence::write`]): een schrijver die zijn
-/// lease halverwege verliest, laat de rest staan (hoogstens wezen, nooit gaten).
-pub fn prune<B: Storage, S: Store, F: Fence<B, S>>(
-    b: &mut B,
-    store: &mut S,
-    key: &str,
-    old: &Manifest,
-    replacement: &Manifest,
-    live: &[&Manifest],
-    fence: &mut F,
-) -> Result {
-    // Het object moet zelf nog terugleesbaar zijn; alleen een in-memory manifest
-    // is geen bewijs dat een vorige (mogelijk mislukte) PUT echt is gepubliceerd.
-    let data_prefix = replacement
-        .parts
-        .first()
-        .and_then(|p| p.key.rsplit_once("/data/"))
-        .map(|(head, _)| head)
-        .ok_or(Error::Corrupt)?;
-    let prefix = object::key(data_prefix, "/")?;
-    old.validate(&prefix)?;
-    replacement.validate(&prefix)?;
-    if replacement.level != old.level + 1
-        || replacement.first > old.first
-        || replacement.sequence < old.sequence
-    {
-        return Err(Error::State);
-    }
-    let replacement_key = window_key(
-        &prefix,
-        replacement.level,
-        replacement.start,
-        replacement.end,
-    )?;
-    if key == replacement_key || !key.starts_with(&prefix) {
-        return Err(Error::State);
-    }
-    let actual_old = object::read_manifest(store, key, &prefix)?;
-    if actual_old != *old {
-        return Err(Error::Corrupt);
-    }
-    let actual = object::read_manifest(store, &replacement_key, &prefix)?;
-    if actual != *replacement {
-        return Err(Error::Corrupt);
-    }
-    // Geen kandidaatdelen weggooien wanneer de caller de vervanger uit live vergat.
-    fence.deletes(b, store)?;
-    fence.write(b)?;
-    store.delete(key)?;
-    let mut remaining = DELETE_BUDGET - 1;
-    for part in &old.parts {
-        if replacement.parts.iter().any(|p| p.key == part.key)
-            || live
-                .iter()
-                .any(|m| m.parts.iter().any(|p| p.key == part.key))
-        {
-            continue;
-        }
-        if remaining == 0 {
-            fence.deletes(b, store)?;
-            remaining = DELETE_BUDGET;
-        }
-        fence.write(b)?;
-        store.delete(&part.key)?;
-        remaining -= 1;
-    }
-    Ok(())
 }

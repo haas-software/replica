@@ -12,16 +12,29 @@ The vendored SQLite sources are public domain.
 
 ## Status
 
-**Version 4.0.2** backs up a local SQLite database to S3. The local file
+**Version 4.0.3** backs up a local SQLite database to S3. The local file
 is primary. A takeover may lose recent writes. Replica guarantees **one
 active writer** and **a complete restore point from a single history**,
 even when a request lands after the writer has lost its lease.
 
-This patch prevents compaction from folding a previous writer's late commit
-into a new writer's history. It also preserves large pending increments
-across restarts, checks the lease every 128 deletes and shares one flush
-deadline between local capture and waiting for the pump. The bucket format
-is unchanged.
+This patch bounds the S3 bill. Maintenance no longer reads the whole
+generation every minute: the owner keeps what it knows in memory, a round
+makes at most 128 store calls and only runs with work due, a failed round
+backs off to 15 minutes, and a backlog drains in bounded rounds. A database
+that publishes every 15 s makes about 1,280 data calls an hour (6,500 in
+4.0.2), an idle one 3 (240). KAM "Numbers" has the budgets, and the tests
+count the calls. The bucket format is unchanged.
+
+One call changed for hosts that run maintenance themselves:
+`Maintenance::run` takes `&mut self`, and `Replica::maintenance_finish` takes
+the job back (`maintenance_finish(b, job, result)`). `Group` hosts change
+nothing. `Report` steps of the maintenance now name where the round was
+(`maintain-list`, `-audit`, `-merge`, `-prune`, `-generations`).
+
+4.0.2 prevented compaction from folding a previous writer's late commit
+into a new writer's history, preserved large pending increments across
+restarts and shared one flush deadline between local capture and waiting for
+the pump.
 
 [KAM.md](KAM.md) defines the scope, limits and rules for changes.
 
@@ -84,7 +97,7 @@ those pages at a checkpoint.
 
 ## Versions and pins
 
-Pin Replica by tag. Versions 4.0.1 and 4.0.2 use the same dependencies.
+Pin Replica by tag. Versions 4.0.1, 4.0.2 and 4.0.3 use the same dependencies.
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
@@ -200,10 +213,11 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    `Corrupt`: `object::layout` keeps the highest token, then the latest `at`.
    Fixed keys (snapshot, windows) use `Store::put_new` (`If-None-Match: *`);
    if the key already exists with a higher token, that is `LeaseLost`.
-   Maintenance reads the lease in the store before every series of DELETEs
+   Maintenance reads the lease in the store before the first DELETE of every
+   round of at most 128 calls
    (`Maintenance::run(b, store, |s| s.lease(key, ttl).read())`); if it no
    longer belongs to this writer, the round stops. If an old writer still
-   moved `current` to its generation, the holder's maintenance moves it back.
+   moved `current` to its generation, the holder's hourly audit moves it back.
 
 2. **Open, never in a request.** `writer::take_over(volume, &lease)` says
    whether this life follows the previous life of the volume: the local token
@@ -262,9 +276,11 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    new sequence. Writes after the capture stay dirty for the next one.
    Maintenance (compaction, retention, generations) is a separate job:
    `Replica::maintenance_begin`, `Maintenance::run`,
-   `Replica::maintenance_finish`, at most once per minute. A mismatch
-   between the store tip and the confirmed sequence stops compaction with
-   `Gap` and schedules a fresh snapshot.
+   `Replica::maintenance_finish(b, job, result)`, at most once per minute,
+   only with work due, at most 128 store calls a round. The job carries what
+   the owner knows of its generation and hands it back. A raw commit above
+   the confirmed sequence when the owner first lists its generation stops
+   compaction with `Gap` and schedules a fresh snapshot.
 7. **Close.** Close SQL, give the pump a moment (`Group::flush` says honestly
    what is not published), then `Replica::close` / `Group::close`: the right
    is revoked locally, also for jobs still on a lane. Nothing is released
@@ -308,7 +324,7 @@ namespace, under one writer lease. The group only reads the `Right` of the
 lease task. At rest (`Group::rest`, local work only) the owner takes the
 image and records the intent; the pump on the data lane (`lanes::Offload`)
 sends the data. A later rest moment acknowledges it. Each database has its
-own interval and backoff. `Group::phase` tells the host whether writes must
+own interval, publish backoff and maintenance backoff. `Group::phase` tells the host whether writes must
 wait (`Unconfirmed`) or the lease is lost.
 
 When the volume token matches at takeover, use `Group::open_local` directly

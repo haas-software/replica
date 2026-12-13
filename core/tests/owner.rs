@@ -109,21 +109,23 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
             .published
     );
     assert_ne!(r.try_marker().unwrap().generation, generation);
-    // Bewezen remote schade wordt voor de volgende beurt gepland, niet als netwerkretry.
+    // Bewezen remote schade wordt voor de volgende beurt gepland, niet als
+    // netwerkretry. De eigenaar ziet haar bij zijn volgende controle van de
+    // snapshot: twee minuten na de eerste van deze generatie (t=61).
     let damaged = r.try_marker().unwrap().generation.clone();
     let prefix = replication::generation_prefix("replica/test", &damaged).unwrap();
     bucket
         .data
         .insert(format!("{prefix}snapshot"), b"broken".to_vec());
     assert!(matches!(
-        support::tick(&mut r, &mut fs, &mut bucket, at(121)),
+        support::tick(&mut r, &mut fs, &mut bucket, at(181)),
         Err(Error::Corrupt)
     ));
     assert_eq!(r.status().reason, Reason::Repair);
     // The last confirmed publication stays the base of the new snapshot.
     assert_eq!(r.try_marker().unwrap().previous[0].generation, damaged);
     assert!(
-        support::tick(&mut r, &mut fs, &mut bucket, at(136))
+        support::tick(&mut r, &mut fs, &mut bucket, at(196))
             .unwrap()
             .unwrap()
             .published
@@ -132,7 +134,7 @@ fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair(
     let generation = r.try_marker().unwrap().generation.clone();
     r.close();
     assert!(r.vfs(&mut fs).is_err());
-    assert!(support::tick(&mut r, &mut fs, &mut bucket, at(151)).is_err());
+    assert!(support::tick(&mut r, &mut fs, &mut bucket, at(211)).is_err());
     archive::fetch(
         &mut fs,
         &mut bucket,

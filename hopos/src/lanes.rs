@@ -152,9 +152,12 @@ impl Lanes {
     }
     /// De leasetaak, op de stack van de leasebaan: wacht op een lease
     /// ([`Lanes::keep`]) en vernieuwt hem elke zesde termijn met de lease van
-    /// `side`, tot zijn recht weg is; een vernieuwing die de store niet
-    /// bevestigde, gaat na [`RETRY_MS`] opnieuw (`failed` krijgt de sleutel,
-    /// voor de ene logregel van de host). Is het recht ingetrokken en de
+    /// `side`, tot zijn recht weg is. Een vernieuwing die de store niet
+    /// bevestigde, gaat na [`RETRY_MS`] opnieuw zolang het schrijfrecht nog
+    /// geldt (daar redt een snelle herkansing de writes); is de deadline
+    /// voorbij, dan op de gewone tik: een store die niet antwoordt, kost dan
+    /// niet meer calls dan een die het doet (`failed` krijgt de sleutel,
+    /// voor de ene logregel per storing van de host). Is het recht ingetrokken en de
     /// databaan leeg, dan schrijft zij de lease nog één keer, verlopen
     /// ([`Lease::expire`]); anders loopt hij af ([`Lanes::revoked`]).
     /// `sleep` is de timer (op HopOS het timerwiel van de executor), `clock`
@@ -171,6 +174,8 @@ impl Lanes {
     ) {
         let mut kept: Option<(String, Lease)> = None;
         let mut wait = 0;
+        // De store bevestigde de vorige vernieuwing niet: de storing is gemeld.
+        let mut failing = false;
         loop {
             self.lease.revoked.set(false);
             let now = || {
@@ -192,6 +197,7 @@ impl Lanes {
             if let Some(next) = self.lease.next.borrow_mut().take() {
                 kept = Some(next);
                 wait = 0;
+                failing = false;
             }
             let Some((key, lease)) = kept.as_mut() else {
                 if sus.wait(self.lease.arrives()).is_err() {
@@ -211,7 +217,6 @@ impl Lanes {
                 Ok(Either::Left(())) => continue,
                 Ok(Either::Right(())) => {}
             }
-            let retrying = wait == RETRY_MS;
             wait = lease.every_ms();
             let Some((wall, mono)) = now() else {
                 continue;
@@ -222,11 +227,16 @@ impl Lanes {
             let _ = side.lease(key, ttl, &mut |backend| {
                 lease.renew(backend, wall, mono);
             });
-            if !lease.right().is_lost() && lease.confirmed() == was {
-                // Eén regel per storing, niet per poging.
-                if !retrying {
-                    failed(key);
-                }
+            if lease.right().is_lost() || lease.confirmed() != was {
+                failing = false;
+                continue;
+            }
+            // Eén regel per storing, niet per poging.
+            if !failing {
+                failed(key);
+            }
+            failing = true;
+            if lease.right().allows(mono) {
                 wait = RETRY_MS;
             }
         }
