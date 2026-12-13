@@ -165,9 +165,10 @@ pub struct Budget {
     pub segment_bytes: usize,
 }
 /// Hoogstens zoveel store-calls per onderhoudsronde van één database: elke
-/// LIST-pagina, GET, PUT en DELETE en de leasecontrole. Eén gewoon
-/// kwartiervenster (60 raw-commits van elk één deel) past erin; daarmee is
-/// het ook de grens van DELETEs per leasecontrole. Een venster dat alleen al
+/// LIST-pagina, GET, PUT en DELETE en de leasecontrole. Een kwartiervenster
+/// van 60 raw-commits van elk één deel past erin (een publicatie per 15 s;
+/// bij de standaard van 60 s zijn het er 15); daarmee is het ook de grens
+/// van DELETEs per leasecontrole. Een venster dat alleen al
 /// meer kost, loopt alleen in zijn ronde en de rondes erna betalen het terug
 /// ([`Known`] houdt die schuld bij): over de tijd blijft het dit getal per ronde.
 pub const ROUND_CALLS: usize = 128;
@@ -208,13 +209,15 @@ pub struct Task<'a> {
     pub retention: u64,
 }
 /// De store van één ronde: telt elke call, zodat geen pad buiten het budget
-/// om kan.
+/// om kan, en onthoudt welke call het laatst mislukte.
 struct Round<'a, S> {
     store: &'a mut S,
     used: usize,
     allowed: usize,
     /// De lease is deze ronde in de store bevestigd.
     leased: bool,
+    /// De call die het laatst mislukte, en zijn sleutel of prefix.
+    failed: (&'static str, String),
 }
 impl<S: Store> Round<'_, S> {
     fn left(&self) -> usize {
@@ -233,77 +236,83 @@ impl<S: Store> Round<'_, S> {
         }
         fence.write(b)
     }
-    /// Een listing kost één call per begonnen pagina.
-    fn listed<T>(&mut self, found: &core::result::Result<Vec<T>, StoreError>) {
-        self.used += found.as_ref().map_or(1, |v| v.len().div_ceil(PAGE).max(1));
+    /// Telt `calls` en onthoudt een mislukte call voor de logregel.
+    fn count<T>(
+        &mut self,
+        calls: usize,
+        call: &'static str,
+        key: &str,
+        out: core::result::Result<T, StoreError>,
+    ) -> core::result::Result<T, StoreError> {
+        self.used += calls;
+        if out.is_err() {
+            self.failed.0 = call;
+            self.failed.1.clear();
+            if self.failed.1.try_reserve(key.len()).is_ok() {
+                self.failed.1.push_str(key);
+            }
+        }
+        out
     }
 }
 impl<S: Store> Store for Round<'_, S> {
     fn put(&mut self, key: &str, bytes: &[u8]) -> core::result::Result<(), StoreError> {
-        self.used += 1;
-        self.store.put(key, bytes)
+        let out = self.store.put(key, bytes);
+        self.count(1, "put", key, out)
     }
     fn put_new(&mut self, key: &str, bytes: &[u8]) -> core::result::Result<(), StoreError> {
-        self.used += 1;
-        self.store.put_new(key, bytes)
+        let out = self.store.put_new(key, bytes);
+        self.count(1, "put_new", key, out)
     }
     fn get(&mut self, key: &str, limit: usize) -> core::result::Result<Vec<u8>, StoreError> {
-        self.used += 1;
-        self.store.get(key, limit)
+        let out = self.store.get(key, limit);
+        self.count(1, "get", key, out)
     }
     fn parallel(&self) -> Parallel {
         self.store.parallel()
     }
     fn get_all(&mut self, keys: &[(&str, usize)]) -> core::result::Result<Replies, StoreError> {
-        self.used += keys.len();
-        self.store.get_all(keys)
+        let out = self.store.get_all(keys);
+        let first = keys.first().map_or("", |k| k.0);
+        self.count(keys.len(), "get_all", first, out)
     }
     fn rest(&mut self) {
         self.store.rest();
     }
-    fn delete(&mut self, key: &str) -> core::result::Result<(), StoreError> {
-        self.used += 1;
-        self.store.delete(key)
+    fn detail(&mut self) -> Option<String> {
+        self.store.detail()
     }
+    fn delete(&mut self, key: &str) -> core::result::Result<(), StoreError> {
+        let out = self.store.delete(key);
+        self.count(1, "delete", key, out)
+    }
+    /// Een volledige listing kost één call per begonnen pagina van wat zij gaf.
     fn list(
         &mut self,
         prefix: &str,
         limit: usize,
     ) -> core::result::Result<Vec<Object>, StoreError> {
-        let found = self.store.list(prefix, limit);
-        self.listed(&found);
-        found
+        let out = self.store.list(prefix, limit);
+        let pages = out.as_ref().map_or(1, |v| v.len() / PAGE + 1);
+        self.count(pages, "list", prefix, out)
     }
+    /// De generatielijst kost hoogstens de pagina's van haar grens.
     fn directories(
         &mut self,
         prefix: &str,
         limit: usize,
     ) -> core::result::Result<Vec<String>, StoreError> {
-        let found = self.store.directories(prefix, limit);
-        self.listed(&found);
-        found
+        let out = self.store.directories(prefix, limit);
+        self.count(limit.div_ceil(PAGE), "directories", prefix, out)
     }
+    /// Een eerste batch kost de pagina's van haar grens: één tot [`PAGE`].
     fn list_batch(
         &mut self,
         prefix: &str,
         limit: usize,
     ) -> core::result::Result<Vec<Object>, StoreError> {
-        let found = self.store.list_batch(prefix, limit);
-        self.listed(&found);
-        found
-    }
-}
-/// De [`Fence`] van de eigenaar voor een compactie op de store van de ronde.
-struct Writing<'f, F>(&'f mut F);
-impl<B, S: Store, F: Fence<B, S>> Fence<B, Round<'_, S>> for Writing<'_, F> {
-    fn token(&self) -> u64 {
-        self.0.token()
-    }
-    fn write(&mut self, b: &mut B) -> Result {
-        self.0.write(b)
-    }
-    fn deletes(&mut self, b: &mut B, store: &mut Round<'_, S>) -> Result {
-        store.confirm(b, self.0)
+        let out = self.store.list_batch(prefix, limit);
+        self.count(limit.div_ceil(PAGE), "list_batch", prefix, out)
     }
 }
 /// Eén manifest van de generatie zoals de eigenaar het kent.
@@ -321,6 +330,9 @@ struct Entry {
     body: Option<Manifest>,
     /// Het manifest is uit de store weg; de delen die er nog staan, volgen.
     hidden: bool,
+    /// Het manifest is uit de store gelezen: het staat er, zoals hier. Van
+    /// een eigen venster is dat pas waar na de terugleescontrole.
+    proven: bool,
 }
 impl Entry {
     fn rank(&self) -> (u32, u64, Time) {
@@ -382,16 +394,19 @@ pub struct Known {
     span: usize,
     /// Calls boven [`ROUND_CALLS`] die de volgende rondes terugbetalen.
     debt: usize,
-    /// De laatste controle van `current`, de snapshot en de tip.
-    audited: Option<Time>,
-    /// Was dat de eerste van dit leven? Dan komt de tweede snel.
-    first: bool,
-    /// De laatste voltooide ronde langs de generaties.
-    swept: Option<Time>,
+    /// De bevestigde sequence van de eigenaar toen hij de sleutels las: een
+    /// raw-commit daarboven die een latere listing toont, is niet van hem.
+    tip: u64,
+    /// De volgende controle van `current`, de snapshot en de tip; `None`: nu.
+    audit_at: Option<Time>,
+    /// De volgende ronde langs de generaties; `None`: nu.
+    sweep_at: Option<Time>,
     /// De generatie tot waar die ronde kwam, als ze niet af is.
     cursor: String,
     /// Waar de ronde is, voor de logregel van een fout.
     stage: &'static str,
+    /// De laatste fout: de stap, de call, zijn sleutel en wat de store zei.
+    failure: String,
 }
 impl Known {
     /// Een eigenaar die van `generation` nog niets weet.
@@ -404,11 +419,12 @@ impl Known {
             bound: None,
             span: PAGE,
             debt: 0,
-            audited: None,
-            first: false,
-            swept: None,
+            tip: u64::MAX,
+            audit_at: None,
+            sweep_at: None,
             cursor: String::new(),
             stage: "maintain",
+            failure: String::new(),
         })
     }
     /// De generatie waar deze kennis over gaat.
@@ -419,6 +435,16 @@ impl Known {
     /// `-merge`, `-prune`, `-generations`), voor de logregel van een fout.
     pub fn stage(&self) -> &'static str {
         self.stage
+    }
+    /// De laatste mislukte ronde voor de logregel, zonder spaties:
+    /// `stap:call:sleutel:wat-de-store-zei`; de stap alleen als geen
+    /// store-call mislukte.
+    pub fn failed(&self) -> &str {
+        if self.failure.is_empty() {
+            self.stage
+        } else {
+            &self.failure
+        }
     }
     /// Hoeveel manifesten de eigenaar kent.
     pub fn len(&self) -> usize {
@@ -453,6 +479,7 @@ impl Known {
             end,
             body: Some(manifest),
             hidden: false,
+            proven: true,
         })
     }
     /// Neemt de sleutels van een listing over; raw-commits vanaf `below` niet.
@@ -461,7 +488,9 @@ impl Known {
             let Some((level, order, start, end)) = parse(prefix, &object.key) else {
                 continue;
             };
-            if level == 0 && order >= below {
+            // Boven de tip van de eerste listing staat alleen wat de eigenaar
+            // zelf publiceerde (dat kent hij al) of een late PUT van een ander.
+            if level == 0 && (order >= below || order > self.tip) {
                 continue;
             }
             self.insert(Entry {
@@ -472,6 +501,7 @@ impl Known {
                 end,
                 body: None,
                 hidden: false,
+                proven: false,
             })?;
         }
         Ok(())
@@ -492,6 +522,7 @@ impl Known {
             return Err(Error::Corrupt);
         }
         e.body = Some(m);
+        e.proven = true;
         Ok(())
     }
     /// De sleutels van de generatie, één keer per leven: één LIST als alles
@@ -508,6 +539,9 @@ impl Known {
         prefix: &str,
         task: &Task<'_>,
     ) -> Result {
+        // Een eerste listing die opnieuw moet, begint opnieuw: alles wat er
+        // staat telt, en de grens van de vorige poging niet.
+        (self.tip, self.bound) = (u64::MAX, None);
         let all = round.list_batch(&object::key(prefix, "L")?, self.span)?;
         if all.len() < self.span {
             self.bound = None;
@@ -544,6 +578,7 @@ impl Known {
         if top.is_some_and(|e| e.order > task.sequence) {
             return Err(Error::Gap);
         }
+        self.tip = task.sequence;
         self.listed = true;
         Ok(())
     }
@@ -602,10 +637,18 @@ impl Known {
         }
         Ok(true)
     }
+    /// Het einde van het nieuwste venster van `level` of grover. Vensters
+    /// komen van oud naar nieuw en nieuwe commits vallen na de frontier: wat
+    /// daarvóór nog los staat, is afval en geen invoer meer.
+    fn newest(&self, level: u32) -> Option<Time> {
+        let windows = self.entries.iter().filter(|e| e.level >= level);
+        windows.map(|e| e.end).max()
+    }
     /// Het oudste gesloten venster dat nog niet bestaat, fijnste niveau
     /// eerst: een grover venster komt pas als alles eronder er staat.
     fn due(&self, schedule: &Schedule, now: Time) -> Result<Option<(u32, Time, Time)>> {
         for level in 1..=schedule.levels.len() as u32 {
+            let newest = self.newest(level);
             for e in &self.entries {
                 if e.level + 1 != level || e.hidden {
                     continue;
@@ -614,19 +657,13 @@ impl Known {
                 // Voorbij de grens van een listing kunnen nog raw-commits
                 // van dit venster staan.
                 if end > now
+                    || newest.is_some_and(|newest| end <= newest)
                     || self.bound.is_some_and(|(_, at)| end >= at)
                     || (level > 1 && e.start < start)
                 {
                     continue;
                 }
-                let rank = (level, start.seconds() as u64, end);
-                if self
-                    .entries
-                    .binary_search_by(|e| e.rank().cmp(&rank))
-                    .is_err()
-                {
-                    return Ok(Some((level, start, end)));
-                }
+                return Ok(Some((level, start, end)));
             }
         }
         Ok(None)
@@ -704,7 +741,8 @@ impl Known {
                     segment_bytes: task.budget.segment_bytes,
                 },
                 &inputs,
-                &mut Writing(&mut *fence),
+                fence.token(),
+                &mut |b| fence.write(b),
             )?;
             self.insert(Entry {
                 key: compact::window_key(prefix, level, start, end)?,
@@ -714,6 +752,7 @@ impl Known {
                 end,
                 body: Some(manifest),
                 hidden: false,
+                proven: false,
             })?;
             report.merged += 1;
         }
@@ -730,26 +769,43 @@ impl Known {
         let keep = keep.ok_or(Error::State)? as i64;
         Ok(e.end < Time::unix(now.seconds() - keep, now.nanos())?)
     }
-    /// Het venster een niveau grover dat `i` in de tijd omvat.
+    /// Het venster een niveau grover dat `i` in de tijd omvat. Een raw-commit
+    /// van vóór het nieuwste venster die in geen venster valt (afval van een
+    /// andere schrijver op een sequence van de eigenaar), krijgt het venster
+    /// dat er in de tijd het dichtst bij ligt: [`Known::prune`] zoekt van
+    /// daaruit het venster dat zijn sequence dekt.
     fn replacement(&self, i: usize) -> Option<usize> {
         let e = self.entries.get(i)?;
         let from = self.entries.partition_point(|r| r.level <= e.level);
-        let found = self.entries.get(from..)?.iter().position(|r| {
-            r.level == e.level + 1
-                && !r.hidden
-                && if e.level == 0 {
-                    r.start < e.end && e.end <= r.end
-                } else {
-                    r.start <= e.start && e.end <= r.end
-                }
-        })?;
+        let level = self.entries.get(from..)?;
+        let above = |r: &&Entry| r.level == e.level + 1 && !r.hidden;
+        let inside = |r: &Entry| {
+            if e.level == 0 {
+                r.start < e.end && e.end <= r.end
+            } else {
+                r.start <= e.start && e.end <= r.end
+            }
+        };
+        let found = level.iter().position(|r| above(&r) && inside(r));
+        let stray = e.level == 0 && self.newest(1).is_some_and(|newest| e.end <= newest);
+        let near = || level.iter().position(|r| above(&r) && r.end >= e.end);
+        let last = || level.iter().rposition(|r| above(&r));
+        let found = found.or_else(|| stray.then(|| near().or_else(last)).flatten())?;
         Some(from + found)
     }
+    /// Het venster van hetzelfde niveau naast `r`, ouder of nieuwer.
+    fn beside(&self, r: usize, older: bool) -> Option<usize> {
+        let level = self.entries.get(r)?.level;
+        let next = if older { r.checked_sub(1)? } else { r + 1 };
+        let e = self.entries.get(next)?;
+        (e.level == level && !e.hidden).then_some(next)
+    }
     /// Gooit weg wat voorbij zijn bewaartermijn is en door een teruggelezen
-    /// grover venster gedekt wordt: eerst het manifest (de zichtbaarheid),
-    /// dan zijn delen. Een manifest waarvan de delen niet in het budget
-    /// pasten, blijft verborgen staan tot de volgende ronde. `false`: het
-    /// budget is op.
+    /// grover venster in sequences gedekt wordt: eerst het manifest (de
+    /// zichtbaarheid), dan zijn delen. Een manifest waarvan de delen niet in
+    /// het budget pasten, blijft verborgen staan tot de volgende ronde. Wat
+    /// geen venster dekt, vergeet de eigenaar: het blijft als afval in de
+    /// store en kost geen ronde meer. `false`: het budget is op.
     fn prune<B: Storage, S: Store, F: Fence<B, S>>(
         &mut self,
         b: &mut B,
@@ -759,42 +815,46 @@ impl Known {
         fence: &mut F,
         report: &mut Report,
     ) -> Result<bool> {
-        // De vervangers die deze ronde al uit de store teruggelezen zijn.
-        let mut read: Vec<(u32, u64, Time)> = Vec::new();
         let mut i = 0;
-        while let Some(e) = self.entries.get(i) {
+        'entries: while let Some(e) = self.entries.get(i) {
             if !e.hidden {
-                let Some(r) = Self::expired(e, task.schedule, task.now)?
+                let Some(mut r) = Self::expired(e, task.schedule, task.now)?
                     .then(|| self.replacement(i))
                     .flatten()
                 else {
                     i += 1;
                     continue;
                 };
-                // Het oude manifest, de vervanger, de lease en de DELETE.
-                if !round.fits(4) {
-                    return Ok(false);
-                }
-                self.load(round, prefix, i)?;
-                let rank = self.entries.get(r).ok_or(Error::State)?.rank();
-                let unknown = self.entries.get(r).is_some_and(|e| e.body.is_none());
-                if unknown {
-                    self.read_back(round, prefix, r)?;
-                    reserve(&mut read, 1)?;
-                    read.push(rank);
-                }
-                // Een venster dat dit manifest in sequences niet dekt,
-                // vervangt het niet (en kost geen call per ronde).
-                let body = |j: usize| self.entries.get(j).and_then(|e| e.body.as_ref());
-                let (old, new) = (body(i).ok_or(Error::State)?, body(r).ok_or(Error::State)?);
-                if new.first > old.first || new.sequence < old.sequence {
-                    i += 1;
-                    continue;
-                }
-                if !read.contains(&rank) {
-                    self.read_back(round, prefix, r)?;
-                    reserve(&mut read, 1)?;
-                    read.push(rank);
+                let raw = e.level == 0;
+                let mut walked = None;
+                loop {
+                    // Het oude manifest, de vervanger, de lease en de DELETE.
+                    if !round.fits(4) {
+                        return Ok(false);
+                    }
+                    self.load(round, prefix, i)?;
+                    self.load(round, prefix, r)?;
+                    let body = |j: usize| self.entries.get(j).and_then(|e| e.body.as_ref());
+                    let (old, new) = (body(i).ok_or(Error::State)?, body(r).ok_or(Error::State)?);
+                    if new.first <= old.first && new.sequence >= old.sequence {
+                        // Een eigen venster één keer terug uit de store.
+                        if self.entries.get(r).is_some_and(|e| !e.proven) {
+                            self.read_back(round, prefix, r)?;
+                        }
+                        break;
+                    }
+                    // Dit venster dekt de sequence niet: het venster ernaast,
+                    // de kant op waar zij ligt. Keert de richting om, of is
+                    // er geen, dan dekt geen venster haar.
+                    let older = new.first > old.first;
+                    let next = self.beside(r, older).filter(|_| raw);
+                    match next.filter(|_| walked.is_none_or(|was| was == older)) {
+                        Some(next) => (r, walked) = (next, Some(older)),
+                        None => {
+                            self.entries.remove(i);
+                            continue 'entries;
+                        }
+                    }
                 }
                 round.confirm(b, fence)?;
                 let e = self.entries.get_mut(i).ok_or(Error::State)?;
@@ -802,21 +862,13 @@ impl Known {
                 e.hidden = true;
                 report.pruned += 1;
             }
+            // Geen twee manifesten delen een deel: elke capture en elke
+            // compactie schrijft onder een eigen pogingprefix.
             loop {
                 let part = self.entries.get_mut(i).and_then(|e| e.body.as_mut());
                 let Some(part) = part.and_then(|m| m.parts.pop()) else {
                     break;
                 };
-                // Gedeelde onderdelen blijven staan.
-                let shared = self.entries.iter().any(|e| {
-                    !e.hidden
-                        && e.body
-                            .as_ref()
-                            .is_some_and(|m| m.parts.iter().any(|p| p.key == part.key))
-                });
-                if shared {
-                    continue;
-                }
                 let gone = if round.fits(2) {
                     round
                         .confirm(b, fence)
@@ -847,6 +899,7 @@ impl Known {
         let actual = object::read_manifest(round, &e.key, prefix);
         let same = actual.as_ref().is_ok_and(|m| *m == known);
         e.body = Some(known);
+        e.proven = same;
         match actual {
             Ok(_) if same => Ok(()),
             Ok(_) => Err(Error::Corrupt),
@@ -898,8 +951,11 @@ impl Known {
                 return Err(Error::Gap);
             }
         }
-        self.first = self.audited.is_none();
-        self.audited = Some(task.now);
+        let wait = match self.audit_at {
+            None => AUDIT_SOON_SECONDS,
+            Some(_) => AUDIT_SECONDS,
+        };
+        self.audit_at = later(task.now, wait);
         Ok(true)
     }
     /// `current` wijst naar de generatie van de eigenaar. Wijst hij ergens
@@ -937,19 +993,10 @@ impl Known {
         Ok(())
     }
     fn audit_due(&self, now: Time) -> bool {
-        let wait = if self.first {
-            AUDIT_SOON_SECONDS
-        } else {
-            AUDIT_SECONDS
-        };
-        self.audited
-            .is_none_or(|last| now.seconds() - last.seconds() >= wait)
+        self.audit_at.is_none_or(|at| now >= at)
     }
     fn sweep_due(&self, now: Time) -> bool {
-        !self.cursor.is_empty()
-            || self
-                .swept
-                .is_none_or(|last| now.seconds() - last.seconds() >= SWEEP_SECONDS)
+        self.sweep_at.is_none_or(|at| now >= at)
     }
     /// Heeft een ronde nu iets te doen? Zonder I/O: een database in rust
     /// kost geen store-call en geen job.
@@ -999,11 +1046,25 @@ impl Known {
             used: 0,
             allowed: ROUND_CALLS.saturating_sub(self.debt),
             leased: false,
+            failed: ("", String::new()),
         };
         let out = self.work(b, &mut round, &prefix, task, fence);
         self.debt = (self.debt + round.used).saturating_sub(ROUND_CALLS);
-        if out.is_ok() {
-            self.stage = "maintain";
+        self.failure.clear();
+        match out {
+            Ok(_) => self.stage = "maintain",
+            // Voor de logregel: welke call, op welke sleutel, en wat de
+            // store erover zei.
+            Err(Error::Object(_)) => {
+                let detail = round.store.detail().unwrap_or_default();
+                let (call, key) = &round.failed;
+                // Past het niet in het geheugen, dan blijft de stap over.
+                if write!(self.failure, "{}:{call}:{key}:{detail}", self.stage).is_err() {
+                    self.failure.clear();
+                }
+                self.failure = self.failure.trim_end_matches(':').replace(' ', "_");
+            }
+            Err(_) => {}
         }
         out
     }
@@ -1023,39 +1084,53 @@ impl Known {
             self.stage = "maintain-list";
             self.list(round, prefix, task)?;
         }
+        let mut unproven = false;
         if self.audit_due(task.now) {
             self.stage = "maintain-audit";
-            if !self.audit(b, round, prefix, task, fence)? {
-                return Ok((report, 0));
+            match self.audit(b, round, prefix, task, fence) {
+                Ok(true) => {}
+                Ok(false) => return Ok((report, 0)),
+                // Een `current` die naar een ander wijst zonder bewijs dat
+                // hij terug mag: de fout van deze ronde, over een uur
+                // opnieuw. Samenvoegen en uitdunnen gaan door; alleen de
+                // generaties blijven staan zolang niet vaststaat welke de
+                // onze is.
+                Err(Error::State) => {
+                    self.audit_at = later(task.now, AUDIT_SECONDS);
+                    self.sweep_at = self.sweep_at.max(self.audit_at);
+                    unproven = true;
+                }
+                Err(e) => return Err(e),
             }
         }
         self.stage = "maintain-merge";
-        if !self.merge(b, round, prefix, task, fence, &mut report)? {
-            return Ok((report, 0));
-        }
-        self.stage = "maintain-prune";
-        if !self.prune(b, round, prefix, task, fence, &mut report)? {
-            return Ok((report, 0));
-        }
-        if self.bound.is_some() {
-            // Wat de eigenaar kende, is klaar: de volgende raw-commits.
-            self.stage = "maintain-list";
-            if round.fits(1) {
-                self.relist(round, prefix)?;
-            }
-            return Ok((report, 0));
-        }
         let mut expired = 0;
-        if self.sweep_due(task.now) {
-            self.stage = "maintain-generations";
-            let swept = self.sweep(b, round, task, fence);
-            if swept.is_err() {
-                // Morgen opnieuw: een opruiming die niet lukt, is de fout
-                // van één ronde en houdt het samenvoegen en uitdunnen van de
-                // volgende rondes niet op.
-                self.swept = Some(task.now);
+        if self.merge(b, round, prefix, task, fence, &mut report)? {
+            self.stage = "maintain-prune";
+            if !self.prune(b, round, prefix, task, fence, &mut report)? {
+                // Het budget is op.
+            } else if self.bound.is_some() {
+                // Wat de eigenaar kende, is klaar: de volgende raw-commits.
+                self.stage = "maintain-list";
+                if round.fits(self.span.div_ceil(PAGE)) {
+                    self.relist(round, prefix)?;
+                }
+            } else if self.sweep_due(task.now) {
+                self.stage = "maintain-generations";
+                let swept = self.sweep(b, round, task, fence);
+                if swept.is_err() {
+                    // Morgen opnieuw, van voren af aan: een opruiming die
+                    // niet lukt, is de fout van één ronde en houdt het
+                    // samenvoegen en uitdunnen van de volgende niet op.
+                    self.sweep_at = later(task.now, SWEEP_SECONDS);
+                    self.cursor.clear();
+                }
+                expired = swept?;
             }
-            expired = swept?;
+        }
+        if unproven {
+            self.stage = "maintain-audit";
+            return Err(Error::State);
         }
         Ok((report, expired))
     }
@@ -1074,8 +1149,9 @@ impl Known {
         if now.seconds() < 1_577_836_800 || retention == 0 || retention > i64::MAX as u64 {
             return Err(Error::State);
         }
-        // De generatielijst, een snapshotcontrole, de leasecontrole en één DELETE.
-        if !round.fits(4) {
+        // De generatielijst (haar pagina's), een snapshotcontrole, de
+        // leasecontrole en één DELETE.
+        if !round.fits(4096_usize.div_ceil(PAGE) + 3) {
             return Ok(0);
         }
         let keep = self.generation.as_str();
@@ -1154,43 +1230,11 @@ impl Known {
             self.cursor.push_str(id);
         }
         self.cursor.clear();
-        self.swept = Some(now);
+        self.sweep_at = later(now, SWEEP_SECONDS);
         Ok(removed)
     }
 }
-/// `current` en één ronde langs de verlopen generaties van `namespace`, met
-/// `keep` als de generatie van de schrijver: wat [`Known::round`] eens per
-/// uur en eens per dag doet. Geeft het aantal verwijderde objecten; nul is
-/// klaar.
-pub fn generations<B: Storage, S: Store, F: Fence<B, S>>(
-    b: &mut B,
-    store: &mut S,
-    namespace: &str,
-    keep: &str,
-    now: Time,
-    retention_seconds: u64,
-    fence: &mut F,
-) -> Result<usize> {
-    let mut known = Known::new(keep)?;
-    let mut round = Round {
-        store,
-        used: 0,
-        allowed: ROUND_CALLS,
-        leased: false,
-    };
-    let schedule = Schedule::defaults()?;
-    let task = Task {
-        namespace,
-        sequence: 0,
-        sealed_at: now,
-        schedule: &schedule,
-        now,
-        budget: Budget {
-            pages: 0,
-            segment_bytes: 0,
-        },
-        retention: retention_seconds,
-    };
-    known.current(b, &mut round, namespace, fence)?;
-    known.sweep(b, &mut round, &task, fence)
+/// `seconds` na `now`; zonder geldig tijdstip meteen.
+fn later(now: Time, seconds: i64) -> Option<Time> {
+    Time::unix(now.seconds().saturating_add(seconds), 0).ok()
 }

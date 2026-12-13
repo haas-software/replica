@@ -8,7 +8,7 @@ Het is een back-up, met zorg dat niets dubbel geschreven wordt. Geen realtime
 sync: we pompen zoveel we kunnen en aanvaarden verlies van de laatste writes.
 De lokale SQLite-database is de primaire kopie. Twee garanties, meer niet:
 
-1. **Eén actieve schrijver.** Een lease van ~30 s in de store; wie zijn lease
+1. **Eén actieve schrijver.** Een lease van ~5 min in de store; wie zijn lease
    niet kan bijhouden, stopt met schrijven.
 2. **Een herstelbaar vorig herstelpunt.** Na elke mislukte of afgebroken
    back-up opent een lege node het laatste complete herstelpunt, ook als een
@@ -74,7 +74,8 @@ Op HopOS is de leasebaan de leasetaak (`Lanes::keep`, `Lanes::keep_lease`).
 3. `Replica::acknowledge` (in rust): de marker op de nieuwe sequence.
 
 Tijdens een rustmoment blijft alle I/O lokaal. Elke database heeft zijn eigen interval
-en backoff (hoogstens TTL/2); een database die faalt, houdt de andere niet op.
+en backoff (hoogstens dat interval en hoogstens TTL/2); een database die
+faalt, houdt de andere niet op.
 Het onderhoud loopt apart op dezelfde baan, alleen als er iets te doen is en
 met hoogstens 128 store-calls per ronde; een mislukte ronde wacht langer (tot
 een kwartier) en houdt de publicaties niet op. De eigenaar leest de sleutels
@@ -83,7 +84,8 @@ Staat er bij dat lezen een raw-commit boven zijn bevestigde sequence, dan
 stopt het onderhoud vóór de eerste wijziging met `Gap` en volgt een nieuwe
 snapshot. De lease wordt vóór de eerste DELETE van elke ronde gelezen.
 `Report` noemt de stap waar een ronde was (`maintain-list`, `-audit`,
-`-merge`, `-prune`, `-generations`).
+`-merge`, `-prune`, `-generations`) en bij een mislukte store-call ook de
+call, zijn sleutel en wat de store zei.
 
 Wie op een write wacht, onthoudt daarna `Publications::begun(file)` en wacht
 tot `Publications::count(file)` dat nummer voorbij is.

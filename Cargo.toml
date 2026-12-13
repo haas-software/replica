@@ -58,3 +58,9 @@ overflow-checks = true
 lto = true
 codegen-units = 1
 debug = true
+
+# TEMPORARY, tot lean v3.3.1 getagd is: leans3 met `max-keys` in elke
+# LIST-pagina en `Client::list_first` (één verzoek). Daarna: deze sectie weg
+# en elke `tag = "v3.3.0"` van lean naar `v3.3.1` (ook in de README-tabel).
+[patch."https://github.com/haas-software/lean.git"]
+leans3 = { path = "/Volumes/EasyFlorData/wt/lean-331/leans3" }

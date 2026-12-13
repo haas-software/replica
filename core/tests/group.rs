@@ -373,6 +373,9 @@ impl Keeper {
 struct Bed {
     root: PathBuf,
     faults: Rc<Faults>,
+    /// The term of the lease (ms) and the publish interval (s) of this test.
+    ttl: Cell<u64>,
+    interval: Cell<u32>,
     _sqlite: MutexGuard<'static, ()>,
 }
 impl Bed {
@@ -391,6 +394,8 @@ impl Bed {
         Bed {
             root,
             faults: Rc::new(Faults::default()),
+            ttl: Cell::new(TTL),
+            interval: Cell::new(15),
             _sqlite: sqlite,
         }
     }
@@ -404,9 +409,9 @@ impl Bed {
         Config {
             prefix: "replica".into(),
             domain: "demo".into(),
-            ttl_ms: TTL,
+            ttl_ms: self.ttl.get(),
             pages: 1 << 25,
-            interval: 15,
+            interval: self.interval.get(),
             compress: true,
         }
     }
@@ -414,8 +419,9 @@ impl Bed {
     fn claim(&self, node: &str) -> Option<Keeper> {
         let key = self.config().lease_key();
         let now = group::time_at(millis()).unwrap();
-        let mut backend = self.bucket().lease(&key, TTL).unwrap();
-        match writer::claim(&mut self.local(node), &mut backend, node, TTL, now, mono()).unwrap() {
+        let ttl = self.ttl.get();
+        let mut backend = self.bucket().lease(&key, ttl).unwrap();
+        match writer::claim(&mut self.local(node), &mut backend, node, ttl, now, mono()).unwrap() {
             Role::Writer(lease) => Some(Keeper { lease, backend }),
             Role::Reader { .. } => None,
         }
@@ -1658,12 +1664,19 @@ fn review_no_manifest_lands_after_the_lease_is_released() {
 /// starts at a fixed moment, a quarter past a full hour and far from a day
 /// boundary, so every run closes the same windows.
 const BILL_START: i64 = 1_797_149_700_000;
-/// KAM: data calls an hour of one database that publishes every 15 s.
-const STEADY_CALLS_HOUR: usize = 1_500;
+/// KAM: the term of the lease (ms) and the publish interval (s).
+const BILL_TTL: u64 = 300_000;
+const BILL_INTERVAL: u32 = 60;
+/// KAM: data calls an hour of one database that publishes every 60 s.
+const STEADY_CALLS_HOUR: usize = 400;
 /// KAM: data calls an hour of one database with nothing to publish.
 const IDLE_CALLS_HOUR: usize = 3;
 /// KAM: data calls an hour of one database against a store that fails every call.
-const FAILING_CALLS_HOUR: usize = 500;
+const FAILING_CALLS_HOUR: usize = 150;
+/// KAM: calls an hour on the lease of one domain.
+const LEASE_CALLS_HOUR: usize = 72;
+/// The publish intervals of an hour.
+const HOUR: usize = 60;
 
 /// The host of a bill test: its engine, its bed, its group and its data lane.
 struct Host<'a, 'h, E: Storage> {
@@ -1674,17 +1687,22 @@ struct Host<'a, 'h, E: Storage> {
     calls: &'a Cell<usize>,
 }
 impl<E: Storage> Host<'_, '_, E> {
-    /// `steps` publish intervals of 15 s on `main.db`: a write when `writes`,
+    /// `steps` publish intervals of 60 s on `main.db`: a write when `writes`,
     /// then a rest moment and a turn of the data lane every 5 s, with the
-    /// lease task at work. Returns the rows written.
+    /// lease task at work (a renewal every sixth term: 50 s). Returns the
+    /// rows written.
     fn intervals(&self, keeper: &mut Keeper, steps: usize, writes: bool) -> i64 {
+        let every = i64::try_from(keeper.lease.every_ms()).unwrap();
         for _ in 0..steps {
             if writes {
                 let sql = "INSERT INTO t VALUES (1)";
                 write(self.engine, self.bed, self.group, "a", "main.db", sql);
             }
-            for _ in 0..3 {
-                keeper.pass(5_000);
+            for _ in 0..12 {
+                advance(5_000);
+                if (millis() - BILL_START) % every == 0 {
+                    keeper.renew();
+                }
                 for _ in 0..2 {
                     rest(self.group, self.calls).unwrap();
                     self.lanes.run_all();
@@ -1699,6 +1717,8 @@ macro_rules! billed {
     ($bed:ident, $engine:ident, $lines:ident, $keeper:ident, $group:ident, $host:ident, $name:expr) => {
         let $bed = Bed::new($name);
         CLOCK.store(BILL_START, SeqCst);
+        $bed.ttl.set(BILL_TTL);
+        $bed.interval.set(BILL_INTERVAL);
         sqlite!($engine);
         let verify = checker(&$engine);
         let $lines = Lines::default();
@@ -1737,9 +1757,9 @@ fn settles<E: Storage>(engine: &Engine<'_, E>, bed: &Bed, group: TestGroup<'_>, 
     assert_eq!(group.flush().unwrap(), NONE);
     group.close();
     let (raw, windows, all) = stock(bed);
-    assert!(raw <= 121 && windows >= 1, "{raw} raw, {windows} windows");
+    assert!(raw <= 31 && windows >= 1, "{raw} raw, {windows} windows");
     assert!(all <= 2 * raw + 2 * windows + 8, "{all} objects");
-    advance(TERM);
+    advance(i64::try_from(bed.ttl.get()).unwrap() + 1);
     let successor = bed.claim("b").expect("the term is over");
     assert_eq!(
         restored(
@@ -1754,7 +1774,7 @@ fn settles<E: Storage>(engine: &Engine<'_, E>, bed: &Bed, group: TestGroup<'_>, 
     );
 }
 
-/// Two hours of a database that publishes every 15 s, with its maintenance
+/// Two hours of a database that publishes every 60 s, with its maintenance
 /// on schedule: every hour within the budget of KAM, most of it the
 /// publications themselves (a part and a manifest each).
 #[test]
@@ -1764,7 +1784,7 @@ fn the_bill_of_a_steady_database_is_within_the_budget() {
     let mut hours = Vec::new();
     for _ in 0..2 {
         let (before, kinds) = (bed.faults.data_calls(), bed.faults.by_kind());
-        rows += host.intervals(&mut keeper, 240, true);
+        rows += host.intervals(&mut keeper, HOUR, true);
         let now = bed.faults.by_kind();
         hours.push((
             bed.faults.data_calls() - before,
@@ -1778,7 +1798,7 @@ fn the_bill_of_a_steady_database_is_within_the_budget() {
     );
     // The publications: one part and one manifest every 15 s.
     assert!(
-        hours.iter().all(|(_, kinds)| kinds[PUT] >= 480),
+        hours.iter().all(|(_, kinds)| kinds[PUT] >= 120),
         "{hours:?}"
     );
     assert_eq!(host.calls.get(), 0, "the owner never called the store");
@@ -1797,7 +1817,7 @@ fn the_bill_of_a_steady_database_is_within_the_budget() {
     let mut idle = Vec::new();
     for _ in 0..4 {
         let before = bed.faults.data_calls();
-        host.intervals(&mut keeper, 240, false);
+        host.intervals(&mut keeper, HOUR, false);
         idle.push(bed.faults.data_calls() - before);
     }
     println!("steady, then at rest: calls an hour: {idle:?}");
@@ -1818,7 +1838,7 @@ fn the_bill_of_an_idle_database_is_the_hourly_audit() {
     let mut hours = Vec::new();
     for _ in 0..3 {
         let before = bed.faults.data_calls();
-        host.intervals(&mut keeper, 240, false);
+        host.intervals(&mut keeper, HOUR, false);
         hours.push(bed.faults.data_calls() - before);
     }
     println!(
@@ -1837,8 +1857,8 @@ fn the_bill_of_an_idle_database_is_the_hourly_audit() {
         2,
         "the keys once, the generations once"
     );
-    // The lease is the other bill: a renewal every 5 s.
-    assert!(bed.faults.lease_calls.get() <= 3 * 720 + 4);
+    // The lease is the other bill: a renewal every 50 s.
+    assert!(bed.faults.lease_calls.get() <= 3 * LEASE_CALLS_HOUR + 4);
     assert_eq!(
         lines
             .0
@@ -1868,7 +1888,7 @@ fn the_bill_of_a_flaky_store_is_within_the_budget_and_the_backup_is_whole() {
     let mut hours = Vec::new();
     for _ in 0..2 {
         let before = bed.faults.data_calls();
-        rows += host.intervals(&mut keeper, 240, true);
+        rows += host.intervals(&mut keeper, HOUR, true);
         hours.push(bed.faults.data_calls() - before);
     }
     println!("every 7th call fails: calls an hour: {hours:?}");
@@ -1880,22 +1900,22 @@ fn the_bill_of_a_flaky_store_is_within_the_budget_and_the_backup_is_whole() {
     assert!(!lines.has("failed"), "{:?}", lines.since(0));
     // The store answers again: an hour later nothing is behind.
     bed.faults.every.set(0);
-    rows += host.intervals(&mut keeper, 240, true);
+    rows += host.intervals(&mut keeper, HOUR, true);
     settles(&engine, &bed, group, rows);
 }
 
 /// A store that fails everything for ten minutes, while the database is
-/// written every 15 s: the pump tries the same publication again on its
+/// written every 60 s: the pump tries the same publication again on its
 /// backoff (at most once a publish interval), the maintenance does not run
 /// at all, and the bill of the outage is below that of the same ten minutes
 /// with a store that answers.
 #[test]
 fn the_bill_of_an_outage_is_below_that_of_a_working_store() {
     billed!(bed, engine, lines, keeper, group, host, "bill-outage");
-    let mut rows = host.intervals(&mut keeper, 120, true);
+    let mut rows = host.intervals(&mut keeper, HOUR / 2, true);
     let before = bed.faults.data_calls();
     bed.faults.data_down.set(true);
-    rows += host.intervals(&mut keeper, 40, true);
+    rows += host.intervals(&mut keeper, 10, true);
     let outage = bed.faults.data_calls() - before;
     println!("ten minutes of a store that fails everything: {outage} calls");
     assert!(outage <= FAILING_CALLS_HOUR / 6, "{outage} calls");
@@ -1904,7 +1924,7 @@ fn the_bill_of_an_outage_is_below_that_of_a_working_store() {
     // It answers again: the writes of the outage are published at once
     // (one capture), the maintenance catches up within its budget.
     let before = bed.faults.data_calls();
-    rows += host.intervals(&mut keeper, 240, true);
+    rows += host.intervals(&mut keeper, HOUR, true);
     let after = bed.faults.data_calls() - before;
     assert!(after <= STEADY_CALLS_HOUR, "{after} calls");
     assert!(!lines.has("failed"), "{:?}", lines.since(0));
@@ -1921,12 +1941,12 @@ fn the_bill_of_an_outage_is_below_that_of_a_working_store() {
 fn a_failing_maintenance_backs_off_and_the_publications_go_on() {
     billed!(bed, engine, lines, keeper, group, host, "bill-maintain");
     // Half an hour: the first quarter is merged and waits to be pruned.
-    let mut rows = host.intervals(&mut keeper, 100, true);
+    let mut rows = host.intervals(&mut keeper, 25, true);
     assert!(!lines.has("step=maintain"), "{:?}", lines.since(0));
     bed.faults.fail_delete.set(true);
     let (n, before) = (lines.len(), bed.faults.data_calls());
     let published = group.publications().count("main.db");
-    rows += host.intervals(&mut keeper, 240, true);
+    rows += host.intervals(&mut keeper, HOUR, true);
     let hour = bed.faults.data_calls() - before;
     let since = lines.since(n);
     let failed: Vec<&String> = since
@@ -1939,21 +1959,23 @@ fn a_failing_maintenance_backs_off_and_the_publications_go_on() {
     );
     // 1, 2, 4, 8 and then 15 minutes: seven rounds in an hour, not sixty.
     assert!((4..=8).contains(&failed.len()), "{failed:?}");
+    // The line names the call that failed and its key.
     for (i, next) in [120_000, 240_000, 480_000, 900_000, 900_000]
         .into_iter()
         .enumerate()
     {
-        assert_eq!(
-            *failed[i],
-            format!(
-                "retry file=main.db step=maintain-prune error=Object(Transport) retry={} next_ms={next}",
-                i + 1
-            )
+        let line = failed[i];
+        let end = format!(" error=Object(Transport) retry={} next_ms={next}", i + 1);
+        assert!(
+            line.starts_with(
+                "retry file=main.db step=maintain-prune:delete:replica/demo/main.db/generations/"
+            ) && line.ends_with(&end),
+            "{line}"
         );
     }
     assert!(hour <= STEADY_CALLS_HOUR, "{hour} calls");
     // Every write of the hour was published all the same.
-    assert_eq!(group.publications().count("main.db"), published + 240);
+    assert_eq!(group.publications().count("main.db"), published + 60);
     assert!(
         !since.iter().any(|l| l.contains("step=publish")),
         "{since:?}"
@@ -1961,7 +1983,7 @@ fn a_failing_maintenance_backs_off_and_the_publications_go_on() {
     let mut later = Vec::new();
     for _ in 0..2 {
         let before = bed.faults.data_calls();
-        rows += host.intervals(&mut keeper, 240, true);
+        rows += host.intervals(&mut keeper, HOUR, true);
         later.push(bed.faults.data_calls() - before);
     }
     println!("the second and third such hour: {later:?} calls");
@@ -1970,6 +1992,6 @@ fn a_failing_maintenance_backs_off_and_the_publications_go_on() {
         "{later:?}"
     );
     bed.faults.fail_delete.set(false);
-    rows += host.intervals(&mut keeper, 240, true);
+    rows += host.intervals(&mut keeper, HOUR, true);
     settles(&engine, &bed, group, rows);
 }

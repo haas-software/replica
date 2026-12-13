@@ -20,16 +20,32 @@ even when a request lands after the writer has lost its lease.
 This patch bounds the S3 bill. Maintenance no longer reads the whole
 generation every minute: the owner keeps what it knows in memory, a round
 makes at most 128 store calls and only runs with work due, a failed round
-backs off to 15 minutes, and a backlog drains in bounded rounds. A database
-that publishes every 15 s makes about 1,280 data calls an hour (6,500 in
-4.0.2), an idle one 3 (240). KAM "Numbers" has the budgets, and the tests
-count the calls. The bucket format is unchanged.
+backs off to 15 minutes, and a backlog drains in bounded rounds. The default
+publish interval goes from 15 s to 60 s and KAM's lease term from 30 s to
+5 minutes (a renewal every 50 s). A database that publishes every minute
+makes about 320 data calls an hour (6,500 in 4.0.2 at 15 s), an idle one 3
+(240), and a domain 72 lease calls (720). KAM "Numbers" has the budgets, and
+the tests count the calls. The bucket format is unchanged.
+
+A host passes the term itself (`ttl_ms`) and sets its own deadline per lease
+call: keep that at `writer::CALL_MS` (10 s), not at a share of the term.
+With a term of 5 minutes, a restart on the same node starts at once only
+after a stop that expired the lease (an idle data lane at close). After a
+crash, or a stop with work still on the data lane, it waits out the term,
+like another node.
 
 One call changed for hosts that run maintenance themselves:
 `Maintenance::run` takes `&mut self`, and `Replica::maintenance_finish` takes
 the job back (`maintenance_finish(b, job, result)`). `Group` hosts change
 nothing. `Report` steps of the maintenance now name where the round was
-(`maintain-list`, `-audit`, `-merge`, `-prune`, `-generations`).
+(`maintain-list`, `-audit`, `-merge`, `-prune`, `-generations`) and, when a
+store call failed, the call, its key and what the store said
+(`step=maintain-generations:directories:<prefix>:<reason>`). A host that
+wraps the S3 store forwards `Store::detail` to keep that reason.
+
+Until lean v3.3.1 is tagged, `Cargo.toml` patches `leans3` to a local
+worktree (`max-keys` on every LIST page, `Client::list_first`). That section
+is temporary and marked so.
 
 4.0.2 prevented compaction from folding a previous writer's late commit
 into a new writer's history, preserved large pending increments across
@@ -324,7 +340,7 @@ namespace, under one writer lease. The group only reads the `Right` of the
 lease task. At rest (`Group::rest`, local work only) the owner takes the
 image and records the intent; the pump on the data lane (`lanes::Offload`)
 sends the data. A later rest moment acknowledges it. Each database has its
-own interval, publish backoff and maintenance backoff. `Group::phase` tells the host whether writes must
+own interval (60 s by default), publish backoff and maintenance backoff. `Group::phase` tells the host whether writes must
 wait (`Unconfirmed`) or the lease is lost.
 
 When the volume token matches at takeover, use `Group::open_local` directly

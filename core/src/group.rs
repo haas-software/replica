@@ -96,8 +96,10 @@ impl Config {
 }
 /// Wat een groep de host meldt (zijn log). Elke methode krijgt de database
 /// en de stap (`capture`, `publish`, `prepare`, en van het onderhoud
-/// `maintain`, `maintain-list`, `maintain-audit`, `maintain-merge`, `maintain-prune` of
-/// `maintain-generations`: waar de ronde was).
+/// `maintain`, `maintain-list`, `maintain-audit`, `maintain-merge`,
+/// `maintain-prune` of `maintain-generations`: waar de ronde was; mislukte
+/// daar een store-call, dan volgt `:call:sleutel:wat-de-store-zei`, zonder
+/// spaties, zie `owner::Maintenance::stage`).
 pub trait Report {
     /// De publicatie van `file` mislukte (de store antwoordde niet, of het
     /// schrijfrecht was er even niet) en gaat na `next_ms` opnieuw, met
@@ -142,12 +144,13 @@ struct Member<D> {
 /// heeft 2,5 s: wat dan nog onderweg is, blijft als intentie en in de dirty
 /// log staan voor de volgende eigenaar.
 pub const SETTLE_MS: u64 = 1_500;
-/// De langste backoff tussen twee pogingen van één database: een halve
-/// lease. Binnen één termijn komt er een herkansing, en bij de standaardlease
-/// (30 s) is dat het publicatie-interval: een store die niet antwoordt, kost
-/// niet meer pogingen dan een die het doet.
-fn backoff_ms(retries: u32, ttl_ms: u64) -> i64 {
-    let most = i64::try_from(ttl_ms / 2).unwrap_or(i64::MAX).max(1000);
+/// De langste backoff tussen twee pogingen van één database: het
+/// publicatie-interval (een store die niet antwoordt, kost niet meer
+/// pogingen dan een die het doet), en nooit meer dan een halve lease (binnen
+/// één termijn komt er een herkansing).
+fn backoff_ms(retries: u32, ttl_ms: u64, interval: u32) -> i64 {
+    let half = i64::try_from(ttl_ms / 2).unwrap_or(i64::MAX);
+    let most = half.min(i64::from(interval) * 1000).max(1000);
     let shift = retries.saturating_sub(1).min(16);
     (1000_i64 << shift).min(most)
 }
@@ -530,10 +533,11 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
     /// ([`Replica::maintenance_wait`]) en de publicaties gaan gewoon door.
     /// Gemeld met de stap waar de ronde was (`maintain-merge`, ...).
     fn maintained(&self, f: &mut Member<D>, round: Maintenance, ran: Result<Synced>) {
-        let step = round.stage();
+        let step = String::from(round.stage());
         let Err(e) = f.replica.maintenance_finish(&mut f.sync, round, ran) else {
             return;
         };
+        let step = step.as_str();
         if matches!(e, Error::Object(_) | Error::LeaseLost) {
             let next = f.replica.maintenance_wait().saturating_mul(1000);
             self.report
@@ -551,7 +555,7 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
             return;
         }
         f.retries = f.retries.saturating_add(1);
-        let next = backoff_ms(f.retries, self.config.ttl_ms);
+        let next = backoff_ms(f.retries, self.config.ttl_ms, self.config.interval);
         f.retry_at = at.saturating_add(next);
         self.report.retry(&f.name, step, e, f.retries, next);
     }

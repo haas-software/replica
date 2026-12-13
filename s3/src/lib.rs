@@ -33,6 +33,8 @@ pub const PART_BYTES: u64 = 4 << 20;
 pub const APP_STREAMS: usize = 4;
 /// Bytes van de rondes van de hele app samen: [`APP_STREAMS`] delen.
 pub const APP_STREAM_BYTES: u64 = APP_STREAMS as u64 * PART_BYTES;
+/// Sleutels in één LIST-pagina: wat `leans3` per verzoek vraagt (`max-keys`).
+const PAGE_KEYS: usize = 1000;
 /// Bits van de bytes in [`Gate::used`]; de stromen staan erboven.
 const BYTE_BITS: u32 = 48;
 const BYTE_MASK: u64 = (1 << BYTE_BITS) - 1;
@@ -149,6 +151,8 @@ pub struct S3<T, W> {
     poisoned: bool,
     /// Sleutel, ETag en eerste waarneming (ms) van een lease-ghost.
     ghost: Option<(String, String, u64)>,
+    /// Waarom de laatste data-call mislukte ([`Store::detail`]).
+    why: Option<String>,
 }
 impl<T: Transport, W: Suspend> S3<T, W> {
     /// `open` maakt één verbinding, bijvoorbeeld `leans3http::Http` over
@@ -177,6 +181,7 @@ impl<T: Transport, W: Suspend> S3<T, W> {
             wait,
             poisoned: false,
             ghost: None,
+            why: None,
         };
         out.ready()?;
         Ok(out)
@@ -213,6 +218,21 @@ impl<T: Transport, W: Suspend> S3<T, W> {
         }
         Ok(())
     }
+    /// De fout van `leans3` als [`StoreError`], met zijn tekst bewaard
+    /// voor [`Store::detail`]: de operatie en de reden.
+    fn fail(&mut self, e: leans3::Error) -> StoreError {
+        self.why = Some(alloc::format!("{e}"));
+        map(e)
+    }
+    /// Een antwoord dat de store zelf weigert (een grens, een sleutel buiten
+    /// de prefix), met de reden bewaard voor [`Store::detail`].
+    fn refuse(&mut self, error: StoreError, why: &str) -> StoreError {
+        self.why = Some(String::from(why));
+        error
+    }
+    /// De sleutels onder `prefix`, hoogstens `limit`. `complete`: alles, in
+    /// zoveel pagina's als nodig, of [`StoreError::Limit`]. Anders de eerste
+    /// batch: tot één pagina (1.000 sleutels) in precies één verzoek.
     fn objects(
         &mut self,
         prefix: &str,
@@ -224,19 +244,23 @@ impl<T: Transport, W: Suspend> S3<T, W> {
         if limit == 0 || limit > replica_core::manifest::MAX_COMMITS {
             return Err(StoreError::Limit);
         }
-        let (keys, truncated) =
-            match self
-                .wait
+        let listed = if complete || limit > PAGE_KEYS {
+            self.wait
                 .wait(self.client.list(&mut self.transport, prefix, limit))
-            {
-                Ok(result) => result.map_err(map)?,
-                Err(_) => {
-                    self.poisoned = true;
-                    return Err(StoreError::Cancelled);
-                }
-            };
+        } else {
+            self.wait
+                .wait(self.client.list_first(&mut self.transport, prefix, limit))
+        };
+        let (keys, truncated) = match listed {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => return Err(self.fail(e)),
+            Err(_) => {
+                self.poisoned = true;
+                return Err(StoreError::Cancelled);
+            }
+        };
         if complete && truncated {
-            return Err(StoreError::Limit);
+            return Err(self.refuse(StoreError::Limit, "LIST: more keys than the limit"));
         }
         let mut out = Vec::new();
         out.try_reserve_exact(keys.len())
@@ -244,7 +268,7 @@ impl<T: Transport, W: Suspend> S3<T, W> {
         for key in keys {
             // De XML-parser begrenst de sleutellengte; hier bewaken we de namespace.
             if !key.starts_with(prefix) {
-                return Err(StoreError::Transport);
+                return Err(self.refuse(StoreError::Transport, "LIST: a key outside the prefix"));
             }
             out.push(Object { key, size: None });
         }
@@ -308,13 +332,11 @@ impl<T: Transport, W: Suspend> S3<T, W> {
                 self.poisoned = true;
                 Err(StoreError::Cancelled)
             }
-            Ok(result) => {
-                if sink.limited {
-                    return Err(StoreError::Limit);
-                }
-                result.map_err(map)?;
-                Ok(sink.bytes)
+            Ok(_) if sink.limited => {
+                Err(self.refuse(StoreError::Limit, "GET: the body exceeds its limit"))
             }
+            Ok(Err(e)) => Err(self.fail(e)),
+            Ok(Ok(_)) => Ok(sink.bytes),
         }
     }
     /// Eén GET per sleutel tegelijk, over de vaste en de extra verbindingen
@@ -340,7 +362,8 @@ impl<T: Transport, W: Suspend> S3<T, W> {
             .zip(keys)
             .map(|((transport, sink), &(key, _))| (transport, key, sink));
         let replies = match self.wait.wait(self.client.get_to_all(gets)) {
-            Ok(replies) => replies.map_err(map)?,
+            Ok(Ok(replies)) => replies,
+            Ok(Err(e)) => return Err(self.fail(e)),
             Err(_) => {
                 self.poisoned = true;
                 return Err(StoreError::Cancelled);
@@ -351,9 +374,11 @@ impl<T: Transport, W: Suspend> S3<T, W> {
             .map_err(|_| StoreError::Limit)?;
         for (sink, reply) in sinks.into_iter().zip(replies) {
             out.push(match reply {
-                _ if sink.limited => Err(StoreError::Limit),
+                _ if sink.limited => {
+                    Err(self.refuse(StoreError::Limit, "GET: the body exceeds its limit"))
+                }
                 Ok(_) => Ok(sink.bytes),
-                Err(e) => Err(map(e)),
+                Err(e) => Err(self.fail(e)),
             });
         }
         Ok(out)
@@ -601,12 +626,16 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
                         || !key.ends_with('/')
                         || key[prefix.len()..key.len() - 1].contains('/')
                 }) {
-                    return Err(StoreError::Transport);
+                    let why = "LIST with delimiter: a prefix that is not a direct child";
+                    return Err(self.refuse(StoreError::Transport, why));
                 }
                 Ok(keys)
             }
-            Ok(Ok((_, true))) => Err(StoreError::Limit),
-            Ok(Err(e)) => Err(map(e)),
+            Ok(Ok((_, true))) => {
+                let why = "LIST with delimiter: more child prefixes than the limit";
+                Err(self.refuse(StoreError::Limit, why))
+            }
+            Ok(Err(e)) => Err(self.fail(e)),
             Err(_) => {
                 self.poisoned = true;
                 Err(StoreError::Cancelled)
@@ -627,7 +656,8 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
             s3.wait
                 .wait(s3.client.put(&mut s3.transport, key, bytes, &options))
         }) {
-            Ok(result) => result.map(|_| ()).map_err(map),
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(self.fail(e)),
             Err(_) => {
                 self.poisoned = true;
                 Err(StoreError::Cancelled)
@@ -652,7 +682,7 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
         }) {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(leans3::Error::PreconditionFailed)) => Err(StoreError::Exists),
-            Ok(Err(e)) => Err(map(e)),
+            Ok(Err(e)) => Err(self.fail(e)),
             Err(_) => {
                 self.poisoned = true;
                 Err(StoreError::Cancelled)
@@ -708,6 +738,12 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
     fn rest(&mut self) {
         S3::rest(self);
     }
+    /// De tekst van `leans3` bij de laatste mislukte data-call (de operatie
+    /// en de reden, bijvoorbeeld welke controle van een LIST-pagina), of
+    /// waarom deze store het antwoord zelf weigerde.
+    fn detail(&mut self) -> Option<String> {
+        self.why.take()
+    }
     fn get(&mut self, key: &str, limit: usize) -> Result<Vec<u8>, StoreError> {
         self.rest();
         self.fetch(key, limit)
@@ -721,7 +757,7 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
                 .wait(s3.client.delete(&mut s3.transport, key, &options))
         }) {
             Ok(Ok(())) | Ok(Err(leans3::Error::NotFound)) => Ok(()),
-            Ok(Err(e)) => Err(map(e)),
+            Ok(Err(e)) => Err(self.fail(e)),
             Err(_) => {
                 self.poisoned = true;
                 Err(StoreError::Cancelled)

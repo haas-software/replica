@@ -17,13 +17,17 @@ fn at(n: i64) -> Time {
     Time::unix(1_790_765_296 + n, 0).unwrap()
 }
 fn config() -> Config {
-    Config::new(
+    let mut config = Config::new(
         "replica/test",
         &"1".repeat(64),
         Name::new("db").unwrap(),
         65536,
     )
-    .unwrap()
+    .unwrap();
+    // The steps of these tests are a quarter of a minute apart.
+    assert_eq!(config.interval, 60, "the default: KAM, publish interval");
+    config.interval = 15;
+    config
 }
 #[test]
 fn full_owner_lifecycle_with_sql_unknown_puts_external_write_and_archive_repair() {

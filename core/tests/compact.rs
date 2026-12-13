@@ -79,7 +79,8 @@ fn merged_segment_matches_fixture_and_retains_truncation_history() {
         at(10),
         window(),
         &[&m2, &m3],
-        &mut Open(0),
+        0,
+        &mut |_| Ok(()),
     )
     .unwrap();
     assert_eq!(merged.min_size, 512);
@@ -99,7 +100,8 @@ fn merged_segment_matches_fixture_and_retains_truncation_history() {
             at(9),
             window(),
             &[&m2, &m3],
-            &mut Open(0)
+            0,
+            &mut |_| Ok(())
         ),
         Err(replica_core::Error::State)
     ));
@@ -123,7 +125,8 @@ fn a_compressed_input_makes_a_compressed_merge_with_the_same_pages() {
         at(10),
         window(),
         &[&m2, &m3],
-        &mut Open(0),
+        0,
+        &mut |_| Ok(()),
     )
     .unwrap();
     let out = &store.data[&merged.parts[0].key];
@@ -157,7 +160,8 @@ fn parallel_downloads_merge_to_the_same_segment() {
         at(10),
         window(),
         &[&m2, &m3],
-        &mut Open(0),
+        0,
+        &mut |_| Ok(()),
     )
     .unwrap();
     assert_eq!(
@@ -198,7 +202,8 @@ fn large_inputs_are_read_twice_and_merge_to_the_same_pages() {
         at(10),
         window(),
         &[&inputs[0], &inputs[1]],
-        &mut Open(0),
+        0,
+        &mut |_| Ok(()),
     )
     .unwrap();
     assert_eq!(store.rounds.len(), 2);
@@ -224,7 +229,8 @@ fn gap_or_unpublished_replacement_never_removes_raw_history() {
             at(10),
             window(),
             &[&m2, &m3],
-            &mut Open(0)
+            0,
+            &mut |_| Ok(())
         )
         .is_err()
     );
@@ -242,7 +248,8 @@ fn gap_or_unpublished_replacement_never_removes_raw_history() {
             at(10),
             window(),
             &[&m2, &m3],
-            &mut Open(0)
+            0,
+            &mut |_| Ok(())
         )
         .is_err()
     );
@@ -327,7 +334,8 @@ fn pruning_accepts_large_old_and_replacement_manifests() {
             at(600),
             minute(),
             &[&old, &m3],
-            &mut Open(0),
+            0,
+            &mut |_| Ok(()),
         )
         .unwrap();
         let prefix = replication::generation_prefix(NS, GENERATION).unwrap();

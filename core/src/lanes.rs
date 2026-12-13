@@ -160,6 +160,9 @@ impl Store for DynStore<'_> {
     fn rest(&mut self) {
         self.0.rest();
     }
+    fn detail(&mut self) -> Option<String> {
+        self.0.detail()
+    }
     fn delete(&mut self, key: &str) -> core::result::Result<(), StoreError> {
         self.0.delete(key)
     }

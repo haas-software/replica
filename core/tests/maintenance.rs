@@ -135,6 +135,9 @@ fn fixture() -> (Fs, Bucket) {
     (Fs::default(), bucket)
 }
 fn task(schedule: &Schedule, sequence: u64, now: Time) -> Task<'_> {
+    kept(schedule, sequence, now, 28 * 86400)
+}
+fn kept(schedule: &Schedule, sequence: u64, now: Time, retention: u64) -> Task<'_> {
     Task {
         namespace: NS,
         sequence,
@@ -145,8 +148,31 @@ fn task(schedule: &Schedule, sequence: u64, now: Time) -> Task<'_> {
             pages: 100,
             segment_bytes: 65536,
         },
-        retention: 28 * 86400,
+        retention,
     }
+}
+/// De ronde langs de generaties van een eigenaar die verder niets te doen
+/// heeft: zijn generatie `keep` is alleen haar snapshot. Geeft het aantal
+/// verwijderde objecten.
+fn generations<F: maintenance::Fence<Fs, Bucket>>(
+    bucket: &mut Bucket,
+    keep: &str,
+    now: Time,
+    retention: u64,
+    fence: &mut F,
+) -> Result<usize, Error> {
+    if keep == GEN {
+        manifest(bucket, 1, at(0), 512, &[(1, &[1; 512])]);
+    }
+    let schedule = schedule();
+    Known::new(keep)?
+        .round(
+            &mut Fs::default(),
+            bucket,
+            &kept(&schedule, 1, now, retention),
+            fence,
+        )
+        .map(|(_, expired)| expired)
 }
 fn restored(bucket: &mut Bucket) -> Vec<u8> {
     let prefix = replication::generation_prefix(NS, GEN).unwrap();
@@ -369,34 +395,14 @@ fn generation_gc_never_deletes_dependencies_after_failed_metadata_delete() {
         let keep = old_objects(&mut bucket, GEN, true);
         let old = old_objects(&mut bucket, "20260801T000000Z-old", true);
         bucket.fail_delete = Some(fail);
-        assert!(
-            maintenance::generations(
-                &mut Fs::default(),
-                &mut bucket,
-                NS,
-                GEN,
-                at(0),
-                86400,
-                &mut Open(0)
-            )
-            .is_err()
-        );
+        assert!(generations(&mut bucket, GEN, at(0), 86400, &mut Open(0)).is_err());
         assert!(keep.iter().all(|k| bucket.data.contains_key(k)));
         for key in old.iter().skip(fail - 1) {
             assert!(bucket.data.contains_key(key));
         }
         assert_eq!(bucket.deleted, old[..fail]);
         bucket.fail_delete = None;
-        maintenance::generations(
-            &mut Fs::default(),
-            &mut bucket,
-            NS,
-            GEN,
-            at(0),
-            86400,
-            &mut Open(0),
-        )
-        .unwrap();
+        generations(&mut bucket, GEN, at(0), 86400, &mut Open(0)).unwrap();
         assert!(old.iter().all(|k| !bucket.data.contains_key(k)));
     }
 }
@@ -418,26 +424,15 @@ fn gc_preserves_current_unknown_recent_and_complete_within_retention() {
     keep.push(unknown);
     let abandoned = old_objects(&mut bucket, "20260928T000000Z-abandoned", false);
     assert_eq!(
-        maintenance::generations(
-            &mut Fs::default(),
-            &mut bucket,
-            NS,
-            GEN,
-            at(0),
-            30 * 86400,
-            &mut Open(0)
-        )
-        .unwrap(),
+        generations(&mut bucket, GEN, at(0), 30 * 86400, &mut Open(0)).unwrap(),
         2
     );
     assert!(abandoned.iter().all(|k| !bucket.data.contains_key(k)));
     assert!(keep.iter().all(|k| bucket.data.contains_key(k)));
     let count = bucket.deleted.len();
     assert!(matches!(
-        maintenance::generations(
-            &mut Fs::default(),
+        generations(
             &mut bucket,
-            NS,
             "20260928T000000Z-complete",
             at(0),
             1,
@@ -473,15 +468,7 @@ fn interrupted_generation_batches_finish_metadata_before_deleting_data() {
             let mut failed = false;
             let mut done = false;
             for _ in 0..16 {
-                let result = maintenance::generations(
-                    &mut Fs::default(),
-                    &mut bucket,
-                    NS,
-                    GEN,
-                    at(0),
-                    86400,
-                    &mut Open(0),
-                );
+                let result = generations(&mut bucket, GEN, at(0), 86400, &mut Open(0));
                 assert!(keep.iter().all(|key| bucket.data.contains_key(key)));
                 if bucket
                     .data
@@ -656,5 +643,351 @@ fn a_generation_listing_that_fails_holds_nothing_up() {
                 &mut Open(0)
             )
             .is_err()
+    );
+}
+/// Review van 4.0.3 (13-12-2026): een late PUT van de vorige houder die landt
+/// terwijl een achterstand wegloopt, kwam via een latere listing bij wat de
+/// eigenaar kende en zo in een venster: een herstel gaf dan zijn pagina. De
+/// eigenaar neemt van een latere listing niets boven de sequence die hij bij
+/// zijn eerste listing bevestigd had.
+#[test]
+fn a_late_put_during_a_backlog_enters_no_window() {
+    let schedule = Schedule::defaults().unwrap();
+    let n = 1500u64;
+    let (mut fs, mut bucket, _) = backlog(n);
+    let sequence = n + 1;
+    let last = 15 * n as i64;
+    let mut now = at(last + 3600);
+    let mut known = Known::new(GEN).unwrap();
+    known
+        .round(
+            &mut fs,
+            &mut bucket,
+            &task(&schedule, sequence, now),
+            &mut Open(0),
+        )
+        .unwrap();
+    // The previous holder's PUT lands after the first listing.
+    let late = manifest(
+        &mut bucket,
+        sequence + 1,
+        at(last + 5),
+        1536,
+        &[(1, &[66; 512])],
+    );
+    let prefix = replication::generation_prefix(NS, GEN).unwrap();
+    let key = replication::raw_key(&prefix, sequence + 1, late.at).unwrap();
+    let mut rounds = 0;
+    while raws(&bucket) > 1 || rounds < 200 {
+        now = Time::unix(now.seconds() + 60, 0).unwrap();
+        known
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, sequence, now),
+                &mut Open(0),
+            )
+            .unwrap_or_else(|e| panic!("round {rounds}: {e:?} at {}", known.failed()));
+        rounds += 1;
+        assert!(rounds < 2000);
+    }
+    let layout = object::layout(&mut bucket, &prefix).unwrap();
+    let above: Vec<(u32, u64, u64)> = layout
+        .commits()
+        .iter()
+        .filter(|m| m.level > 0 && m.sequence > sequence)
+        .map(|m| (m.level, m.first, m.sequence))
+        .collect();
+    assert!(above.is_empty(), "a window holds the stray: {above:?}");
+    assert!(bucket.data.contains_key(&key) && bucket.deleted.iter().all(|k| *k != key));
+    // The holder now publishes its own commit on that sequence: a restore
+    // gives its page, not the stray's.
+    manifest(
+        &mut bucket,
+        sequence + 1,
+        at(last + 7200),
+        1536,
+        &[(1, &[77; 512])],
+    );
+    assert_eq!(restored(&mut bucket)[0], 77);
+}
+/// Een store die de listing van één verlopen generatie weigert.
+struct FailList(Bucket, String);
+impl object::Store for FailList {
+    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.0.put(key, bytes)
+    }
+    fn put_new(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.0.put_new(key, bytes)
+    }
+    fn get(&mut self, key: &str, limit: usize) -> Result<Vec<u8>, object::StoreError> {
+        self.0.get(key, limit)
+    }
+    fn delete(&mut self, key: &str) -> Result<(), object::StoreError> {
+        self.0.delete(key)
+    }
+    fn list(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<object::Object>, object::StoreError> {
+        self.0.list(prefix, limit)
+    }
+    fn directories(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, object::StoreError> {
+        self.0.directories(prefix, limit)
+    }
+    fn list_batch(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<object::Object>, object::StoreError> {
+        if prefix.contains(&self.1) && !prefix.ends_with("snapshot") {
+            self.0.calls += 1;
+            return Err(object::StoreError::Limit);
+        }
+        self.0.list_batch(prefix, limit)
+    }
+    fn detail(&mut self) -> Option<String> {
+        Some("LIST: page too large".into())
+    }
+}
+/// Review van 4.0.3 (13-12-2026): een opruiming die mislukte nadat zij een
+/// generatie voorbij was, onthield waar zij was en ging daarom elke ronde
+/// opnieuw. Nu is het echt eens per dag, van voren af aan, en de logregel
+/// zegt welke call op welke sleutel mislukte en wat de store zei.
+#[test]
+fn a_sweep_that_fails_past_a_generation_is_retried_the_next_day() {
+    let schedule = schedule();
+    let (mut fs, mut bucket) = fixture();
+    old_objects(&mut bucket, "20260920T120000Z-aaaaaa", true);
+    old_objects(&mut bucket, "20260925T120000Z-bbbbbb", false);
+    let mut store = FailList(bucket, "20260925T120000Z-bbbbbb".into());
+    let mut known = Known::new(GEN).unwrap();
+    assert_eq!(
+        known.round(
+            &mut fs,
+            &mut store,
+            &task(&schedule, 5, at(600)),
+            &mut Open(0)
+        ),
+        Err(Error::Object(object::StoreError::Limit))
+    );
+    assert_eq!(
+        known.failed(),
+        "maintain-generations:list_batch:replica/test/generations/20260925T120000Z-bbbbbb/L:LIST:_page_too_large"
+    );
+    for minute in 1..=30 {
+        let now = at(600 + 60 * minute);
+        known
+            .round(&mut fs, &mut store, &task(&schedule, 5, now), &mut Open(0))
+            .unwrap_or_else(|e| panic!("minute {minute}: {e:?} at {}", known.failed()));
+    }
+    assert!(!known.wants(&schedule, at(600 + 86_000)).unwrap() || known.failed() == "maintain");
+    assert!(
+        known
+            .round(
+                &mut fs,
+                &mut store,
+                &task(&schedule, 5, at(600 + 86_400)),
+                &mut Open(0)
+            )
+            .is_err()
+    );
+}
+/// Een raw-commit met eigen deel, token en naam, voor twee op één sequence.
+fn stamped(bucket: &mut Bucket, seq: u64, t: Time, lease: u64, name: &str, byte: u8) -> String {
+    let prefix = replication::generation_prefix(NS, GEN).unwrap();
+    let bytes = segment::encode(512, 1536, &[(3, &[byte; 512])]).unwrap();
+    let part = Part {
+        key: format!("{prefix}data/{name}{seq}"),
+        size: bytes.len() as u64,
+        hash: leancrypto::sha256::Sha256::digest(&bytes),
+    };
+    bucket.data.insert(part.key.clone(), bytes);
+    let m = Manifest {
+        min_size: 1536,
+        first: seq,
+        sequence: seq,
+        at: t,
+        level: 0,
+        start: Time::ZERO,
+        end: Time::ZERO,
+        parts: vec![part],
+        lease,
+    };
+    let key = replication::raw_key(&prefix, seq, t).unwrap();
+    bucket.data.insert(key.clone(), m.encode(&prefix).unwrap());
+    key
+}
+/// Review van 4.0.3 (13-12-2026): de verliezer van twee raw-commits op één
+/// sequence (een late PUT van de vorige houder) die zijn winnaar overleeft.
+/// Een nieuw leven ziet hem alleen staan, in de tijd in een ander venster dan
+/// dat van zijn sequence. Hij wordt geen venster, hij houdt de rondes niet
+/// aan de gang, en hij verdwijnt als er een venster is dat zijn sequence dekt.
+#[test]
+fn a_twin_that_outlives_its_winner_becomes_no_window() {
+    for (text, pruned) in [("1m:1m,2m:2m", false), ("1m:1h", true)] {
+        let schedule = Schedule::parse(text).unwrap();
+        let (mut fs, mut bucket) = fixture();
+        let prefix = replication::generation_prefix(NS, GEN).unwrap();
+        // The owner's third commit (token 2) and the previous holder's late
+        // one on the same sequence, forty seconds later on its clock.
+        let third = replication::raw_key(&prefix, 3, at(60)).unwrap();
+        bucket.data.remove(&third).unwrap();
+        stamped(&mut bucket, 3, at(60), 2, "own", 7);
+        let loser = stamped(&mut bucket, 3, at(100), 1, "late", 99);
+        let mut known = Known::new(GEN).unwrap();
+        known
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, 5, at(600)),
+                &mut Open(0),
+            )
+            .unwrap();
+        assert_restore(&mut bucket);
+        let windows = |b: &Bucket| b.data.keys().filter(|k| k.ends_with("/complete")).count();
+        let before = windows(&bucket);
+        assert!(
+            bucket.data.contains_key(&loser),
+            "left as waste by its life"
+        );
+        // A new life: the loser stands alone.
+        let mut known = Known::new(GEN).unwrap();
+        for now in [660, 720, 780, 4400, 4460] {
+            known
+                .round(
+                    &mut fs,
+                    &mut bucket,
+                    &task(&schedule, 5, at(now)),
+                    &mut Open(0),
+                )
+                .unwrap_or_else(|e| panic!("{text} at {now}: {e:?} {}", known.failed()));
+            assert_eq!(windows(&bucket), before, "{text} at {now}");
+            assert_restore(&mut bucket);
+        }
+        assert_eq!(!bucket.data.contains_key(&loser), pruned, "{text}");
+        assert!(!known.wants(&schedule, at(4520)).unwrap(), "{text}");
+    }
+}
+/// Review van 4.0.3 (13-12-2026): een `current` die naar een andere generatie
+/// wijst zonder bewijs dat hij terug mag, is de fout van één ronde per uur.
+/// Het samenvoegen en uitdunnen gaan door; alleen de generaties blijven staan.
+#[test]
+fn an_unproven_current_holds_no_merge_or_prune_up() {
+    let schedule = schedule();
+    let (mut fs, mut bucket) = fixture();
+    let other = "20260929T120000Z-other";
+    let old = old_objects(&mut bucket, "20260801T000000Z-old", true);
+    bucket
+        .data
+        .insert(format!("{NS}/current"), other.as_bytes().to_vec());
+    let mut known = Known::new(GEN).unwrap();
+    assert_eq!(
+        known.round(
+            &mut fs,
+            &mut bucket,
+            &task(&schedule, 5, at(600)),
+            &mut Open(9)
+        ),
+        Err(Error::State)
+    );
+    assert_eq!(known.failed(), "maintain-audit");
+    let prefix = replication::generation_prefix(NS, GEN).unwrap();
+    let layout = object::layout(&mut bucket, &prefix).unwrap();
+    assert_eq!((layout.commits().len(), layout.commits()[0].level), (1, 2));
+    assert!(old.iter().all(|k| bucket.data.contains_key(k)));
+    assert_eq!(bucket.data[&format!("{NS}/current")], other.as_bytes());
+    // Within the hour: nothing to do and no error. After it: once more.
+    assert!(!known.wants(&schedule, at(660)).unwrap());
+    assert_eq!(
+        known.round(
+            &mut fs,
+            &mut bucket,
+            &task(&schedule, 5, at(4200)),
+            &mut Open(9)
+        ),
+        Err(Error::State)
+    );
+}
+/// Een store die de listing van het tipblok een paar keer weigert, en
+/// onthoudt om hoeveel sleutels een listing hoogstens vroeg.
+struct Refusing {
+    bucket: Bucket,
+    left: usize,
+    most: usize,
+}
+impl object::Store for Refusing {
+    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.bucket.put(key, bytes)
+    }
+    fn put_new(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.bucket.put_new(key, bytes)
+    }
+    fn get(&mut self, key: &str, limit: usize) -> Result<Vec<u8>, object::StoreError> {
+        self.bucket.get(key, limit)
+    }
+    fn delete(&mut self, key: &str) -> Result<(), object::StoreError> {
+        self.bucket.delete(key)
+    }
+    fn list(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<object::Object>, object::StoreError> {
+        self.bucket.list(prefix, limit)
+    }
+    fn list_batch(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<object::Object>, object::StoreError> {
+        self.most = self.most.max(limit);
+        if prefix.contains("/L0/0") && self.left > 0 {
+            self.left -= 1;
+            return Err(object::StoreError::Transport);
+        }
+        self.bucket.list_batch(prefix, limit)
+    }
+}
+/// Review van 4.0.3 (13-12-2026): een eerste listing die opnieuw moet, vroeg
+/// elke keer om het dubbele aantal sleutels, tot 65.536 na zeven fouten.
+#[test]
+fn a_first_listing_that_is_retried_asks_no_more_keys() {
+    let schedule = Schedule::defaults().unwrap();
+    let (mut fs, bucket, _) = backlog(1500);
+    let mut store = Refusing {
+        bucket,
+        left: 8,
+        most: 0,
+    };
+    let mut known = Known::new(GEN).unwrap();
+    let now = at(15 * 1500 + 3600);
+    for _ in 0..8 {
+        assert_eq!(
+            known.round(
+                &mut fs,
+                &mut store,
+                &task(&schedule, 1501, now),
+                &mut Open(0)
+            ),
+            Err(Error::Object(object::StoreError::Transport))
+        );
+    }
+    known
+        .round(
+            &mut fs,
+            &mut store,
+            &task(&schedule, 1501, now),
+            &mut Open(0),
+        )
+        .unwrap();
+    assert_eq!(
+        store.most, 2000,
+        "a page of keys, two for the block of the tip"
     );
 }

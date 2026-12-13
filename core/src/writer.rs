@@ -389,9 +389,15 @@ impl Lease {
         }
     }
 }
-/// Hoe lang de leasetaak wacht na een vernieuwing die de store niet
-/// bevestigde (ms), in plaats van de volgende tik van [`Lease::every_ms`].
+/// Hoe lang de leasetaak wacht na de eerste vernieuwing die de store niet
+/// bevestigde (ms), in plaats van de volgende tik van [`Lease::every_ms`];
+/// elke volgende het dubbele, hoogstens die tik.
 pub const RETRY_MS: u64 = 1_000;
+/// Hoe lang één call op de lease (lezen, vernieuwen, laten verlopen) van de
+/// host hoogstens mag duren, verbinding en TLS inbegrepen (ms). Vast, los van
+/// de termijn: een call die hangt, kost dan één herkansing en nooit de
+/// lease, ook bij een termijn van minuten.
+pub const CALL_MS: u64 = 10_000;
 /// Het bestand met het lokale token van een volume (naast de databases):
 /// `<generatie> <achtervoegsel van de eigenaar>`.
 const TOKEN: &str = "replica-token";

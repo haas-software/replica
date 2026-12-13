@@ -3,7 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
-    Error, maintenance,
+    Error,
+    maintenance::{Budget, Known, Schedule, Task},
     manifest::Manifest,
     object::{self, Store},
     time::Time,
@@ -56,34 +57,42 @@ fn current_set_late_by_an_older_writer_is_put_back() {
     bucket
         .data
         .insert(format!("{NS}/current"), ZOMBIE.as_bytes().to_vec());
+    // De houder heeft zijn eigen generatie, met haar snapshot.
+    let keep = format!("{NS}/generations/{KEEP}/");
+    let mut own = Manifest::decode(MAN, PREFIX).unwrap();
+    own.parts[0].key = format!("{keep}data/one");
+    (own.first, own.sequence, own.level, own.lease) = (1, 1, 0, 2);
+    bucket
+        .data
+        .insert(format!("{keep}snapshot"), own.encode(&keep).unwrap());
     let current = |b: &mut Bucket| b.get(&format!("{NS}/current"), 255).unwrap();
+    let schedule = Schedule::defaults().unwrap();
+    // Eén onderhoudsronde van een eigenaar met dit token: de controle van current.
+    let round = |bucket: &mut Bucket, token: u64| {
+        let task = Task {
+            namespace: NS,
+            sequence: 1,
+            sealed_at: now,
+            schedule: &schedule,
+            now,
+            budget: Budget {
+                pages: 100,
+                segment_bytes: 65536,
+            },
+            retention: 86400,
+        };
+        Known::new(KEEP)
+            .unwrap()
+            .round(&mut Fs::default(), bucket, &task, &mut Open(token))
+            .map(|_| ())
+    };
     // Zelfde of lager token: niet bewezen, niets aangeraakt.
     for token in [0, 1] {
-        assert_eq!(
-            maintenance::generations(
-                &mut Fs::default(),
-                &mut bucket,
-                NS,
-                KEEP,
-                now,
-                86400,
-                &mut Open(token)
-            ),
-            Err(Error::State)
-        );
+        assert_eq!(round(&mut bucket, token), Err(Error::State));
         assert_eq!(current(&mut bucket), ZOMBIE.as_bytes());
     }
     // De houder (token 2) zet hem terug; de jonge zombiegeneratie blijft staan.
-    maintenance::generations(
-        &mut Fs::default(),
-        &mut bucket,
-        NS,
-        KEEP,
-        now,
-        86400,
-        &mut Open(2),
-    )
-    .unwrap();
+    round(&mut bucket, 2).unwrap();
     assert_eq!(current(&mut bucket), KEEP.as_bytes());
     assert!(bucket.data.contains_key(&format!("{prefix}snapshot")));
 }

@@ -154,9 +154,10 @@ impl Lanes {
     /// ([`Lanes::keep`]) en vernieuwt hem elke zesde termijn met de lease van
     /// `side`, tot zijn recht weg is. Een vernieuwing die de store niet
     /// bevestigde, gaat na [`RETRY_MS`] opnieuw zolang het schrijfrecht nog
-    /// geldt (daar redt een snelle herkansing de writes); is de deadline
-    /// voorbij, dan op de gewone tik: een store die niet antwoordt, kost dan
-    /// niet meer calls dan een die het doet (`failed` krijgt de sleutel,
+    /// geldt (daar redt een snelle herkansing de writes), elke keer na het
+    /// dubbele en hoogstens na een tik; is de deadline voorbij, dan op de
+    /// gewone tik: een store die niet antwoordt, kost dan niet meer calls
+    /// dan een die het doet (`failed` krijgt de sleutel,
     /// voor de ene logregel per storing van de host). Is het recht ingetrokken en de
     /// databaan leeg, dan schrijft zij de lease nog één keer, verlopen
     /// ([`Lease::expire`]); anders loopt hij af ([`Lanes::revoked`]).
@@ -174,8 +175,10 @@ impl Lanes {
     ) {
         let mut kept: Option<(String, Lease)> = None;
         let mut wait = 0;
-        // De store bevestigde de vorige vernieuwing niet: de storing is gemeld.
+        // De store bevestigde de vorige vernieuwing niet: de storing is
+        // gemeld, en zo lang wacht de volgende herkansing.
         let mut failing = false;
+        let mut retry = RETRY_MS;
         loop {
             self.lease.revoked.set(false);
             let now = || {
@@ -229,6 +232,7 @@ impl Lanes {
             });
             if lease.right().is_lost() || lease.confirmed() != was {
                 failing = false;
+                retry = RETRY_MS;
                 continue;
             }
             // Eén regel per storing, niet per poging.
@@ -237,7 +241,8 @@ impl Lanes {
             }
             failing = true;
             if lease.right().allows(mono) {
-                wait = RETRY_MS;
+                wait = retry.min(wait);
+                retry = retry.saturating_mul(2);
             }
         }
     }

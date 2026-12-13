@@ -84,7 +84,7 @@ pub struct Config {
     /// Segmenten gecomprimeerd (`SPINSEG2`) in de objectopslag; standaard uit,
     /// zodat ook een lezer zonder `SPINSEG2` ze kan lezen. Lezen kan altijd beide.
     pub compress: bool,
-    /// Synchronisatie-interval in hele seconden, standaard 15.
+    /// Synchronisatie-interval in hele seconden, standaard 60.
     pub interval: u32,
     /// Generatieleeftijd in seconden, standaard één week.
     pub generation: u64,
@@ -105,7 +105,7 @@ impl Config {
             pages,
             segment_bytes: 4 << 20,
             compress: false,
-            interval: 15,
+            interval: 60,
             generation: 7 * 86400,
             retention: 28 * 86400,
             schedule: Schedule::defaults()?,
@@ -279,10 +279,11 @@ impl Maintenance {
             expired_objects,
         })
     }
-    /// De stap waar de ronde was (`maintain-list`, `maintain-audit`, `maintain-merge`,
-    /// `maintain-prune`, `maintain-generations`), voor de logregel van een fout.
-    pub fn stage(&self) -> &'static str {
-        self.known.stage()
+    /// Waar de ronde mislukte, voor de logregel: de stap (`maintain-list`,
+    /// `-audit`, `-merge`, `-prune`, `-generations`) en, als een store-call
+    /// mislukte, `:call:sleutel:wat-de-store-zei`, zonder spaties.
+    pub fn stage(&self) -> &str {
+        self.known.failed()
     }
 }
 /// Seconden tussen twee onderhoudsrondes van één database. Na een mislukte

@@ -9,7 +9,7 @@ source = "git+https://github.com/hop-os/HopOS.git?tag=v3.3.2#668e1ad3e5a4981145a
 dependencies = [
  "bounded",
  "dev",
- "leancrypto",
+ "leancrypto 3.3.0",
 ]
 
 [[package]]
@@ -66,6 +66,10 @@ version = "3.3.0"
 source = "git+https://github.com/haas-software/lean.git?tag=v3.3.0#42c384a4b1bdf54a77727c069c14c20962e17629"
 
 [[package]]
+name = "leancrypto"
+version = "3.3.1"
+
+[[package]]
 name = "leanhttp"
 version = "3.3.0"
 source = "git+https://github.com/haas-software/lean.git?tag=v3.3.0#42c384a4b1bdf54a77727c069c14c20962e17629"
@@ -86,10 +90,9 @@ source = "git+https://github.com/haas-software/lean.git?tag=v3.3.0#42c384a4b1bdf
 
 [[package]]
 name = "leans3"
-version = "3.3.0"
-source = "git+https://github.com/haas-software/lean.git?tag=v3.3.0#42c384a4b1bdf54a77727c069c14c20962e17629"
+version = "3.3.1"
 dependencies = [
- "leancrypto",
+ "leancrypto 3.3.1",
 ]
 
 [[package]]
@@ -106,7 +109,7 @@ name = "leantls"
 version = "3.3.0"
 source = "git+https://github.com/haas-software/lean.git?tag=v3.3.0#42c384a4b1bdf54a77727c069c14c20962e17629"
 dependencies = [
- "leancrypto",
+ "leancrypto 3.3.0",
 ]
 
 [[package]]
@@ -122,7 +125,7 @@ name = "replica-core"
 version = "4.0.3"
 dependencies = [
  "discovery",
- "leancrypto",
+ "leancrypto 3.3.0",
  "replica-core",
  "replica-sqlite",
  "types",

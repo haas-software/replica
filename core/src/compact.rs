@@ -1,7 +1,6 @@
 //! Gehele, aaneengesloten vensters samenvoegen; krimpgeschiedenis blijft behouden.
 use crate::{
     Error, Result, hash,
-    maintenance::Fence,
     manifest::{MAX_PARTS, Manifest, Part},
     marker,
     object::{self, Store},
@@ -33,12 +32,12 @@ pub struct Window {
 /// tweede ze niet opnieuw uit de store: een gewoon venster kost zo één GET
 /// per deel.
 ///
-/// `fence` ([`Fence::write`]) loopt vóór elke PUT (segmenten en het venster);
-/// een fout (in de eigenaar [`Error::LeaseLost`]) stopt de compactie daar.
-/// Het venster krijgt zijn token ([`Fence::token`]).
+/// `check` (het schrijfrecht van de eigenaar) loopt vóór elke PUT (segmenten
+/// en het venster); een fout (in de eigenaar [`Error::LeaseLost`]) stopt de
+/// compactie daar. Het venster krijgt het fencing-token `token`.
 /// Het venster moet binnen de al duurzaam vastgelegde `sealed_at` vallen.
 #[allow(clippy::too_many_arguments)]
-pub fn merge_sealed<B: Storage, S: Store, F: Fence<B, S>>(
+pub fn merge_sealed<B: Storage, S: Store>(
     b: &mut B,
     store: &mut S,
     namespace: &str,
@@ -46,7 +45,8 @@ pub fn merge_sealed<B: Storage, S: Store, F: Fence<B, S>>(
     sealed_at: Time,
     window: Window,
     inputs: &[&Manifest],
-    fence: &mut F,
+    token: u64,
+    check: &mut dyn FnMut(&mut B) -> Result,
 ) -> Result<Manifest> {
     let Window {
         level,
@@ -177,12 +177,12 @@ pub fn merge_sealed<B: Storage, S: Store, F: Fence<B, S>>(
             output.data.resize(at + page_size as usize, 0);
             data.read(&mut output.data[at..])?;
             if output.numbers.len() >= segment_pages {
-                output.flush(b, store, fence)?;
+                output.flush(b, store, check)?;
             }
         }
     }
     if !output.numbers.is_empty() || output.parts.is_empty() {
-        output.flush(b, store, fence)?;
+        output.flush(b, store, check)?;
     }
     let last = inputs.last().ok_or(Error::State)?;
     let manifest = Manifest {
@@ -194,10 +194,10 @@ pub fn merge_sealed<B: Storage, S: Store, F: Fence<B, S>>(
         start,
         end,
         parts: output.parts,
-        lease: fence.token(),
+        lease: token,
     };
     let key = window_key(&prefix, level, start, end)?;
-    fence.write(b)?;
+    check(b)?;
     object::publish(store, &key, &manifest, &prefix)?;
     Ok(manifest)
 }
@@ -212,11 +212,11 @@ struct Output<'a> {
     compress: bool,
 }
 impl Output<'_> {
-    fn flush<B: Storage, S: Store, F: Fence<B, S>>(
+    fn flush<B: Storage, S: Store>(
         &mut self,
         b: &mut B,
         store: &mut S,
-        fence: &mut F,
+        check: &mut dyn FnMut(&mut B) -> Result,
     ) -> Result {
         if self.parts.len() >= MAX_PARTS {
             return Err(Error::Limit);
@@ -242,7 +242,7 @@ impl Output<'_> {
             core::str::from_utf8(&name).map_err(|_| Error::State)?,
         )?;
         crate::grow(&mut self.parts, 1, MAX_PARTS)?;
-        fence.write(b)?;
+        check(b)?;
         store.put(&key, &bytes)?;
         self.parts.push(Part {
             key,

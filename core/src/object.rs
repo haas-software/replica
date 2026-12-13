@@ -85,6 +85,12 @@ pub trait Store {
     /// wachten op zijn volgende call. [`crate::restore::stage`] roept dit aan
     /// zodra een herstel klaar is (ook als het faalt). Standaard niets.
     fn rest(&mut self) {}
+    /// Wat de store over zijn laatste mislukte call te zeggen heeft (de
+    /// operatie en de reden zoals het transport die gaf), één keer: voor de
+    /// logregel van de host. Standaard niets.
+    fn detail(&mut self) -> Option<String> {
+        None
+    }
     /// Duurzaam verwijderen; afwezig mag succes zijn.
     fn delete(&mut self, key: &str) -> core::result::Result<(), StoreError>;
     /// Alle pagina's onder deze prefix, maximaal `limit` objecten; nooit stil afkappen.

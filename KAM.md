@@ -45,8 +45,9 @@ v3 and v4 on one tenant. A v3 writer can delete the lease and reset its token.
   conditionally on the last handle. On 412 it reads once. The same owner
   and generation recover the handle. Another owner or generation means
   `Lost`, permanently. A renewal the store did not confirm is tried again
-  after a second while the write window is open, and on the ordinary tick
-  after it. Log one line per outage.
+  after a second, then after twice as long, while the write window is open,
+  and on the ordinary tick after it. One call on the lease takes at most
+  10 s (`writer::CALL_MS`), whatever the term. Log one line per outage.
 - Everybody else reads the `Right`. The write deadline uses monotonic time.
   Wall time determines lease expiry in the store. A missed deadline means
   `Unconfirmed`. A successful conditional renewal can restore `Valid` with
@@ -148,24 +149,31 @@ progress and the next round waits longer. Publishing has its own backoff and
 is not held up.
 
 **The tip.** When the owner first lists a generation, no raw commit may be
-above its confirmed sequence. A higher one could be a late PUT from the
+above its confirmed sequence, and a later listing (a backlog is read in
+steps) takes nothing above that sequence. A higher one could be a late PUT from the
 previous writer. Compacting it could hide the holder's next commit and mix
 two histories even with a passing SQLite integrity check. On mismatch, return
 `Gap` before any PUT or DELETE and schedule a new local snapshot
 (`core/tests/late_put.rs`). After that the owner compacts only manifests it
-listed then or published itself, so a later stray never enters a window.
+listed at or below that sequence or published itself, so a later stray never
+enters a window. Windows are made oldest first and new commits fall after
+the frontier, so a raw commit older than the newest window is waste: it is
+never merged, and it is pruned when a window covers its sequence.
 
 **The audit.** Once an hour, and two minutes into a life, the round reads
 what a restore opens first: `current`, the snapshot, and the manifest that
 ends on the confirmed sequence. A missing or different one is `Corrupt` or
 `Gap` and schedules a new snapshot. A `current` that an older writer moved
-is put back.
+is put back. A `current` that cannot be proven is that round's error, once
+an hour: merging and pruning go on, generation cleanup waits.
 
 Read back the replacement before pruning. Remove visibility before data.
 For expired generations delete the snapshot manifest, other metadata, then
 data. Preserve the generation named by `current`. Generation cleanup runs
 once a day inside the round budget and resumes where it stopped. Its failure
-is that round's error only. A manifest whose parts do not fit the budget
+is that round's error only, and the next try is a day later. A failed round
+reports the step, the store call, its key and what the store said
+(`Store::detail`). A manifest whose parts do not fit the budget
 stays hidden in memory until its parts are gone.
 
 A late `current` PUT can temporarily expose an older complete snapshot,
@@ -217,22 +225,22 @@ This loss is accepted. Combining writes from separate histories is forbidden.
 
 | Number | Value | Reason |
 |---|---|---|
-| Lease TTL | 30 s (minimum 15 s) | bounds takeover delay when expiry is needed. The minimum allows a renewal and a slow read |
-| Renew interval | TTL/6 = 5 s | three chances inside the write window before writes stop |
-| Renewal call budget | TTL/6 = 5 s | keeps the task from queuing behind its previous renewal |
-| Retry after a failed renewal | 1 s while the write window is open, then the renew interval | a quick retry can still save the writes. After the deadline a dead store costs no more than a live one |
-| Write window | 2/3 TTL = 20 s after the last confirmed renewal | the last third absorbs clock skew and a slow store before another node may claim |
-| Data call budget | under TTL/3 (10 s) minus clock skew | leaves time for a PUT to land before takeover |
-| Publish interval | 15 s per database | target cadence, with no bound on lost writes during an outage |
-| Publish backoff | 1 s doubling, at most TTL/2 = 15 s, per database | a failing store is retried within one lease term, and no more often than the publish interval |
+| Lease TTL | 5 min (minimum 15 s) | 72 lease calls an hour per domain instead of 720 (Derek, 13 Dec 2026). It bounds the takeover delay when expiry is needed: another node, and the same node after a stop that could not expire the lease (a crash, or work still on the data lane), wait out the term. The minimum allows a renewal and a slow read |
+| Renew interval | TTL/6 = 50 s | three chances inside the write window before writes stop |
+| Lease call budget | 10 s (`writer::CALL_MS`), not a share of the term | a call that hangs costs one retry, never the lease. A term of minutes must not make a hanging call wait minutes |
+| Retry after a failed renewal | 1 s, doubling, at most the renew interval, while the write window is open. Then the renew interval | a quick retry can still save the writes. Doubling keeps an outage at about 8 extra calls. After the deadline a dead store costs no more than a live one |
+| Write window | 2/3 TTL = 200 s after the last confirmed renewal | the last third absorbs clock skew and a slow store before another node may claim |
+| Data call budget | under TTL/3 (100 s) minus clock skew | leaves time for a PUT to land before takeover |
+| Publish interval | 60 s per database | target cadence (Derek, 13 Dec 2026: a quarter of the calls), with no bound on lost writes during an outage |
+| Publish backoff | 1 s doubling, at most the publish interval (60 s) and at most TTL/2, per database | a failing store costs no more attempts than a working one, and is retried within one lease term |
 | Flush | 1.5 s (`SETTLE_MS`) | a stop on HopOS has 2.5 s |
-| Maintenance round | at most once a minute per database, only with work due, at most 128 store calls (`maintenance::ROUND_CALLS`) | one quarter of 60 single-part commits fits (60 GETs, a PUT, the window, its read-back). Bounds a database at 128 calls a minute whatever its backlog, and the DELETEs per lease check |
+| Maintenance round | at most once a minute per database, only with work due, at most 128 store calls (`maintenance::ROUND_CALLS`) | a quarter of 60 single-part commits fits (a publication every 15 s; 15 at the default), so does the generation listing (5 pages). Bounds a database at 128 calls a minute whatever its backlog, and the DELETEs per lease check. A LIST page is one call: the adapter asks `max-keys` and a first batch is one request |
 | Maintenance backoff | 1 min doubling, at most 15 min, per database | a step that keeps failing costs four rounds an hour. 15 min is the finest window |
 | Audit | every hour, and 2 min after the first of a life: `current`, the snapshot, the tip (3 GETs) | bounds how long a store that fell back goes unnoticed under a running owner. A late PUT of the previous writer has landed after 2 min |
 | Generation cleanup | once a day per database, inside the round budget | generations live 28 d |
-| Manifests in memory | at most 4,096 per database (`maintenance::KNOWN`) | 17 h of publications. Above it the owner forgets and lists again |
-| Data calls per hour, per database | steady (a publication every 15 s): at most 1,500. Idle: at most 3 (16 in the first hour of a life). Store failing every call: at most 500. Draining a backlog: at most 7,680 | steady is 5 per publication of one part (part and manifest PUT, one GET to merge, two DELETEs) plus the windows: 1,277 measured, against 6,478 in v4.0.2. Idle is the audit: 240 in v4.0.2. Failing is 2 calls per attempt every 15 s: 43 measured in 10 min. A maintenance step that keeps failing: 745 an hour and flat, against 12,658 rising to 42,058 in the third hour in v4.0.2. A backlog is 128 a minute. `core/tests/group.rs` and `core/tests/maintenance.rs` count them |
-| Lease calls per hour, per domain | 720, also against a dead store (at most 15 more per outage) | one renewal per interval on the lease lane |
+| Manifests in memory | at most 4,096 per database (`maintenance::KNOWN`) | 68 h of publications. Above it the owner forgets and lists again |
+| Data calls per hour, per database | steady (a publication every 60 s): at most 400. Idle: at most 3 (16 in the first hour of a life). Store failing every call: at most 150. Draining a backlog: at most 7,680 | steady is 5 per publication of one part (part and manifest PUT, one GET to merge, two DELETEs) plus the windows: 321 measured. At 15 s it was 1,277, against 6,478 in v4.0.2. Idle is the audit: 240 in v4.0.2. Failing is 2 calls per attempt every 60 s: 15 measured in 10 min. A maintenance step that keeps failing: 201 an hour and flat; v4.0.2 went from 12,658 to 42,058 in the third hour. A backlog is 128 a minute. `core/tests/group.rs` and `core/tests/maintenance.rs` count them |
+| Lease calls per hour, per domain | 72, also against a dead store (about 8 more per outage) | one renewal per interval on the lease lane |
 | Retention | 15 min for 2 h, 1 h for 24 h, 24 h for 7 d, generations 28 d | the default schedule |
 | Generation | 7 d generation age at capture | the snapshot is read in steps over rest moments (`owner::STEP_MS` = 25 ms before the next 4 MiB segment starts). On 12 Dec 2026 a 3 GiB snapshot on an M4 Pro took 42 ms per step on average and 62 ms at most. A single capture blocked the owner for 19.6 s |
 | Manifest | 16 MiB, at most 32,768 parts | the v2 local record allows twice the encoded length for escaping plus 32 KiB for keys and metadata |

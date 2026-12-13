@@ -361,21 +361,63 @@ fn directory_pages_skip_data_and_batches_allow_explicit_truncation() {
     reply(&world, 200, b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>two</NextContinuationToken><Contents><Key>gen/marker</Key></Contents></ListBucketResult>".to_vec(), None);
     reply(&world, 200, b"<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>gen/one/</Prefix></CommonPrefixes></ListBucketResult>".to_vec(), None);
     assert_eq!(s.directories("gen/", 10).unwrap(), ["gen/one/"]);
-    assert!(world.borrow().calls[0].contains("?delimiter=%2F&list-type=2&prefix=gen%2F"));
-    assert!(world.borrow().calls[1].contains("?continuation-token=two&delimiter=%2F&list-type=2"));
+    // Every page asks for what is still missing, never more than a page.
+    assert!(
+        world.borrow().calls[0].contains("?delimiter=%2F&list-type=2&max-keys=10&prefix=gen%2F")
+    );
+    assert!(
+        world.borrow().calls[1]
+            .contains("?continuation-token=two&delimiter=%2F&list-type=2&max-keys=10")
+    );
     reply(&world, 200, b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>later</NextContinuationToken><Contents><Key>gen/one/data/1</Key></Contents><Contents><Key>gen/one/data/2</Key></Contents></ListBucketResult>".to_vec(), None);
     let batch = s.list_batch("gen/one/data/", 1).unwrap();
     assert_eq!(batch.len(), 1);
     assert_eq!(batch[0].key, "gen/one/data/1");
+    // A first batch of at most a page is exactly one request, also when the
+    // store answers with a smaller page than asked and says there is more.
+    reply(&world, 200, b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>later</NextContinuationToken><Contents><Key>gen/one/data/1</Key></Contents></ListBucketResult>".to_vec(), None);
+    let calls = world.borrow().calls.len();
+    assert_eq!(s.list_batch("gen/one/data/", 1000).unwrap().len(), 1);
+    assert_eq!(world.borrow().calls.len(), calls + 1);
+    assert!(world.borrow().calls[calls].contains("list-type=2&max-keys=1000&prefix="));
+    assert_eq!(s.detail(), None);
+    // A store that ignores `max-keys` and answers with a page of more than a
+    // thousand keys: refused, and the store says which check refused it.
+    let mut page = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+    for n in 0..1001 {
+        page.push_str(&format!(
+            "<Contents><Key>gen/one/data/{n:04}</Key></Contents>"
+        ));
+    }
+    page.push_str("</ListBucketResult>");
+    reply(&world, 200, page.into_bytes(), None);
+    assert!(matches!(
+        s.list_batch("gen/one/data/", 1000),
+        Err(StoreError::Transport)
+    ));
+    let why = s.detail().unwrap();
+    assert!(
+        why.contains("LIST") && why.contains("exceeds 1000 keys"),
+        "{why}"
+    );
+    assert_eq!(s.detail(), None, "told once");
     for prefix in ["gen/", "gen/one/nested/", "foreign/one/"] {
         reply(&world, 200, format!("<ListBucketResult><CommonPrefixes><Prefix>{prefix}</Prefix></CommonPrefixes></ListBucketResult>").into_bytes(), None);
         assert!(matches!(
             s.directories("gen/", 10),
             Err(StoreError::Transport)
         ));
+        assert_eq!(
+            s.detail().as_deref(),
+            Some("LIST with delimiter: a prefix that is not a direct child")
+        );
     }
     reply(&world, 200, b"<ListBucketResult><CommonPrefixes><Prefix>gen/one/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>gen/two/</Prefix></CommonPrefixes></ListBucketResult>".to_vec(), None);
     assert!(matches!(s.directories("gen/", 1), Err(StoreError::Limit)));
+    assert_eq!(
+        s.detail().as_deref(),
+        Some("LIST with delimiter: more child prefixes than the limit")
+    );
     reply(
         &world,
         200,
