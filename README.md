@@ -138,17 +138,17 @@ those pages at a checkpoint.
 
 ## Versions and pins
 
-Pin Replica by tag. Versions 4.0.1, 4.0.2 and 4.0.3 use the same dependencies.
+Pin Replica by tag. Versions 4.0.1 and 4.0.2 pin HopOS v3.3.2 and Lean v3.3.0; 4.0.3 pins HopOS v3.3.3 and Lean v3.3.1 (`max-keys`, `start-after`).
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
-| HopOS (`hop-os/HopOS`) | `applib`, `sync` | `v3.3.2` |
-| Lean (`haas-software/lean`) | `leans3`, `leans3http`, `leanhttp`, `leanhttps`, `leantls`, `leancrypto` (and `leannet` via applib) | `v3.3.0` |
+| HopOS (`hop-os/HopOS`) | `applib`, `sync` | `v3.3.3` |
+| Lean (`haas-software/lean`) | `leans3`, `leans3http`, `leanhttp`, `leanhttps`, `leantls`, `leancrypto` (and `leannet` via applib) | `v3.3.1` |
 | Hop (`hop-os/hop`) | `types`, `discovery` | `v3.2.1` |
 | SQLite | vendored in `vendor/sqlite` | 3.53.4 |
 | Rust | `rust-toolchain.toml` | 1.93.0 |
 
-Lean uses the tag HopOS itself pins (HopOS v3.3.2 pins Lean v3.3.0): applib
+Lean uses the tag HopOS itself pins (HopOS v3.3.3 pins Lean v3.3.1): applib
 brings `leannet`, and `TcpConn` must know the same `Dial` as leanhttp.
 `tools/gate.sh` checks this table against the `Cargo.toml` files.
 
