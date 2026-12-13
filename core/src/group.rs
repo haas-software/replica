@@ -489,7 +489,10 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
             }
             let due = f.replica.has_outstanding() || all || f.replica.is_due(now);
             if due && f.replica.has_changes() {
-                let captured = f.replica.capture(&mut f.sync, now);
+                let captured = match all {
+                    true => f.replica.capture_closing(&mut f.sync, now),
+                    false => f.replica.capture(&mut f.sync, now),
+                };
                 // De capture bevat elke write van vóór nu (genomen in rust).
                 Self::mirror(&self.publications, f);
                 match captured {

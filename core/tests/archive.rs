@@ -179,6 +179,25 @@ fn catalog_uses_generation_prefixes_instead_of_listing_all_data_objects() {
         fn directories(&mut self, prefix: &str, _: usize) -> Result<Vec<String>, StoreError> {
             Ok(vec![format!("{prefix}{GEN}/")])
         }
+        fn list_batch(
+            &mut self,
+            prefix: &str,
+            limit: usize,
+        ) -> core::result::Result<replica_core::object::Batch, replica_core::object::StoreError>
+        {
+            replica_core::object::whole_batch(self, prefix, limit)
+        }
+        fn directories_after(
+            &mut self,
+            prefix: &str,
+            after: &str,
+            limit: usize,
+        ) -> core::result::Result<(Vec<String>, bool), replica_core::object::StoreError> {
+            replica_core::object::whole_directories_after(self, prefix, after, limit)
+        }
+        fn requests(&self) -> Option<u64> {
+            None
+        }
     }
     let (store, marker) = fixture();
     let mut store = Inventory(store);

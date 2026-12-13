@@ -587,6 +587,17 @@ impl object::Store for NoDirectories {
         self.0.calls += 1;
         Err(object::StoreError::Limit)
     }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), replica_core::object::StoreError> {
+        replica_core::object::whole_directories_after(self, prefix, after, limit)
+    }
+    fn requests(&self) -> Option<u64> {
+        None
+    }
 }
 /// De opruiming van generaties die niet lukt (een listing die de store niet
 /// geeft zoals S3 dat doet), is de fout van één ronde per dag: het
@@ -753,6 +764,17 @@ impl object::Store for FailList {
     }
     fn detail(&mut self) -> Option<String> {
         Some("LIST: page too large".into())
+    }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), replica_core::object::StoreError> {
+        replica_core::object::whole_directories_after(self, prefix, after, limit)
+    }
+    fn requests(&self) -> Option<u64> {
+        None
     }
 }
 /// Review van 4.0.3 (13-12-2026): een opruiming die mislukte nadat zij een
@@ -952,6 +974,17 @@ impl object::Store for Refusing {
     ) -> Result<object::Batch, object::StoreError> {
         self.most = self.most.max(limit);
         self.bucket.list_batch(prefix, limit)
+    }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), replica_core::object::StoreError> {
+        replica_core::object::whole_directories_after(self, prefix, after, limit)
+    }
+    fn requests(&self) -> Option<u64> {
+        None
     }
 }
 /// Review van 4.0.3 (13-12-2026): een eerste listing die opnieuw moet, vroeg
@@ -1156,6 +1189,14 @@ impl object::Store for Paging {
     fn requests(&self) -> Option<u64> {
         Some(self.1)
     }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), replica_core::object::StoreError> {
+        replica_core::object::whole_directories_after(self, prefix, after, limit)
+    }
 }
 #[test]
 fn the_budget_counts_the_requests_a_store_really_sent() {
@@ -1338,4 +1379,260 @@ fn the_lease_is_confirmed_again_after_a_merge() {
     assert_eq!((report.merged, report.pruned), (3, 6));
     assert_eq!(bucket.data[&format!("{NS}/current")], GEN.as_bytes());
     assert_eq!(fence.0, 2, "before current, and again after the merges");
+}
+/// Een store die zich bij de generaties vreemd gedraagt.
+enum Mode {
+    /// De listing van deze generatie mislukt zoveel keer met een transportfout.
+    Transport(&'static str, usize),
+    /// De generatielijst is leeg en zegt dat er meer is.
+    EmptyMore,
+    /// De generatielijst begint elke keer vooraan (`start-after` genegeerd).
+    IgnoresAfter,
+}
+struct Odd(Bucket, Mode);
+impl object::Store for Odd {
+    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.0.put(key, bytes)
+    }
+    fn put_new(&mut self, key: &str, bytes: &[u8]) -> Result<(), object::StoreError> {
+        self.0.put_new(key, bytes)
+    }
+    fn get(&mut self, key: &str, limit: usize) -> Result<Vec<u8>, object::StoreError> {
+        self.0.get(key, limit)
+    }
+    fn delete(&mut self, key: &str) -> Result<(), object::StoreError> {
+        self.0.delete(key)
+    }
+    fn list(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<object::Object>, object::StoreError> {
+        self.0.list(prefix, limit)
+    }
+    fn list_batch(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<object::Batch, object::StoreError> {
+        if let Mode::Transport(generation, left) = &mut self.1
+            && prefix.contains(*generation)
+            && *left > 0
+        {
+            *left -= 1;
+            self.0.calls += 1;
+            return Err(object::StoreError::Transport);
+        }
+        self.0.list_batch(prefix, limit)
+    }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), object::StoreError> {
+        match self.1 {
+            Mode::EmptyMore => {
+                self.0.calls += 1;
+                Ok((Vec::new(), true))
+            }
+            Mode::IgnoresAfter => object::whole_directories_after(&mut self.0, prefix, "", limit),
+            Mode::Transport(..) => {
+                object::whole_directories_after(&mut self.0, prefix, after, limit)
+            }
+        }
+    }
+    fn requests(&self) -> Option<u64> {
+        None
+    }
+}
+/// Een quiet generatie (alleen haar snapshot) met `n` verlopen generaties
+/// van juli ernaast.
+fn expired(n: u32) -> (Fs, Bucket) {
+    let mut bucket = Bucket::default();
+    bucket
+        .data
+        .insert(format!("{NS}/current"), GEN.as_bytes().to_vec());
+    manifest(&mut bucket, 1, at(0), 512, &[(1, &[1; 512])]);
+    for i in 0..n {
+        old_objects(
+            &mut bucket,
+            &format!("202607{:02}T000000Z-old", 1 + i),
+            true,
+        );
+    }
+    (Fs::default(), bucket)
+}
+/// Derde review van 4.0.3 (13-12-2026): één transportfout zette de opruiming
+/// een dag stil en begon haar opnieuw. Zij gaat de volgende ronde verder
+/// waar zij was; alleen een fout die niet vanzelf overgaat, wacht een dag.
+#[test]
+fn a_transport_error_does_not_stop_the_sweep_for_a_day() {
+    let schedule = schedule();
+    let (mut fs, bucket) = expired(20);
+    let mut store = Odd(bucket, Mode::Transport("20260711T", 1));
+    let mut known = Known::new(GEN).unwrap();
+    assert_eq!(
+        known.round(
+            &mut fs,
+            &mut store,
+            &task(&schedule, 1, at(600)),
+            &mut Open(0)
+        ),
+        Err(Error::Object(object::StoreError::Transport))
+    );
+    // Ten generations are gone (and the snapshot of the eleventh); the
+    // next round goes on with the eleventh.
+    assert_eq!(store.0.deleted.len(), 31);
+    assert!(known.wants(&schedule, at(660)).unwrap());
+    let before = store.0.listed.len();
+    known
+        .round(
+            &mut fs,
+            &mut store,
+            &task(&schedule, 1, at(660)),
+            &mut Open(0),
+        )
+        .unwrap();
+    assert!(!store.0.data.keys().any(|k| k.contains("-old/")));
+    assert!(
+        !store.0.listed[before..]
+            .iter()
+            .any(|p| p.contains("20260701T")),
+        "started over"
+    );
+}
+/// Een generatielijst die leeg is en zegt dat er meer is, is een fout en
+/// geen ronde die haar budget opmaakt; een lijst die niet voorbij haar
+/// `start-after` komt, is een luide fout met de reden, niet stil "klaar".
+#[test]
+fn a_generation_listing_that_does_not_advance_is_an_error() {
+    let schedule = schedule();
+    let (mut fs, bucket) = expired(3);
+    let mut store = Odd(bucket, Mode::EmptyMore);
+    let mut known = Known::new(GEN).unwrap();
+    assert_eq!(
+        known.round(
+            &mut fs,
+            &mut store,
+            &task(&schedule, 1, at(600)),
+            &mut Open(0)
+        ),
+        Err(Error::Object(object::StoreError::Transport))
+    );
+    assert!(store.0.calls <= 6, "{} calls", store.0.calls);
+    assert!(
+        known
+            .failed()
+            .starts_with("maintain-generations:directories_after:")
+    );
+
+    // 1,500 directories that are no generation of ours, none to delete:
+    // the second page would be the first again.
+    let mut bucket = Bucket::default();
+    bucket
+        .data
+        .insert(format!("{NS}/current"), GEN.as_bytes().to_vec());
+    manifest(&mut bucket, 1, at(0), 512, &[(1, &[1; 512])]);
+    for n in 0..1500 {
+        bucket
+            .data
+            .insert(format!("{NS}/generations/other-{n:04}/x"), vec![1]);
+    }
+    let mut store = Odd(bucket, Mode::IgnoresAfter);
+    let mut known = Known::new(GEN).unwrap();
+    let mut out = Ok((Report::default(), 0));
+    for minute in 0..40 {
+        out = known.round(
+            &mut fs,
+            &mut store,
+            &task(&schedule, 1, at(600 + 60 * minute)),
+            &mut Open(0),
+        );
+        if out.is_err() {
+            break;
+        }
+    }
+    assert_eq!(out, Err(Error::Object(object::StoreError::Limit)));
+    assert!(
+        known
+            .failed()
+            .ends_with(":the_listing_did_not_advance_past_its_start-after"),
+        "{}",
+        known.failed()
+    );
+    assert!(store.0.deleted.is_empty());
+}
+/// De controle op een ontbrekende snapshot kwam nooit voorbij de 64 oudste
+/// generaties binnen de bewaartermijn. Zij gaat elke dag verder na de
+/// jongste die er een had: een afgebroken poging achteraan gaat ook weg.
+#[test]
+fn the_snapshot_check_moves_on_day_after_day() {
+    let schedule = schedule();
+    let mut bucket = Bucket::default();
+    bucket
+        .data
+        .insert(format!("{NS}/current"), GEN.as_bytes().to_vec());
+    manifest(&mut bucket, 1, at(0), 512, &[(1, &[1; 512])]);
+    let id = |n: u32| format!("202609{:02}T{:02}0000Z-kept", 10 + n / 20, n % 20);
+    for n in 0..200 {
+        old_objects(&mut bucket, &id(n), n != 150);
+    }
+    let orphan = format!("{NS}/generations/{}/data/part", id(150));
+    let mut fs = Fs::default();
+    let mut known = Known::new(GEN).unwrap();
+    let mut day = 0;
+    while bucket.data.contains_key(&orphan) {
+        let before = bucket.calls;
+        for minute in 0..5 {
+            known
+                .round(
+                    &mut fs,
+                    &mut bucket,
+                    &task(&schedule, 1, at(600 + 86_400 * day + 60 * minute)),
+                    &mut Open(0),
+                )
+                .unwrap();
+        }
+        assert!(
+            bucket.calls - before <= 80,
+            "day {day}: {} calls",
+            bucket.calls - before
+        );
+        day += 1;
+        assert!(day <= 4, "the check never reached the orphan");
+    }
+    assert_eq!(bucket.deleted.len(), 2);
+}
+/// Een afgebroken poging die meer objecten heeft dan een ronde mag
+/// verwijderen, wordt de volgende ronde opnieuw getoetst en verder
+/// opgeruimd: alleen een generatie met snapshot is af voor de controle.
+#[test]
+fn an_orphan_larger_than_a_round_goes_entirely() {
+    let schedule = schedule();
+    let mut bucket = Bucket::default();
+    bucket
+        .data
+        .insert(format!("{NS}/current"), GEN.as_bytes().to_vec());
+    manifest(&mut bucket, 1, at(0), 512, &[(1, &[1; 512])]);
+    old_objects(&mut bucket, "20260909T000000Z-kept", true);
+    let orphan = replication::generation_prefix(NS, "20260910T000000Z-orphan").unwrap();
+    for n in 0..300 {
+        bucket.data.insert(format!("{orphan}data/{n:04}"), vec![1]);
+    }
+    old_objects(&mut bucket, "20260911T000000Z-kept", true);
+    let mut fs = Fs::default();
+    let mut known = Known::new(GEN).unwrap();
+    for minute in 0..6 {
+        known
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, 1, at(600 + 60 * minute)),
+                &mut Open(0),
+            )
+            .unwrap();
+    }
+    assert!(!bucket.data.keys().any(|k| k.starts_with(&orphan)));
+    assert_eq!(bucket.deleted.len(), 300);
 }

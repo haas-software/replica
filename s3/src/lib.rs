@@ -595,6 +595,8 @@ impl<T: Transport, W: Suspend> Lease<'_, T, W> {
 }
 impl<T: Transport, W: Suspend> Backend for Lease<'_, T, W> {
     fn read(&mut self) -> discovery::Result<(LeaseState, String)> {
+        // Een leasefout draagt geen reden van een eerdere data-call mee.
+        self.s3.why = None;
         self.s3.ready().map_err(|_| discovery::Error::Unreachable)?;
         let s3 = &mut *self.s3;
         let (body, etag) = match s3.wait.wait(s3.client.get(&mut s3.transport, self.key)) {

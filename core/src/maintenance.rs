@@ -301,6 +301,9 @@ impl<S: Store> Store for Round<'_, S> {
     fn rest(&mut self) {
         self.store.rest();
     }
+    fn requests(&self) -> Option<u64> {
+        self.store.requests()
+    }
     fn delete(&mut self, key: &str) -> core::result::Result<(), StoreError> {
         self.call(1, "delete", key, |s| s.delete(key))
     }
@@ -401,6 +404,23 @@ fn parse(prefix: &str, key: &str) -> Option<(u32, u64, Time, Time)> {
     let canonical = compact::window_key(prefix, level, start, end).ok()?;
     (canonical == key).then_some((level, order, start, end))
 }
+/// Waar de opruiming van de generaties van één database is: wanneer de
+/// volgende begint, tot waar de lopende kwam, en tot waar generaties binnen
+/// de bewaartermijn op hun snapshot getoetst zijn. Van de eigenaar, over
+/// rondes, generaties en invalidaties heen: een opruiming begint hoogstens
+/// eens per dag per database.
+#[derive(Default)]
+pub struct Sweep {
+    /// De volgende opruiming; `None`: nu.
+    at: Option<Time>,
+    /// De prefix van de generatie tot en met waar de lopende kwam.
+    cursor: String,
+    /// Snapshots die de lopende al toetste.
+    checks: usize,
+    /// De prefix van de jongste generatie waarvan de snapshot er stond: een
+    /// volgende opruiming toetst verder vanaf daar.
+    checked: String,
+}
 /// Wat de eigenaar van zijn generatie in de store weet: elke manifestsleutel
 /// die hij las of zelf schreef, en van een deel ook het manifest.
 ///
@@ -433,12 +453,9 @@ pub struct Known {
     tip: u64,
     /// De volgende controle van `current`, de snapshot en de tip; `None`: nu.
     audit_at: Option<Time>,
-    /// De volgende ronde langs de generaties; `None`: nu.
-    sweep_at: Option<Time>,
-    /// De prefix van de generatie tot en met waar die ronde kwam, als ze
-    /// niet af is, en hoeveel snapshots zij al toetste.
-    cursor: String,
-    checks: usize,
+    /// Waar de opruiming van de generaties is. Van de database, niet van
+    /// deze generatie: de eigenaar neemt het mee naar wat hij daarna weet.
+    pub sweep: Sweep,
     /// Waar de ronde is, voor de logregel van een fout.
     stage: &'static str,
     /// De laatste fout: de stap, de call, zijn sleutel en wat de store zei.
@@ -457,9 +474,7 @@ impl Known {
             debt: 0,
             tip: u64::MAX,
             audit_at: None,
-            sweep_at: None,
-            cursor: String::new(),
-            checks: 0,
+            sweep: Sweep::default(),
             stage: "maintain",
             failure: String::new(),
         })
@@ -1085,7 +1100,7 @@ impl Known {
         self.audit_at.is_none_or(|at| now >= at)
     }
     fn sweep_due(&self, now: Time) -> bool {
-        self.sweep_at.is_none_or(|at| now >= at)
+        self.sweep.at.is_none_or(|at| now >= at)
     }
     /// Heeft een ronde nu iets te doen? Zonder I/O: een database in rust
     /// kost geen store-call en geen job.
@@ -1191,7 +1206,7 @@ impl Known {
                 // onze is.
                 Err(Error::State) => {
                     self.audit_at = later(task.now, AUDIT_SECONDS);
-                    self.sweep_at = self.sweep_at.max(self.audit_at);
+                    self.sweep.at = self.sweep.at.max(self.audit_at);
                     unproven = true;
                 }
                 Err(e) => return Err(e),
@@ -1212,13 +1227,14 @@ impl Known {
             } else if self.sweep_due(task.now) {
                 self.stage = "maintain-generations";
                 let swept = self.sweep(b, round, task, fence);
-                if swept.is_err() {
-                    // Morgen opnieuw, van voren af aan: een opruiming die
-                    // niet lukt, is de fout van één ronde en houdt het
-                    // samenvoegen en uitdunnen van de volgende niet op.
-                    self.sweep_at = later(task.now, SWEEP_SECONDS);
-                    self.cursor.clear();
-                    self.checks = 0;
+                // De store antwoordde even niet: de volgende ronde gaat
+                // verder waar deze was, op de gewone backoff. Elke andere
+                // fout is van vandaag: morgen opnieuw, van voren af aan,
+                // zonder het samenvoegen en uitdunnen op te houden.
+                if !matches!(swept, Ok(_) | Err(Error::Object(StoreError::Transport))) {
+                    self.sweep.at = later(task.now, SWEEP_SECONDS);
+                    self.sweep.cursor.clear();
+                    self.sweep.checks = 0;
                 }
                 expired = swept?;
             }
@@ -1238,7 +1254,8 @@ impl Known {
     ///
     /// Een generatie zonder snapshot die ouder is dan een dag, is een
     /// afgebroken poging en gaat ook weg. Die controle kost een call per
-    /// generatie: hoogstens [`SWEEP_CHECKS`] per dag, de oudste eerst.
+    /// generatie: hoogstens [`SWEEP_CHECKS`] per dag, de oudste eerst na de
+    /// jongste die al een snapshot bleek te hebben.
     fn sweep<B: Storage, S: Store, F: Fence<B, S>>(
         &mut self,
         b: &mut B,
@@ -1254,9 +1271,25 @@ impl Known {
         let mut removed = 0;
         // De pagina, een snapshotcontrole, de leasecontrole en één DELETE.
         while round.fits(4) {
-            let (mut generations, more) = round.directories_after(&prefix, &self.cursor, PAGE)?;
+            let (mut generations, more) =
+                round.directories_after(&prefix, &self.sweep.cursor, PAGE)?;
+            // Leeg is pas leeg als de store dat zegt.
+            if generations.is_empty() && more {
+                round.fail("directories_after", &prefix);
+                return Err(Error::Object(StoreError::Transport));
+            }
             generations.sort_unstable();
             generations.dedup();
+            // Een store die niet verder leest dan gevraagd, zou elke dag
+            // dezelfde pagina geven: luid, niet stil klaar.
+            if generations
+                .first()
+                .is_some_and(|first| first.as_str() <= self.sweep.cursor.as_str())
+            {
+                round.fail("directories_after", &prefix);
+                round.failed.2 = string("the listing did not advance past its start-after").ok();
+                return Err(Error::Object(StoreError::Limit));
+            }
             for generation in generations {
                 let id = generation
                     .strip_prefix(&prefix)
@@ -1264,10 +1297,6 @@ impl Known {
                     .ok_or(Error::Corrupt)?;
                 if id.is_empty() || id.contains('/') || generation.len() > 1024 {
                     return Err(Error::Corrupt);
-                }
-                // Een store die niet verder leest dan gevraagd: klaar voor vandaag.
-                if generation.as_str() <= self.cursor.as_str() {
-                    return self.swept(now, removed);
                 }
                 let age = marker::generation_time(id)
                     .map(|created| now.seconds().saturating_sub(created.seconds()));
@@ -1280,8 +1309,8 @@ impl Known {
                         return self.swept(now, removed);
                     }
                     gone = age > retention as i64;
-                    if !gone {
-                        if self.checks >= SWEEP_CHECKS {
+                    if !gone && generation.as_str() > self.sweep.checked.as_str() {
+                        if self.sweep.checks >= SWEEP_CHECKS {
                             return self.swept(now, removed);
                         }
                         if !round.fits(3) {
@@ -1293,9 +1322,20 @@ impl Known {
                         if found.objects.is_empty() && found.more {
                             return Err(Error::Object(StoreError::Transport));
                         }
-                        self.checks += 1;
+                        self.sweep.checks += 1;
                         gone = found.objects.is_empty();
                         complete = !gone;
+                        // Een snapshot blijft tot de generatie verloopt: deze
+                        // hoeft niet opnieuw. Een afgebroken poging wel, tot
+                        // zij helemaal weg is.
+                        if complete {
+                            self.sweep.checked.clear();
+                            self.sweep
+                                .checked
+                                .try_reserve(generation.len())
+                                .map_err(|_| Error::Memory)?;
+                            self.sweep.checked.push_str(&generation);
+                        }
                     }
                 }
                 if gone {
@@ -1338,11 +1378,12 @@ impl Known {
                         }
                     }
                 }
-                self.cursor.clear();
-                self.cursor
+                self.sweep.cursor.clear();
+                self.sweep
+                    .cursor
                     .try_reserve(generation.len())
                     .map_err(|_| Error::Memory)?;
-                self.cursor.push_str(&generation);
+                self.sweep.cursor.push_str(&generation);
             }
             if !more {
                 return self.swept(now, removed);
@@ -1352,9 +1393,9 @@ impl Known {
     }
     /// De ronde langs de generaties is af: morgen weer, van voren af aan.
     fn swept(&mut self, now: Time, removed: usize) -> Result<usize> {
-        self.cursor.clear();
-        self.checks = 0;
-        self.sweep_at = later(now, SWEEP_SECONDS);
+        self.sweep.cursor.clear();
+        self.sweep.checks = 0;
+        self.sweep.at = later(now, SWEEP_SECONDS);
         Ok(removed)
     }
 }

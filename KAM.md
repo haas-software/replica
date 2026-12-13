@@ -31,6 +31,12 @@ feature and its state. Reject input that requires it explicitly.
 | Spin | `crates/hopos`, `crates/host` | one database on `owner::Replica`, the writer lease, maintenance with `Schedule::parse`, `archive::points_at` and `archive::fetch`, the RISC-V build |
 | this repository | `apps/sqlite-persist`, `apps/sqlite-smoke`, `apps/sqlite-bench`, `tools/` | the gate, the HopFS persistence proof and the benchmark |
 
+A consumer that wraps the S3 store forwards every `Store` method.
+`list_batch`, `directories_after` and `requests` have no default: a wrapper
+without them does not compile. `detail` has one; without it the log line of
+a failure has no reason. A directory on a host or a test store takes
+`object::whole_batch` and `object::whole_directories_after`.
+
 The needs of pre-v4 consumers count. They port to the v4 API. Never run
 v3 and v4 on one tenant. A v3 writer can delete the lease and reset its token.
 
@@ -120,8 +126,12 @@ on HopFS (kernel 3.3.1 or later). Test interruption at every local change.
   its durable v2 `.replica-pending` and spool. This covers the full manifest
   limit. A snapshot interrupted by a restart starts fresh.
 - A fresh snapshot after an invalidation waits until 15 minutes after the
-  start of the generation it replaces. The previous generation stays the
+  start of the generation it replaces, complete or not (the marker keeps
+  that start across a restart). The previous generation stays the
   restore point. The first snapshot and the renewal by age do not wait.
+  Neither does the capture of a flush: a clean close publishes what it has.
+  Proven damage in the store (`Corrupt`, `Gap`) skips the wait once; a
+  repeat inside the wait does wait. A held snapshot is not a synced turn.
 - At rest `Replica::acknowledge` advances the marker. Pages rewritten
   since capture stay dirty. Without the original capture in memory, keep
   the whole dirty set.
@@ -179,12 +189,17 @@ The lease is confirmed in the store again after every merge.
 Read back the replacement before pruning. Remove visibility before data.
 For expired generations delete the snapshot manifest, other metadata, then
 data. Preserve the generation named by `current` and everything inside the
-retention. A generation cleanup starts once a day and then continues round
-after round inside the round budget, a page of 1,000 generations at a time,
-oldest first, until it has passed them all, however many there are. Its
-failure is that round's error only, and the next start is a day later. A
+retention. A generation cleanup starts once a day per database (the owner
+keeps its progress across generations and invalidations) and then continues
+round after round inside the round budget, a page of 1,000 generations at a
+time, oldest first, until it has passed them all, however many there are.
+A transport error is that round's error: the next round continues where
+this one was, on the ordinary backoff. Any other failure ends the sweep, and
+the next one starts a day later. An empty page that says there is more, or
+a page that does not advance past its start, is an error, never "done". A
 generation without a snapshot that is older than a day goes too; that check
-costs a call, at most 64 a day. A failed round
+costs a call, at most 64 a day, and continues the next day after the
+youngest generation that had its snapshot. A failed round
 reports the step, the store call, its key and what the store said
 (`Store::detail`). A manifest whose parts do not fit the budget
 stays hidden in memory until its parts are gone.
@@ -250,8 +265,8 @@ This loss is accepted. Combining writes from separate histories is forbidden.
 | Maintenance round | at most once a minute per database, only with work due, at most 128 store calls (`maintenance::ROUND_CALLS`) | a quarter of 60 single-part commits fits (a publication every 15 s; 15 at the default), so does the generation listing (5 pages). Bounds a database at 128 calls a minute whatever its backlog, and the DELETEs per lease check. The round pays per request the store really sent (`Store::requests`: every LIST page, every retry) |
 | Maintenance backoff | 1 min doubling, at most 15 min, per database | a step that keeps failing costs four rounds an hour. 15 min is the finest window |
 | Audit | every hour, and 2 min after the first of a life: `current`, the snapshot, the tip (3 GETs) | bounds how long a store that fell back goes unnoticed under a running owner. A late PUT of the previous writer has landed after 2 min |
-| Generation cleanup | starts once a day per database, then every round until done, inside the round budget. About 23 calls for an expired generation of 22 objects | generations live 28 d. 17,861 generations (easybase, 13 Dec 2026) are about 410,000 calls, 53 h of rounds |
-| New generation after an invalidation | at the earliest 15 min after the start of the one it replaces (`owner::SNAPSHOT_S`) | a fault that invalidates every publication wrote a full snapshot every half minute: over 2,500 generations a day on 10 to 12 Dec 2026. Now at most 96 |
+| Generation cleanup | starts once a day per database, then every round until done, inside the round budget; a transport error costs one round (backoff), any other failure a day. About 23 calls for an expired generation of 22 objects. At most 64 snapshot checks a day, continuing after the last proven one | generations live 28 d. 17,861 generations (easybase, 13 Dec 2026) are about 410,000 calls, 53 h of rounds: one 5xx must not stop that for a day |
+| New generation after an invalidation | at the earliest 15 min after the start of the one it replaces (`owner::SNAPSHOT_S`, `Config::snapshot_wait` 0 to 86,400 s). Not for a flush; proven damage once | a fault that invalidates every publication wrote a full snapshot every half minute: over 2,500 generations a day on 10 to 12 Dec 2026. Now at most 96. A clean stop inside the wait would lose what 4.0.2 published |
 | Manifests in memory | at most 4,096 per database (`maintenance::KNOWN`) | 68 h of publications. Above it the owner forgets and lists again |
 | Data calls per hour, per database | steady (a publication every 60 s): at most 400. Idle: at most 3 (16 in the first hour of a life). Store failing every call: at most 150. Draining a backlog: at most 7,680 | steady is 5 per publication of one part (part and manifest PUT, one GET to merge, two DELETEs) plus the windows: 321 measured. At 15 s it was 1,277, against 6,478 in v4.0.2. Idle is the audit: 240 in v4.0.2. Failing is 2 calls per attempt every 60 s: 15 measured in 10 min. A maintenance step that keeps failing: 201 an hour and flat; v4.0.2 went from 12,658 to 42,058 in the third hour. A backlog is 128 a minute. `core/tests/group.rs` and `core/tests/maintenance.rs` count them |
 | Lease calls per hour, per domain | 72, also against a dead store (about 8 more per outage) | one renewal per interval on the lease lane |

@@ -308,6 +308,30 @@ fn native_sqlite_replication_pipeline_with_concurrent_changes_and_unknown_commit
     fs.close(id).unwrap();
     assert_eq!(r.capture(&mut fs, now(20)).err(), Some(Error::ForeignWrite));
 }
+/// Derde review van 4.0.3 (13-12-2026): de wachttijd van een verse snapshot
+/// telt vanaf het begin van de generatie die zij vervangt. Een generatie
+/// waarvan de snapshot nooit af kwam, telde niet: de wacht liep vanaf de
+/// vorige complete, uren eerder. De marker houdt dat begin, ook over een
+/// herstart en een herhaalde invalidatie heen.
+#[test]
+fn a_restart_keeps_the_start_of_the_generation_it_replaces() {
+    let incomplete = Marker::decode(include_bytes!("fixtures/renewal.json")).unwrap();
+    assert!(!incomplete.complete);
+    let restarted = incomplete.restart().unwrap();
+    assert!(restarted.generation.is_empty());
+    assert_eq!(restarted.started_at, incomplete.started_at);
+    assert!(restarted.started_at > incomplete.previous[0].started_at);
+    assert_eq!(
+        Marker::decode(&restarted.encode().unwrap()).unwrap(),
+        restarted
+    );
+    assert_eq!(
+        restarted.restart().unwrap().started_at,
+        incomplete.started_at
+    );
+    let complete = Marker::decode(include_bytes!("fixtures/marker.json")).unwrap();
+    assert_eq!(complete.restart().unwrap().started_at, complete.started_at);
+}
 #[test]
 fn marker_and_renewal_bytes_and_generation_identity() {
     for bytes in [

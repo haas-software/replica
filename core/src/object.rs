@@ -55,6 +55,10 @@ pub struct Parallel {
 pub type Replies = Vec<core::result::Result<Vec<u8>, StoreError>>;
 /// Een objectstore voor één namespace-eigenaar.
 ///
+/// Een wrapper om een store op afstand geeft elke methode door, ook
+/// [`Store::detail`] (die een standaard heeft: zonder doorgeven mist de
+/// logregel van een fout zijn reden).
+///
 /// Implementaties mogen op de private stack async I/O parkeren. Put vervangt
 /// atomair; get/list moeten alle bevestigde writes en deletes direct zien.
 /// Een fout na PUT is onbekend, nooit automatisch "niet geschreven".
@@ -135,50 +139,65 @@ pub trait Store {
     /// er meer zijn: voor een map die in stappen doorlopen wordt (de
     /// generaties van een namespace, hoeveel het er ook zijn).
     ///
-    /// Een store op afstand implementeert dit zelf, met één verzoek. De
-    /// standaard hier leest alle kindprefixen ([`Store::directories`]).
+    /// Verplicht, zonder standaard: een store op afstand doet dit in één
+    /// verzoek (S3: delimiter, `start-after`, de volle paginamaat), en een
+    /// wrapper om zo'n store geeft het door. Een map op een host of een
+    /// toetsstore neemt [`whole_directories_after`].
     fn directories_after(
         &mut self,
         prefix: &str,
         after: &str,
         limit: usize,
-    ) -> core::result::Result<(Vec<String>, bool), StoreError> {
-        let mut all = self.directories(prefix, MAX_COMMITS)?;
-        all.sort_unstable();
-        all.retain(|child| child.as_str() > after);
-        let more = all.len() > limit;
-        all.truncate(limit);
-        Ok((all, more))
-    }
+    ) -> core::result::Result<(Vec<String>, bool), StoreError>;
     /// De eerste sleutels onder `prefix`, hoogstens `limit`, en of er meer
-    /// zijn: voor het onderhoud, dat in stappen leest en per call betaalt.
+    /// zijn: voor het onderhoud, dat in stappen leest en per verzoek betaalt.
+    /// `more` is wat de store zegt, ook bij een kortere pagina dan gevraagd.
     ///
-    /// Een store op afstand implementeert dit zelf, met één verzoek per
-    /// pagina (S3: `max-keys`). De standaard hier leest de hele prefix
-    /// ([`Store::list`], tot [`MAX_COMMITS`] sleutels) en kapt daarna af: goed
-    /// voor een map op een host, niet voor een store waar elke pagina een
-    /// call is. Een wrapper om zo'n store geeft `list_batch`,
-    /// [`Store::directories_after`], [`Store::requests`] en
-    /// [`Store::detail`] door.
-    fn list_batch(
-        &mut self,
-        prefix: &str,
-        limit: usize,
-    ) -> core::result::Result<Batch, StoreError> {
-        if limit == 0 {
-            return Err(StoreError::Limit);
-        }
-        let mut objects = self.list(prefix, MAX_COMMITS)?;
-        let more = objects.len() > limit;
-        objects.truncate(limit);
-        Ok(Batch { objects, more })
-    }
+    /// Verplicht, zonder standaard: een store op afstand doet dit met één
+    /// verzoek per pagina (S3: `max-keys`), en een wrapper om zo'n store
+    /// geeft het door. Een map op een host of een toetsstore neemt
+    /// [`whole_batch`].
+    fn list_batch(&mut self, prefix: &str, limit: usize)
+    -> core::result::Result<Batch, StoreError>;
     /// Hoeveel verzoeken deze store tot nu toe verstuurde (elke LIST-pagina,
-    /// elke herkansing), als hij dat telt: het onderhoud rekent dan per echt
-    /// verzoek af. Standaard niets; dan schat het onderhoud per call.
-    fn requests(&self) -> Option<u64> {
-        None
+    /// elke herkansing): het onderhoud rekent per echt verzoek af.
+    ///
+    /// Verplicht, zonder standaard: een wrapper geeft de telling van zijn
+    /// store door. `None` is voor een store die geen verzoeken verstuurt
+    /// (een map, een toetsstore); het onderhoud schat dan per call.
+    fn requests(&self) -> Option<u64>;
+}
+/// [`Store::list_batch`] voor een store zonder pagina's (een map op een
+/// host, een toetsstore): de hele prefix ([`Store::list`], tot [`MAX_COMMITS`]
+/// sleutels), daarna afgekapt. Niet voor een store waar elke pagina een
+/// verzoek is.
+pub fn whole_batch<S: Store + ?Sized>(
+    store: &mut S,
+    prefix: &str,
+    limit: usize,
+) -> core::result::Result<Batch, StoreError> {
+    if limit == 0 {
+        return Err(StoreError::Limit);
     }
+    let mut objects = store.list(prefix, MAX_COMMITS)?;
+    let more = objects.len() > limit;
+    objects.truncate(limit);
+    Ok(Batch { objects, more })
+}
+/// [`Store::directories_after`] voor een store zonder pagina's: alle
+/// kindprefixen ([`Store::directories`]), daarna gefilterd en afgekapt.
+pub fn whole_directories_after<S: Store + ?Sized>(
+    store: &mut S,
+    prefix: &str,
+    after: &str,
+    limit: usize,
+) -> core::result::Result<(Vec<String>, bool), StoreError> {
+    let mut all = store.directories(prefix, MAX_COMMITS)?;
+    all.sort_unstable();
+    all.retain(|child| child.as_str() > after);
+    let more = all.len() > limit;
+    all.truncate(limit);
+    Ok((all, more))
 }
 /// Begrensd samenvoegen, zodat sleutels niet tijdens publicatie onbegrensd groeien.
 pub fn key(prefix: &str, suffix: &str) -> Result<String> {

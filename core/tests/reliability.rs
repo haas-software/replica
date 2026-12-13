@@ -120,6 +120,24 @@ impl Store for FaultStore {
     fn delete(&mut self, key: &str) -> core::result::Result<(), StoreError> {
         self.call("delete", key, |b| b.delete(key))
     }
+    fn list_batch(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> core::result::Result<replica_core::object::Batch, replica_core::object::StoreError> {
+        replica_core::object::whole_batch(self, prefix, limit)
+    }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), replica_core::object::StoreError> {
+        replica_core::object::whole_directories_after(self, prefix, after, limit)
+    }
+    fn requests(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[test]

@@ -44,17 +44,19 @@ store call failed, the call, its key and what the store said
 refused request the reason is the operation, the key, the status and the S3
 error code, never the body).
 
-**A host that wraps the S3 store must forward four methods** besides the
-required ones: `list_batch` (now returns `Batch`, with `more` as the store
-says it; the default reads the whole prefix), `directories_after` (a page of
-generations in one request; the default lists them all and fails above
-65,536), `requests` (the maintenance pays per request really sent; without
-it, per call) and `detail`. A wrapper that leaves them out compiles, and
-pays for it in calls.
+**A host that wraps a store implements three more `Store` methods**, which
+have no default, so a wrapper without them does not compile: `list_batch`
+(returns `Batch`, with `more` as the store says it), `directories_after` (a
+page of generations in one request) and `requests` (the maintenance pays per
+request really sent). A wrapper forwards all three, and `detail` too (that
+one has a default; without it a failure line has no reason). A directory on
+a host or a test store uses `object::whole_batch`,
+`object::whole_directories_after` and `None`.
 
-Generation cleanup starts once a day and then goes on round after round, a
-page of 1,000 generations at a time from oldest to newest, until it has
-passed them all; a failure ends that day's sweep. An expired generation of
+Generation cleanup starts once a day per database and then goes on round
+after round, a page of 1,000 generations at a time from oldest to newest,
+until it has passed them all. A transport error only costs that round; any
+other failure ends that day's sweep. An expired generation of
 22 objects costs about 23 calls, so 17,861 of them (easybase, 13 Dec 2026)
 are some 410,000 calls: 53 hours of rounds, spread over the days on which
 they expire. Complete generations stay for the retention (28 days).
@@ -62,7 +64,8 @@ they expire. Complete generations stay for the retention (28 days).
 After an invalidation (a write outside the VFS, a gap, damage in the store)
 a fresh snapshot waits until 15 minutes after the start of the generation it
 replaces (`Config::snapshot_wait`). `Group` reports that once as
-`step=snapshot-held`. A fault that invalidates every publication makes at
+`step=snapshot-held`. A flush does not wait (`Replica::capture_closing`),
+and proven damage in the store skips the wait once. A fault that invalidates every publication makes at
 most four generations an hour, not two a minute.
 
 Until lean v3.3.1 is tagged, `Cargo.toml` patches `leans3` to a local

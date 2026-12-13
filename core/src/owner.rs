@@ -54,7 +54,7 @@ use crate::{
     Error, Result,
     capture::{Capture, Plan},
     local::Name,
-    maintenance::{self, Budget, Fence, Known, Report, Schedule, Task},
+    maintenance::{self, Budget, Fence, Known, Report, Schedule, Sweep, Task},
     marker::{LocalMarker, Marker},
     object::{Store, StoreError},
     prepare::{self, Reason},
@@ -95,7 +95,7 @@ pub struct Config {
     /// Expliciete toestemming voor lokale adoptie zonder bestaande marker.
     pub adopt_local: bool,
     /// Seconden na het begin van een generatie waarin een invalidatie nog
-    /// geen verse snapshot krijgt, standaard [`SNAPSHOT_S`].
+    /// geen verse snapshot krijgt, standaard [`SNAPSHOT_S`], hoogstens een dag.
     pub snapshot_wait: i64,
 }
 impl Config {
@@ -130,6 +130,7 @@ impl Config {
             || self.retention == 0
             || self.generation > i64::MAX as u64
             || self.retention > i64::MAX as u64
+            || !(0..=86_400).contains(&self.snapshot_wait)
         {
             return Err(Error::State);
         }
@@ -202,6 +203,15 @@ pub struct Replica {
     /// Een verse snapshot wacht ([`SNAPSHOT_S`]): de seconden die de host
     /// nog te horen krijgt, nul als hij ze al hoorde.
     held: Option<i64>,
+    /// De laatste invalidatie was bewezen schade in de store: die wacht één
+    /// keer niet. `skipped`: wanneer dat het laatst gebruikt is.
+    repair: bool,
+    skipped: Option<Time>,
+    /// Deze capture is die van een flush: zij wacht niet.
+    closing: bool,
+    /// Waar de opruiming van de generaties van deze database is, tussen twee
+    /// rondes.
+    sweep: Sweep,
     /// Wat de eigenaar van zijn generatie in de store weet; `None` zolang een
     /// ronde het heeft, en tot de eerste ronde van een leven of een generatie.
     known: Option<Known>,
@@ -640,6 +650,10 @@ impl Replica {
             maintenance_at: None,
             failures: 0,
             held: None,
+            repair: false,
+            skipped: None,
+            closing: false,
+            sweep: Sweep::default(),
             known: None,
             pending: false,
             maintaining: false,
@@ -793,9 +807,24 @@ impl Replica {
                 self.pending = true;
                 Ok(Some(publication))
             }
+            // Een snapshot die wacht, is geen geslaagde beurt.
+            Ok(None) if self.held.is_some() => Ok(None),
             Ok(None) => self.done(Ok(Synced::default()), now).map(|_| None),
             Err(e) => self.done(Err(e), now).map(|_| None),
         }
+    }
+    /// [`Replica::capture`] vóór een sluiting (een flush): een verse snapshot
+    /// na een invalidatie wacht dan niet op [`SNAPSHOT_S`]. Wat nu niet
+    /// gepubliceerd wordt, heeft een andere node straks niet.
+    pub fn capture_closing<B: Storage>(
+        &mut self,
+        b: &mut B,
+        now: Time,
+    ) -> Result<Option<Publication>> {
+        self.closing = true;
+        let captured = self.capture(b, now);
+        self.closing = false;
+        captured
     }
     /// Stap 3, in rust: de uitkomst van [`Publication::send`].
     ///
@@ -902,17 +931,22 @@ impl Replica {
         // Wat de eigenaar weet, geldt voor één generatie.
         let generation = st.marker.value.generation.as_str();
         let known = self.known.take().filter(|k| k.generation() == generation);
-        let known = match known {
+        let mut known = match known {
             Some(known) => known,
             None => Known::new(generation)?,
         };
-        if !known.wants(&self.config.schedule, now)? {
+        // De opruiming van generaties is van de database: zij gaat mee met
+        // de ronde en komt terug, wat de eigenaar verder ook vergeet.
+        known.sweep = core::mem::take(&mut self.sweep);
+        let wants = known.wants(&self.config.schedule, now);
+        let allowed = wants.and_then(|wants| match wants {
+            true => self.right.check(b).map(|()| true),
+            false => Ok(false),
+        });
+        if allowed != Ok(true) {
+            self.sweep = core::mem::take(&mut known.sweep);
             self.known = Some(known);
-            return Ok(None);
-        }
-        if let Err(e) = self.right.check(b) {
-            self.known = Some(known);
-            return Err(e);
+            return allowed.map(|_| None);
         }
         let sealed = Time::unix(now.seconds(), 0)?;
         if sealed > st.marker.value.sealed_at {
@@ -948,7 +982,9 @@ impl Replica {
     ) -> Result<Synced> {
         // Vóór de lening: ook als de SQL-kant niet in rust is, is de taak terug.
         self.maintaining = false;
-        self.known = Some(job.known);
+        let mut known = job.known;
+        self.sweep = core::mem::take(&mut known.sweep);
+        self.known = Some(known);
         let state = Rc::clone(&self.state);
         let mut st = rest(&state)?;
         match result {
@@ -977,6 +1013,7 @@ impl Replica {
     /// zolang de tip van de store die nog is, blijft de lokale database bij
     /// een volgend openen de waarheid.
     fn invalidate<B: Storage>(&mut self, st: &mut State, b: &mut B, damaged: bool) -> Result {
+        self.repair = damaged;
         let mut local = LocalMarker::new(self.config.path, st.marker.value.restart()?)?;
         // Eerst duurzaam besluiten; pas dan de onbetrouwbare trackingstaat loslaten.
         let tracking = Tracking::new(self.config.path, self.config.pages)?;
@@ -1085,15 +1122,31 @@ impl Replica {
         // Een verse snapshot na een invalidatie, kort na het begin van de
         // generatie die zij vervangt: wachten. De vorige blijft het
         // herstelpunt, de writes staan lokaal.
-        let replaced = st.marker.value.previous.first().map(|m| m.started_at);
-        let age = replaced.map(|started| now.seconds() - started.seconds());
-        match age.filter(|_| st.marker.value.generation.is_empty()) {
-            Some(age) if (0..self.config.snapshot_wait).contains(&age) => {
-                self.held = Some(self.held.map_or(self.config.snapshot_wait - age, |_| 0));
+        // Het begin van die generatie staat in de marker ([`Marker::restart`]);
+        // een marker van vóór 4.0.3 heeft alleen de vorige complete.
+        let wait = self.config.snapshot_wait;
+        let m = &st.marker.value;
+        let replaced = m
+            .previous
+            .first()
+            .map_or(m.started_at, |p| p.started_at.max(m.started_at));
+        let age = now.seconds().saturating_sub(replaced.seconds());
+        let fresh = m.generation.is_empty() && replaced != Time::ZERO && !self.closing;
+        if fresh && (0..wait).contains(&age) {
+            // Bewezen schade in de store wacht één keer niet: tot de nieuwe
+            // snapshot staat, is er geen heel herstelpunt. Een herhaling
+            // binnen de wachttijd wacht wel.
+            let since = self.skipped.map(|at| now.seconds() - at.seconds());
+            let free = self.repair && since.is_none_or(|since| since >= wait);
+            self.repair = false;
+            if !free {
+                // Nul: de host hoorde het al.
+                self.held = Some(if self.held == Some(0) { 0 } else { wait - age });
                 return Ok(None);
             }
-            _ => self.held = None,
+            self.skipped = Some(now);
         }
+        self.held = None;
         if st.marker.value.uncertain != 0 {
             // Een intentie die niet meer te versturen is (haar record of
             // spool ging verloren): de sequence komt vrij. Landde haar

@@ -49,6 +49,8 @@ pub(crate) struct Bucket {
     pub flying: Vec<(String, Vec<u8>, bool)>,
     /// Every call that reached the store: PUT, GET, DELETE and LIST.
     pub calls: usize,
+    /// The prefix of every listing, in order.
+    pub listed: Vec<String>,
     /// A store that gives short pages: at most this many keys per
     /// `list_batch`, with "there is more".
     pub page: Option<usize>,
@@ -165,6 +167,7 @@ impl Store for Bucket {
         limit: usize,
     ) -> core::result::Result<Vec<Object>, StoreError> {
         self.calls += 1;
+        self.listed.push(prefix.into());
         let v: Vec<_> = self
             .data
             .range(prefix.to_string()..)
@@ -189,6 +192,7 @@ impl Store for Bucket {
         limit: usize,
     ) -> core::result::Result<Batch, StoreError> {
         self.calls += 1;
+        self.listed.push(prefix.into());
         // A first batch of at most a page is one request, and that may be
         // a short page; a larger one follows the pages to its limit.
         let limit = match self.page {
@@ -211,6 +215,17 @@ impl Store for Bucket {
             objects,
             more: found.next().is_some(),
         })
+    }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), replica_core::object::StoreError> {
+        replica_core::object::whole_directories_after(self, prefix, after, limit)
+    }
+    fn requests(&self) -> Option<u64> {
+        None
     }
 }
 #[derive(Clone, Default)]

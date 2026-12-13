@@ -73,6 +73,24 @@ impl Store for Delayed {
     fn list(&mut self, prefix: &str, limit: usize) -> Result<Vec<Object>, StoreError> {
         self.bucket.list(prefix, limit)
     }
+    fn list_batch(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> core::result::Result<replica_core::object::Batch, replica_core::object::StoreError> {
+        replica_core::object::whole_batch(self, prefix, limit)
+    }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), replica_core::object::StoreError> {
+        replica_core::object::whole_directories_after(self, prefix, after, limit)
+    }
+    fn requests(&self) -> Option<u64> {
+        None
+    }
 }
 fn sql<B: Storage>(r: &Replica, fs: &mut B, heap: &mut [u64], sql: &CStr) {
     let mut vfs = r.vfs(fs).unwrap();

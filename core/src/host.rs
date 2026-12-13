@@ -209,6 +209,24 @@ impl Store for Dir {
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
     }
+    fn list_batch(
+        &mut self,
+        prefix: &str,
+        limit: usize,
+    ) -> core::result::Result<crate::object::Batch, crate::object::StoreError> {
+        crate::object::whole_batch(self, prefix, limit)
+    }
+    fn directories_after(
+        &mut self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> core::result::Result<(Vec<String>, bool), crate::object::StoreError> {
+        crate::object::whole_directories_after(self, prefix, after, limit)
+    }
+    fn requests(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// De hop-lease als bestand in een lokale map.

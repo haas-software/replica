@@ -87,8 +87,13 @@ impl Marker {
     /// review van v4: een invalidatie schreef alleen `repair_from`, een
     /// sleutel die sindsdien niet meer geschreven wordt en bij het lezen van
     /// een oudere marker genegeerd).
+    ///
+    /// `started_at` blijft het begin van de generatie die de nieuwe poging
+    /// vervangt, ook als die niet compleet werd: daar telt de wachttijd van
+    /// een verse snapshot vanaf ([`crate::owner::Config::snapshot_wait`]),
+    /// ook na een herstart. Een herhaling houdt het begin van de eerste.
     pub fn restart(&self) -> Result<Self> {
-        let mut next = Self::new(&self.destination, "", Time::ZERO)?;
+        let mut next = Self::new(&self.destination, "", self.started_at)?;
         let base = if self.complete {
             Some(self)
         } else {

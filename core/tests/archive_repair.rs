@@ -272,6 +272,14 @@ fn a_fault_that_invalidates_every_publication_makes_four_generations_an_hour() {
     );
     assert!(refused >= generations.len() - 1, "{refused} refused");
     assert_eq!(told, generations.len() - 1, "one line per wait");
+    // The generations are swept once a day per database, not once per
+    // generation: nine generations, one listing of them.
+    let sweeps = store
+        .listed
+        .iter()
+        .filter(|prefix| prefix.ends_with("/generations/"))
+        .count();
+    assert_eq!(sweeps, 1);
     // The last one is whole: a restore gives the local database.
     support::sync(&mut r, &mut fs, &mut store, at(15 * 481 + 900)).ok();
     support::sync(&mut r, &mut fs, &mut store, at(15 * 482 + 900)).unwrap();
@@ -280,4 +288,125 @@ fn a_fault_that_invalidates_every_publication_makes_four_generations_an_hour() {
         stored(&mut store, &generation),
         fs.cold().data("db").unwrap()
     );
+}
+
+/// Derde review van 4.0.3 (13-12-2026): een snapshot die wacht, is geen
+/// geslaagde beurt (de status loopt niet door), en de capture van een flush
+/// wacht niet: wat een nette sluiting niet publiceert, heeft een andere node
+/// niet.
+#[test]
+fn a_held_snapshot_is_not_a_synced_turn_and_a_flush_does_not_wait() {
+    let mut fs = Fs::default();
+    let mut store = Bucket::default();
+    let mut r = Replica::prepare(
+        &mut fs,
+        &mut store,
+        support::writer(),
+        config(),
+        at(0),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let mut header = vec![0; 1024];
+    header[..16].copy_from_slice(b"SQLite format 3\0");
+    header[16..18].copy_from_slice(&512u16.to_be_bytes());
+    write(&mut r, &mut fs, 0, &header);
+    support::sync(&mut r, &mut fs, &mut store, at(1)).unwrap();
+    let old = r.try_marker().unwrap().generation.clone();
+    let id = fs.open(c"db", OpenFlags(2)).unwrap();
+    fs.write(id, 24, &99u32.to_be_bytes()).unwrap();
+    fs.sync(id, 3).unwrap();
+    fs.close(id).unwrap();
+    assert_eq!(
+        support::sync(&mut r, &mut fs, &mut store, at(60)).err(),
+        Some(Error::ForeignWrite)
+    );
+    let synced = r.status().synced;
+    for t in [61, 120, 300] {
+        assert!(r.capture(&mut fs, at(t)).unwrap().is_none(), "held at {t}");
+        assert_eq!(r.status().synced, synced, "not a synced turn");
+        assert!(r.has_changes());
+    }
+    assert_eq!(r.snapshot_held(), Some(900 - 300));
+    assert_eq!(r.snapshot_held(), None, "told once");
+    let publication = r
+        .capture_closing(&mut fs, at(301))
+        .unwrap()
+        .expect("a flush takes the snapshot");
+    let sent = publication.send(&mut fs, &mut store);
+    assert!(
+        r.acknowledge(&mut fs, publication, sent, at(301))
+            .unwrap()
+            .published
+    );
+    let new = r.try_marker().unwrap().generation.clone();
+    assert_ne!(new, old);
+    assert_eq!(stored(&mut store, &new), fs.cold().data("db").unwrap());
+    // A wait of more than a day is refused.
+    let mut c = config();
+    c.snapshot_wait = 86_401;
+    let refused = Replica::prepare(
+        &mut Fs::default(),
+        &mut Bucket::default(),
+        support::writer(),
+        c,
+        at(0),
+        |_, _| Ok(()),
+    );
+    assert_eq!(refused.err(), Some(Error::State));
+}
+/// Bewezen schade in de store wacht één keer niet (zonder nieuwe snapshot is
+/// er geen heel herstelpunt); een herhaling binnen de wachttijd wacht wel,
+/// gerekend vanaf het begin van de generatie die zij vervangt.
+#[test]
+fn proven_damage_skips_the_wait_once() {
+    let mut fs = Fs::default();
+    let mut store = Bucket::default();
+    let mut r = Replica::prepare(
+        &mut fs,
+        &mut store,
+        support::writer(),
+        config(),
+        at(0),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    let mut header = vec![0; 1024];
+    header[..16].copy_from_slice(b"SQLite format 3\0");
+    header[16..18].copy_from_slice(&512u16.to_be_bytes());
+    write(&mut r, &mut fs, 0, &header);
+    support::sync(&mut r, &mut fs, &mut store, at(1)).unwrap();
+    let first = r.try_marker().unwrap().generation.clone();
+    let damage = |store: &mut Bucket, generation: &str| {
+        let prefix = replication::generation_prefix(NS, generation).unwrap();
+        store
+            .data
+            .insert(format!("{prefix}snapshot"), b"broken".to_vec());
+    };
+    // The audit two minutes into this life finds the snapshot broken.
+    damage(&mut store, &first);
+    assert_eq!(
+        support::sync(&mut r, &mut fs, &mut store, at(130)).err(),
+        Some(Error::Corrupt)
+    );
+    support::sync(&mut r, &mut fs, &mut store, at(131)).unwrap();
+    let second = r.try_marker().unwrap().generation.clone();
+    assert!(
+        second != first && r.try_marker().unwrap().complete,
+        "at once"
+    );
+    // The new generation breaks too, two minutes later (the round after a
+    // failed one waits that long): this one waits, until a quarter after
+    // the start of the second.
+    damage(&mut store, &second);
+    assert_eq!(
+        support::sync(&mut r, &mut fs, &mut store, at(260)).err(),
+        Some(Error::Corrupt)
+    );
+    for t in [261, 600, 1000] {
+        support::sync(&mut r, &mut fs, &mut store, at(t)).unwrap();
+        assert!(r.try_marker().unwrap().generation.is_empty(), "held at {t}");
+    }
+    support::sync(&mut r, &mut fs, &mut store, at(131 + 900)).unwrap();
+    assert!(r.try_marker().unwrap().complete);
 }
