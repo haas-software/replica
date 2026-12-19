@@ -1,6 +1,7 @@
 //! Native SQLite met een exclusieve eigenaar en een door de aanroeper geleende VFS.
 //!
-//! De C-engine krijgt een vaste heap, geen libc-bestandsfuncties en geen threads.
+//! De C-engine krijgt een vaste heap, geen libc-bestandsfuncties en geen eigen
+//! threads.
 //! De veilige verbinding- en statement-API leent die boot-runtime; RAII sluit
 //! ook bij vergeten handvatten de resterende C-objecten voordat de heap vrijkomt.
 //!
@@ -15,16 +16,17 @@
 //! verbindingen, elk op een eigen `applib::stacktask`, die parkeren en elkaar
 //! afwisselen terwijl hun I/O loopt.
 //!
-//! Waarom dat veilig is, met `SQLITE_THREADSAFE=0` en zonder mutex:
+//! Waarom dat veilig is. SQLite is gebouwd met `SQLITE_THREADSAFE=2`
+//! ("multi-thread") en krijgt van de C-shim echte mutexen (spinsloten in
+//! `c/bridge.c`):
 //!
-//! 1. SQLite belooft in threadsafe=2 ("multi-thread") dat verbindingen op
-//!    *echt gelijktijdige* threads veilig zijn, zolang één verbinding (met
-//!    haar statements) nooit op twee threads tegelijk loopt. Coroutines op één
-//!    core zijn strikt minder gelijktijdig: er loopt altijd precies één stack,
-//!    en een wissel gebeurt alleen op een punt dat wij kiezen. Wat threadsafe=2
-//!    met mutexen beschermt (de VFS-lijst, de PRNG, de geheugenstatistiek,
-//!    memsys5, de gedeelde pcache1-groep), wordt hier nooit halverwege een
-//!    wijziging onderbroken, want daar staat geen parkeerpunt.
+//! 1. SQLite belooft in threadsafe=2 dat verbindingen op *echt gelijktijdige*
+//!    threads veilig zijn, zolang één verbinding (met haar statements) nooit
+//!    op twee threads tegelijk loopt. Wat verbindingen delen (de VFS-lijst, de
+//!    PRNG, de geheugenstatistiek, memsys5, de gedeelde pcache1-groep) staat
+//!    onder SQLite's statische mutexen. Coroutines op één core zijn strikt
+//!    minder gelijktijdig: er loopt altijd precies één stack, en een wissel
+//!    gebeurt alleen op een punt dat wij kiezen.
 //! 2. Parkeren gebeurt alleen in een VFS-blad: een callback van één verbinding
 //!    naar haar eigen opslag (`Storage::read` en verwanten, en de
 //!    progresscallback `cooperate`). Op dat moment staat SQLite midden in een
@@ -33,26 +35,38 @@
 //!    van pcache1: die roept de pager vóór of ná zijn I/O aan, en
 //!    `pagerStress` (de spill) loopt via `sqlite3PcacheFetchStress` buiten de
 //!    pcache1-methoden. Met `SQLITE_ENABLE_MEMORY_MANAGEMENT` deelt pcache1
-//!    één groep tussen alle verbindingen (`separateCache = 0`, ook in een
-//!    threadsafe build); een andere verbinding kan daaruit alleen een
-//!    *ongepinde schone* pagina recyclen, en de pagina waarin een geparkeerde
-//!    verbinding leest of schrijft, is gepind. Dat is exact het model dat
-//!    threadsafe=1/2 met de LRU-mutex toestaat.
+//!    één groep tussen alle verbindingen (`separateCache = 0`); een andere
+//!    verbinding kan daaruit alleen een *ongepinde schone* pagina recyclen,
+//!    en de pagina waarin een geparkeerde verbinding leest of schrijft, is
+//!    gepind. Een geparkeerde taak houdt dus ook geen mutex vast, en dat
+//!    moet: een mutex is een spinslot, en een tweede taak op dezelfde core
+//!    zou er voor altijd op wachten. Het bewijs per kritieke sectie staat in
+//!    `docs/port.md` ("SQLite's mutexen"); de toets `held` telt het na in
+//!    elke opslagcallback.
 //! 3. De C-shim heeft geen globale staat die dat tegenspreekt: de callbacks
 //!    staan per verbinding in haar eigen VFS (`pAppData`), de naam van een
 //!    tijdelijk bestand komt uit de entropie van die verbinding en staat in
 //!    het bestand zelf, de progresshandler krijgt de callbacks van zijn eigen
 //!    verbinding mee, en de enige globale tellers (de VFS-lijst, het
-//!    volgnummer van een VFS-naam) worden alleen in open en sluiten geraakt,
-//!    nooit over een parkeerpunt heen. De PRNG van SQLite zaait één keer via
-//!    de standaard-VFS, dus de opslag van de engine parkeert niet in
-//!    `random` of `unix_millis` (geen [`asynchronous::Bridge`] doet dat).
+//!    volgnummer van een VFS-naam) staan onder `SQLITE_MUTEX_STATIC_APP1` en
+//!    worden alleen in open en sluiten geraakt, nooit over een parkeerpunt
+//!    heen. De PRNG van SQLite zaait één keer via de standaard-VFS; dat
+//!    gebeurt in [`Engine::initialize`], vóór er een verbinding is.
 //!
 //! Wie ervoor zorgt dat een opslag nooit herintreedt in *dezelfde* verbinding
 //! en dat een verbinding maar op één stack loopt: het type (`Connection` is
 //! `!Send`, `open_with` leent de opslag exclusief) en `applib::stacktask`
 //! (één stack per taak). Een opslag mag wél parkeren terwijl een andere
 //! verbinding verder SQL doet; dat is de bedoeling.
+//!
+//! # Meer cores
+//!
+//! Een [`Engine`] is `Sync`: meer cores (op de host: threads) mogen er
+//! tegelijk verbindingen op openen met [`Engine::open_with`]. Een
+//! [`Connection`] blijft `!Send`: ze wordt geopend, gebruikt en gesloten op
+//! één core. Starten ([`Engine::initialize`]) en stoppen (de drop van de
+//! engine) doet één core, terwijl geen andere in SQLite is. De heap en de
+//! paginapool blijven één geheel voor alle cores.
 #![no_std]
 #![cfg_attr(
     test,
@@ -72,6 +86,8 @@ pub mod asynchronous;
 mod callbacks;
 pub mod compress;
 mod ffi;
+#[cfg(test)]
+mod held;
 #[cfg(feature = "std")]
 pub mod host;
 pub mod lz;
@@ -130,19 +146,30 @@ pub(crate) fn check(code: i32) -> Result {
 /// De unieke procesruntime; de heap en opslag blijven exclusief geleend.
 ///
 /// # Invariants
-/// SQLite is single-threaded; dit type is niet `Send` of `Sync`. C bewaart geen
-/// verwijzing naar dit verplaatsbare handvat, alleen naar de geleende buffers.
+/// Dit type is `Sync` en niet `Send`: de core die de runtime start, stopt hem
+/// ook; andere cores lenen hem gedeeld voor [`Engine::open_with`]. C bewaart
+/// geen verwijzing naar dit verplaatsbare handvat, alleen naar de geleende
+/// buffers.
 pub struct Engine<'a, B: Storage> {
     _owner: PhantomData<(&'a mut B, &'a mut [u64], *mut ())>,
 }
+// SAFETY: Via `&Engine` zijn alleen `open_with` en `open_read_only_with`
+// bereikbaar. Die raken `B` en de heap niet vanuit Rust. In C staat alles wat
+// verbindingen delen onder SQLite's mutexen (`SQLITE_THREADSAFE=2`) of onder
+// die van de shim (`c/bridge.c`). De callbacks naar `B` (de standaard-VFS)
+// lopen alleen in `initialize` (het zaad van de PRNG), op de verbinding uit
+// `Engine::open` (`&mut self`) en in de drop; geen van de drie kan vanaf een
+// andere core, want het type is niet `Send`. De verbinding die een andere
+// core opent is `!Send` en blijft daar.
+unsafe impl<B: Storage> Sync for Engine<'_, B> {}
 impl<'a, B: Storage> Engine<'a, B> {
     /// Initialiseert de unieke SQLite-runtime tijdens de bootfase.
     ///
     /// # Safety
     /// Er mag in dit proces geen andere SQLite-runtime actief zijn of tegelijk
-    /// worden gestart. Alle SQLite-calls blijven op deze eigenaar-thread; ook
-    /// opslagcallbacks mogen niet in SQLite herintreden. Deze voorwaarde hoort
-    /// bij de boot-schil, omdat SQLite zelf procesglobale C-staat bevat.
+    /// worden gestart. Opslagcallbacks mogen niet in SQLite herintreden. Deze
+    /// voorwaarde hoort bij de boot-schil, omdat SQLite zelf procesglobale
+    /// C-staat bevat.
     pub unsafe fn initialize(heap: &'a mut [u64], backend: &'a mut B) -> Result<Self> {
         // SAFETY: Dezelfde voorwaarden, doorgegeven aan de aanroeper.
         unsafe { Self::initialize_paged(heap, backend, 4096) }
@@ -213,7 +240,8 @@ impl<'a, B: Storage> Engine<'a, B> {
     /// leeft. De C-shim registreert een eigen VFS `replica-<n>` met de
     /// callbacks van `backend`; sluiten haalt die weer weg. `backend` mag in
     /// zijn callbacks parkeren (een [`asynchronous::Bridge`] op een eigen
-    /// stack) terwijl een andere verbinding van deze engine SQL doet.
+    /// stack) terwijl een andere verbinding van deze engine SQL doet, op
+    /// dezelfde core of op een andere.
     pub fn open_with<'e, B2: Storage>(
         &'e self,
         path: &CStr,
@@ -267,7 +295,8 @@ impl<B: Storage> Drop for Engine<'_, B> {
 ///
 /// Uit [`Engine::open`] leent ze de hele runtime exclusief; uit
 /// [`Engine::open_with`] de engine gedeeld en haar eigen opslag `B`
-/// exclusief. `!Send` en `!Sync`: een verbinding loopt op één stack.
+/// exclusief. `!Send` en `!Sync`: een verbinding loopt op één stack, op de
+/// core die haar opende.
 pub struct Connection<'e, 'a, B: Storage> {
     pub(crate) raw: *mut c_void,
     cache: statement::StatementCache,

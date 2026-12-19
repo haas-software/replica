@@ -79,7 +79,10 @@ fn main() -> Result<(), BuildError> {
             "-fno-builtin",
             "-DNDEBUG",
             "-DSQLITE_OS_OTHER=1",
-            "-DSQLITE_THREADSAFE=0",
+            // Meer cores tegelijk in SQLite, elke verbinding op één core. Met
+            // SQLITE_OS_OTHER kiest SQLite zelf mutexen die niets doen; de
+            // echte (spinsloten) zet bridge.c bij de start.
+            "-DSQLITE_THREADSAFE=2",
             "-DSQLITE_OMIT_AUTOINIT",
             "-DSQLITE_ZERO_MALLOC",
             "-DSQLITE_ENABLE_MEMSYS5",
@@ -92,8 +95,8 @@ fn main() -> Result<(), BuildError> {
             // Onder de soft heap limit (bridge.c) geeft de paginacache schone
             // pagina's terug in plaats van NOMEM.
             // De soft heap limit telt alleen met de geheugenstatistiek aan
-            // (anders loopt malloc buiten mallocWithAlarm om); zonder mutexen
-            // kost die teller niets.
+            // (anders loopt malloc buiten mallocWithAlarm om); die teller
+            // staat onder dezelfde mutex als de heap (STATIC_MEM).
             "-DSQLITE_ENABLE_MEMORY_MANAGEMENT",
             "-DSQLITE_MAX_WORKER_THREADS=0",
             "-I../vendor/sqlite",

@@ -35,6 +35,8 @@ unsafe extern "C" {
         db: *mut *mut c_void,
     ) -> c_int;
     pub(crate) fn replica_sqlite_close(db: *mut c_void);
+    #[cfg(test)]
+    pub(crate) fn replica_sqlite_held() -> c_int;
     pub(crate) fn sqlite3_exec(
         db: *mut c_void,
         sql: *const c_char,

@@ -27,4 +27,7 @@ int replica_sqlite_open_read_only(const char *path, sqlite3 **db);
 /* Een verbinding met een eigen VFS (`replica-<n>`) over deze callbacks. */
 int replica_sqlite_open_with(const char *path, const ReplicaStorage *storage, int readonly, sqlite3 **db);
 void replica_sqlite_close(sqlite3 *db);
+/* Voor toetsen: hoeveel statische SQLite-mutexen deze core of thread nu
+ * vasthoudt. In een opslagcallback hoort dat nul te zijn. */
+int replica_sqlite_held(void);
 #endif

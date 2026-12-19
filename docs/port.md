@@ -57,13 +57,76 @@ SQLITE_INTERRUPT, waarna engine/statements op hun eigen stack worden gesloten.
 `Task::new` blijft unsafe: de aanroeper bewijst voldoende stackruimte en moet
 na Cancelled terugkeren. De slot-heap heeft geen guard pages. SQLite's unieke
 globale C-initialisatie is eveneens expliciet unsafe. Daarbuiten gebruikt de
-app veilige handvatten; engine/verbinding/statement zijn geen Send/Sync.
+app veilige handvatten. Verbinding en statement zijn geen Send/Sync; de engine
+is Sync en niet Send (zie "SQLite's mutexen").
 
 `tools/qemu-persist.py` bewijst op HopOS/QEMU dat originele én herstelde
 databases een harde emulatorstop overleven, met apps met de MMU aan
 (`applib::mmu`). Hij test ook annuleren/heropenen. Dezelfde app linkt voor
 ARM64 en RISC-V. Details/logs staan in de README. Volumeoverdracht zit in
 HopOS/Hop.
+
+## SQLite's mutexen: meer cores op één engine
+
+SQLite is gebouwd met `SQLITE_THREADSAFE=2`. Een `Engine` is `Sync`: meer
+cores van één app mogen er tegelijk verbindingen op openen
+(`Engine::open_with`). Een `Connection` is `!Send`: openen, gebruiken en
+sluiten op één core. Starten en stoppen van de engine doet één core, alleen.
+Er is één heap en één paginapool voor alle cores.
+
+Met `SQLITE_OS_OTHER` kiest SQLite zelf mutexen die niets doen
+(`sqlite3.c:18419-18427`). `sqlite/c/bridge.c` zet de echte, vóór elke andere
+config (`SQLITE_CONFIG_MUTEX` in `replica_sqlite_init`): een spinslot op een
+C11-atomic, met de houder erin. De houder is de core (aarch64: `MPIDR_EL1`,
+zoals applib; riscv64: één core per slot) en op de host de thread. De twaalf
+statische mutexen zijn gewoon, een dynamische is gewoon of recursief naar wat
+SQLite vraagt.
+
+**De regel: een taak parkeert nooit met een SQLite-mutex in de hand.** Een
+spinslot wacht door te draaien. Parkeert een taak in een opslagcallback met een
+mutex, dan wacht een tweede taak op dezelfde core er voor altijd op.
+`bridge.c` maakt daar een trap van (`mutex_take`: de core ziet zichzelf als
+houder van een gewone mutex), geen stille hang. Wie SQLite of de shim wijzigt,
+houdt dus elke sectie onder een mutex vrij van opslagcallbacks (`Storage::*`,
+`cooperate`), en gebruikt voor eigen globale staat `SQLITE_MUTEX_STATIC_APP1`
+of een atomic, kort en zonder aanroep erin.
+
+Het bewijs, per mutex, voor de gevendorde SQLite 3.53.4 (`vendor/sqlite`, de
+hashes in `SOURCE.json`; regelnummers van `sqlite3.c`). Bij een nieuwe
+SQLite-versie loopt iemand deze lijst opnieuw na.
+
+| Mutex | Secties | Aanroepen naar buiten |
+| --- | --- | --- |
+| `STATIC_MAIN` | VFS-lijst: `sqlite3_vfs_find` 27665-27670, `_register` 27710-27720, `_unregister` 27734-27736; `sqlite3_initialize` 187608-187626 en 187695-187702; `removeFromSharingList` 76066-76085 | geen (lijstwerk; in `initialize` de heap) |
+| `STATIC_MEM` | `sqlite3Malloc` 31778-31780, `sqlite3_free` 31873-31877, `sqlite3Realloc` 32004-32027, de heapgrenzen 31580-31592 en 31620-31628, `sqlite3_status64` 25160-25166 | memsys5. Het alarm laat de mutex eerst los (`sqlite3MallocAlarm` 31696-31698). memsys5 neemt zelf geen mutex zolang de geheugenstatistiek aan staat (29914-29917) |
+| `STATIC_LRU` | elke pcache1-methode: 58464-58866 (`pcache1Create` tot `pcache1Destroy`), `sqlite3PcacheReleaseMemory` 58925-58935 | alleen de heap, en daarvoor laat pcache1 de mutex los (58131-58137, 58232-58236). In heel `pcache1.c` (57683-58965) staat geen VFS- of pager-aanroep; de spill (`pagerStress`) loopt erbuiten |
+| `STATIC_PMEM` | `pcache1Alloc` 58030-58053, `pcache1Free` 58068-58086 | geen |
+| `STATIC_PRNG` | `sqlite3_randomness` 35437-35479 | **het zaad: `xRandomness` van de standaard-VFS (35456), één keer.** `replica_sqlite_init` zaait daarom zelf, vóór er een verbinding of tweede core is; daarna is deze sectie alleen rekenwerk |
+| `STATIC_VFS1` (= `TEMPDIR`) | `PRAGMA temp_store_directory` 145810-145838 | **`xAccess` van de verbinding (145817) als de pragma een waarde zet: de ene uitzondering, zie hieronder** |
+| `STATIC_OPEN`, mutex per `BtShared` | 75847-76046, 72945-73025 | alleen met shared cache; die staat uit (geen URI's, geen `SQLITE_OPEN_SHAREDCACHE`) |
+| `STATIC_VFS1` in memdb, mutex per memdb | 55502-55537, 55865-55908 | alleen op de VFS `memdb`; elke verbinding opent op haar eigen VFS |
+| `STATIC_MAIN` voor auto-extensies | 144010-144122 | niet aangeroepen |
+| dynamisch: de init-mutex (recursief) | `sqlite3_initialize` 187617, 187648-187690 | alleen bij de start: `sqlite3_os_init` registreert de VFS, geen opslagcallback |
+| dynamisch: `db->mutex` | - | bestaat niet: elke verbinding opent met `SQLITE_OPEN_NOMUTEX` (`open_on`; `sqlite3.c:190755`) |
+| `STATIC_APP1` (de shim) | `connection`, `vfs_list`, `vfs_count` in `bridge.c` | geen: de open en het sluiten zelf lopen erbuiten |
+
+**De uitzondering:** `PRAGMA temp_store_directory = '...'` vraagt `exists` aan
+de opslag met `STATIC_VFS1` in de hand. De pragma is verouderd en heeft hier
+geen betekenis (de VFS kent geen mappen); geen app mag hem uitvoeren. Twee
+taken die hem tegelijk op één core doen, lopen in de trap. De shim blokkeert
+hem niet.
+
+De toets `sqlite/src/held.rs` telt het na: in elke opslagcallback (alle twaalf
+soorten, met spill, sorter naar tijdelijke bestanden, rollback en `VACUUM`)
+houdt de aanroeper nul statische mutexen vast, behalve het zaad in
+`initialize` en de pragma hierboven. `sqlite/tests/cores.rs` draait vier
+threads op één engine (inserts, scans, een tweede verbinding open en dicht);
+met `SQLITE_THREADSAFE=0` gaf dat SIGSEGV.
+
+Gemeten op één thread (19-12-2026, host, release, beste van 150 rondes, laptop
+onder load): 30.000 inserts 13,7 → 14,1 ms, 30.000 keer prepare 27,4 → 27,9 ms,
+een sortering per record 33,4 → 35,2 ms; 100.000 inserts en 200 scans met I/O
+vallen in de ruis.
 
 ## Contracten per module
 

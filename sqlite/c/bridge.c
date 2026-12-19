@@ -11,6 +11,11 @@
 #include "bridge.h"
 #include <string.h>
 #include <limits.h>
+#include <stdatomic.h>
+#if __STDC_HOSTED__
+#include <pthread.h>
+#include <sched.h>
+#endif
 #ifndef SQLITE_TEMP_FILE_PREFIX
 #define SQLITE_TEMP_FILE_PREFIX "etilqs_"
 #endif
@@ -36,6 +41,20 @@ struct ReplicaVfs {
  ReplicaVfs *next;
  char name[32];
 };
+/* De globale staat van deze shim, en wie hem beschermt nu meer cores tegelijk
+ * in SQLite mogen zijn (SQLITE_THREADSAFE=2, zie de mutexen hieronder):
+ *
+ * - `backend`, `vfs`, `active`, `cache_pages`, `app`: alleen geschreven in
+ *   replica_sqlite_init en replica_sqlite_end. Die lopen alleen (het
+ *   unsafe-contract van Engine::initialize, en Drop van de engine: er leeft
+ *   dan geen verbinding en geen lening meer). Daartussen alleen gelezen.
+ *   `vfs.pNext` is van SQLite (zijn VFS-lijst, onder STATIC_MAIN).
+ * - `connection`, `vfs_list`, `vfs_count` en `db`/`next` van een ReplicaVfs:
+ *   onder `app` (SQLITE_MUTEX_STATIC_APP1). Kort, zonder aanroep erin: geen
+ *   SQLite-call, geen opslagcallback, dus nooit over een parkeerpunt heen.
+ * - `statics`: de mutexen zelf (atomics).
+ * - `base`, `methods`, `mutexes`, `dead`: const.
+ * runtime.c heeft geen staat. */
 static ReplicaStorage backend;
 /* De ene verbinding op de standaard-VFS (Engine::open). */
 static sqlite3 *connection;
@@ -47,6 +66,109 @@ static int active;
 /* De paginacache in pagina's: de pool uit replica_sqlite_init, en de
  * cache_size waarmee elke verbinding opent. */
 static int cache_pages;
+/* SQLITE_MUTEX_STATIC_APP1, gezet in replica_sqlite_init. */
+static sqlite3_mutex *app;
+
+/* De mutexen van SQLite. Met SQLITE_OS_OTHER kiest SQLite voor
+ * SQLITE_THREADSAFE=2 zelf MUTEX_NOOP (sqlite3.c:18419-18427); deze methoden
+ * vervangen die bij de start (SQLITE_CONFIG_MUTEX).
+ *
+ * Een mutex is een spinslot: `owner` is nul (vrij) of de identiteit van de
+ * houder. Op HopOS is dat de core (er is geen thread onder een taak), op de
+ * host de thread. Wachten is draaien; er is niets om op te slapen. Dat mag
+ * alleen omdat een houder nooit parkeert: elke kritieke sectie van SQLite
+ * onder deze mutexen is kort en roept geen opslagcallback aan (het bewijs
+ * per sectie staat in docs/port.md, "SQLite's mutexen"). Parkeert een taak
+ * toch met een mutex in de hand en vraagt een andere taak op dezelfde core
+ * hem, dan ziet die zichzelf als houder: bij een gewone mutex is dat een
+ * trap (anders draait de core voor altijd), bij een recursieve telt hij op. */
+struct sqlite3_mutex {
+ atomic_uintptr_t owner;
+ /* Alleen van de houder: hoe vaak hij een recursieve mutex nam. */
+ unsigned depth;
+ /* SQLITE_MUTEX_FAST of SQLITE_MUTEX_RECURSIVE; een statische is FAST. */
+ int id;
+};
+/* SQLITE_MUTEX_STATIC_MAIN (2) tot en met SQLITE_MUTEX_STATIC_VFS3 (13). */
+#define STATIC_MUTEXES (SQLITE_MUTEX_STATIC_VFS3-SQLITE_MUTEX_STATIC_MAIN+1)
+static sqlite3_mutex statics[STATIC_MUTEXES];
+
+/* Wie hier loopt; nooit nul. Verschillende gelijktijdige cores of threads
+ * geven verschillende waarden. */
+static uintptr_t self(void) {
+#if __STDC_HOSTED__
+ return (uintptr_t)pthread_self();
+#elif defined(__aarch64__)
+ /* De MPIDR-affiniteit, zoals applib (arch::core_id) en zijn allocatorslot. */
+ uint64_t v;
+ __asm__("mrs %0, mpidr_el1":"=r"(v));
+ return (uintptr_t)(v&0xFFFFFF)+1;
+#elif defined(__riscv)
+ /* Eén core per slot op riscv64 (applib: geen SMP-apps). */
+ return 1;
+#else
+#error "geen core-identiteit voor dit target"
+#endif
+}
+static void relax(unsigned *spins) {
+#if __STDC_HOSTED__
+ /* Een thread kan de core kwijt zijn met de mutex in de hand. */
+ if(++*spins>=1024){*spins=0;sched_yield();}
+#else
+ (void)spins;
+#endif
+#if defined(__aarch64__)
+ __asm__ volatile("yield");
+#elif defined(__x86_64__)
+ __asm__ volatile("pause");
+#endif
+}
+static int mutex_take(sqlite3_mutex *m,int wait) {
+ uintptr_t me=self(),seen=0;
+ unsigned spins=0;
+ while(!atomic_compare_exchange_weak_explicit(&m->owner,&seen,me,memory_order_acquire,memory_order_relaxed)){
+  if(seen==me){
+   if(m->id==SQLITE_MUTEX_RECURSIVE){++m->depth;return SQLITE_OK;}
+   if(!wait)return SQLITE_BUSY;
+   /* Een taak op deze core parkeerde met deze mutex in de hand. */
+   __builtin_trap();
+  }
+  if(seen && !wait)return SQLITE_BUSY;
+  while(atomic_load_explicit(&m->owner,memory_order_relaxed))relax(&spins);
+  seen=0;
+ }
+ m->depth=1;
+ return SQLITE_OK;
+}
+static int mutex_init(void) {return SQLITE_OK;}
+static int mutex_end(void) {return SQLITE_OK;}
+static sqlite3_mutex *mutex_alloc(int id) {
+ if(id>=SQLITE_MUTEX_STATIC_MAIN)return id<=SQLITE_MUTEX_STATIC_VFS3?&statics[id-SQLITE_MUTEX_STATIC_MAIN]:0;
+ if(id<0)return 0;
+ /* SQLite vraagt een dynamische mutex pas na de start van zijn heap. */
+ sqlite3_mutex *m=sqlite3_malloc((int)sizeof(*m));
+ if(m){atomic_init(&m->owner,0);m->depth=0;m->id=id;}
+ return m;
+}
+static void mutex_free(sqlite3_mutex *m) {sqlite3_free(m);}
+static void mutex_enter(sqlite3_mutex *m) {(void)mutex_take(m,1);}
+static int mutex_try(sqlite3_mutex *m) {return mutex_take(m,0);}
+static void mutex_leave(sqlite3_mutex *m) {
+ if(--m->depth==0)atomic_store_explicit(&m->owner,0,memory_order_release);
+}
+static int mutex_held(sqlite3_mutex *m) {return atomic_load_explicit(&m->owner,memory_order_relaxed)==self();}
+static int mutex_notheld(sqlite3_mutex *m) {return !mutex_held(m);}
+static const sqlite3_mutex_methods mutexes={
+ .xMutexInit=mutex_init,.xMutexEnd=mutex_end,.xMutexAlloc=mutex_alloc,.xMutexFree=mutex_free,
+ .xMutexEnter=mutex_enter,.xMutexTry=mutex_try,.xMutexLeave=mutex_leave,
+ .xMutexHeld=mutex_held,.xMutexNotheld=mutex_notheld
+};
+int replica_sqlite_held(void) {
+ int n=0;
+ uintptr_t me=self();
+ for(int i=0;i<STATIC_MUTEXES;++i)n+=atomic_load_explicit(&statics[i].owner,memory_order_relaxed)==me;
+ return n;
+}
 
 static ReplicaStorage *storage_of(sqlite3_vfs *vfs) {return (ReplicaStorage *)vfs->pAppData;}
 
@@ -154,13 +276,17 @@ static int vfs_time(sqlite3_vfs *vfs,double *out) {
  if(rc==SQLITE_OK)*out=(double)millis/86400000.0;
  return rc;
 }
-static sqlite3_vfs vfs={
+/* Het sjabloon van elke VFS. Een eigen VFS kopieert dit, niet `vfs`: diens
+ * pNext schrijft SQLite bij elke registratie, ook vanaf een andere core. */
+static const sqlite3_vfs base={
  .iVersion=2,.szOsFile=sizeof(ReplicaFile),.mxPathname=255,.zName="replica",.pAppData=&backend,
  .xOpen=vfs_open,.xDelete=vfs_delete,.xAccess=vfs_access,.xFullPathname=vfs_path,
  .xRandomness=vfs_random,.xSleep=vfs_sleep,.xCurrentTime=vfs_time,.xCurrentTimeInt64=vfs_time64
 };
+/* De standaard-VFS `replica`. */
+static sqlite3_vfs vfs;
 /* Ook memdb-initialisatie zoekt de standaard-VFS tijdens initialize. */
-int sqlite3_os_init(void){return sqlite3_vfs_register(&vfs,1);}
+int sqlite3_os_init(void){vfs=base;return sqlite3_vfs_register(&vfs,1);}
 int sqlite3_os_end(void){return SQLITE_OK;}
 
 int replica_sqlite_init(void *heap,int bytes,int page_size,const ReplicaStorage *storage) {
@@ -173,7 +299,9 @@ int replica_sqlite_init(void *heap,int bytes,int page_size,const ReplicaStorage 
   * een app hoeft niets te zetten. GEMETEN 04-10: 24 MiB cache_size liet in
   * een heap van 64 MiB maar een paar MiB voor de sorter over, die daardoor
   * PMA's van enkele MiB schreef en in meer lagen moest mergen. */
- int hdr=0,rc=sqlite3_config(SQLITE_CONFIG_PCACHE_HDRSZ,&hdr);
+ /* De mutexen eerst, vóór elke andere config. */
+ int hdr=0,rc=sqlite3_config(SQLITE_CONFIG_MUTEX,&mutexes);
+ if(rc==SQLITE_OK)rc=sqlite3_config(SQLITE_CONFIG_PCACHE_HDRSZ,&hdr);
  if(rc!=SQLITE_OK)return rc;
  /* Een slot per pagina van de paginamaat van de app (standaard 4 KiB): een
   * grotere pagina past niet in een slot en komt uit memsys5, tegen het dubbele;
@@ -207,6 +335,13 @@ int replica_sqlite_init(void *heap,int bytes,int page_size,const ReplicaStorage 
   * de sorter naar zijn tempbestand en geeft de paginacache pagina's terug
   * boven de pool, en gaat de transactie door. */
  sqlite3_soft_heap_limit64((bytes-pool)-(bytes-pool)/16);
+ app=sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
+ /* De PRNG nu zaaien, niet bij het eerste gebruik: SQLite leest het zaad via
+  * de standaard-VFS met STATIC_PRNG in de hand (sqlite3.c:35437-35456). Hier
+  * is er nog geen tweede taak of core, en de opslag van de engine wordt zo
+  * nooit vanaf een andere core aangeroepen. */
+ unsigned char seed;
+ sqlite3_randomness(1,&seed);
  active=1;
  return SQLITE_OK;
 }
@@ -240,23 +375,28 @@ static void close_raw(sqlite3 *db) {
 /* Haalt een eigen VFS uit de lijst en geeft haar geheugen terug. Alleen
  * nadat haar verbinding gesloten is: SQLite leest pAppData tot het laatst. */
 static void vfs_drop(ReplicaVfs *v) {
+ sqlite3_mutex_enter(app);
  for(ReplicaVfs **p=&vfs_list;*p;p=&(*p)->next){
   if(*p==v){*p=v->next;break;}
  }
+ sqlite3_mutex_leave(app);
  sqlite3_vfs_unregister(&v->vfs);
  sqlite3_free(v);
 }
 void replica_sqlite_close(sqlite3 *db) {
  if(!db)return;
  close_raw(db);
- if(connection==db){connection=0;return;}
- for(ReplicaVfs *v=vfs_list;v;v=v->next){
-  if(v->db==db){vfs_drop(v);return;}
- }
+ ReplicaVfs *v=0;
+ sqlite3_mutex_enter(app);
+ if(connection==db)connection=0;
+ else for(v=vfs_list;v && v->db!=db;v=v->next){}
+ sqlite3_mutex_leave(app);
+ if(v)vfs_drop(v);
 }
 void replica_sqlite_end(void) {
  if(!active)return;
- /* Wat nog open is, werd vergeten; haar eigenaar kan al weg zijn. */
+ /* Wat nog open is, werd vergeten; haar eigenaar kan al weg zijn. End loopt
+  * alleen (zie de globale staat hierboven), dus de lijst zonder `app`. */
  while(vfs_list){
   ReplicaVfs *v=vfs_list;
   v->storage=dead;
@@ -267,6 +407,7 @@ void replica_sqlite_end(void) {
  sqlite3_vfs_unregister(&vfs);
  sqlite3_shutdown();
  memset(&backend,0,sizeof(backend));
+ app=0;
  active=0;
 }
 /* De progresshandler krijgt de callbacks van zijn eigen verbinding mee. */
@@ -302,10 +443,18 @@ static int open_on(const char *path,sqlite3 **db,int readonly,const char *vfs_na
  if(rc!=SQLITE_OK){close_raw(*db);*db=0;}
  return rc;
 }
+/* Engine::open leent de hele engine exclusief: er loopt geen tweede open. */
 static int open_default(const char *path,sqlite3 **db,int readonly) {
- if(!active || connection)return SQLITE_MISUSE;
+ if(!active)return SQLITE_MISUSE;
+ sqlite3_mutex_enter(app);
+ int busy=connection!=0;
+ sqlite3_mutex_leave(app);
+ if(busy)return SQLITE_MISUSE;
  int rc=open_on(path,db,readonly,"replica",&backend);
- if(rc==SQLITE_OK)connection=*db;
+ if(rc!=SQLITE_OK)return rc;
+ sqlite3_mutex_enter(app);
+ connection=*db;
+ sqlite3_mutex_leave(app);
  return rc;
 }
 int replica_sqlite_open(const char *path,sqlite3 **db) {return open_default(path,db,0);}
@@ -317,18 +466,25 @@ int replica_sqlite_open_with(const char *path,const ReplicaStorage *storage,int 
  if(!v)return SQLITE_NOMEM;
  memset(v,0,sizeof(*v));
  v->storage=*storage;
- v->vfs=vfs;
+ v->vfs=base;
  v->vfs.pAppData=&v->storage;
- v->vfs.pNext=0;
- sqlite3_snprintf((int)sizeof v->name,v->name,"replica-%llu",(unsigned long long)++vfs_count);
+ sqlite3_mutex_enter(app);
+ uint64_t n=++vfs_count;
+ sqlite3_mutex_leave(app);
+ sqlite3_snprintf((int)sizeof v->name,v->name,"replica-%llu",(unsigned long long)n);
  v->vfs.zName=v->name;
  int rc=sqlite3_vfs_register(&v->vfs,0);
  if(rc!=SQLITE_OK){sqlite3_free(v);return rc;}
+ sqlite3_mutex_enter(app);
  v->next=vfs_list;
  vfs_list=v;
+ sqlite3_mutex_leave(app);
+ /* Zonder `app`: open leest en schrijft, dus parkeert. */
  rc=open_on(path,db,readonly,v->name,&v->storage);
  if(rc!=SQLITE_OK){vfs_drop(v);return rc;}
+ sqlite3_mutex_enter(app);
  v->db=*db;
+ sqlite3_mutex_leave(app);
  return SQLITE_OK;
 }
 /* TRANSIENT kopieert bindings: geen geleende Rust-buffer blijft in C hangen. */
