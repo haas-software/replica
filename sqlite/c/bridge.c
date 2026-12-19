@@ -253,7 +253,14 @@ static int vfs_open(sqlite3_vfs *vfs,const char *name,sqlite3_file *file,int fla
  return SQLITE_OK;
 }
 static int vfs_delete(sqlite3_vfs *vfs,const char *name,int sync_dir) {ReplicaStorage *s=storage_of(vfs);return s->remove(s->context,name,sync_dir);}
-static int vfs_access(sqlite3_vfs *vfs,const char *name,int flags,int *found) {ReplicaStorage *s=storage_of(vfs);(void)flags;return s->exists(s->context,name,found);}
+/* READWRITE vraagt alleen PRAGMA temp_store_directory, of een map schrijfbaar
+ * is, met STATIC_VFS1 in de hand (sqlite3.c:145810-145838). De VFS kent geen
+ * mappen: het antwoord is nee, zonder de opslag te vragen (die parkeert). */
+static int vfs_access(sqlite3_vfs *vfs,const char *name,int flags,int *found) {
+ if(flags==SQLITE_ACCESS_READWRITE){*found=0;return SQLITE_OK;}
+ ReplicaStorage *s=storage_of(vfs);
+ return s->exists(s->context,name,found);
+}
 static int vfs_path(sqlite3_vfs *vfs,const char *name,int n,char *out) {
  (void)vfs;
  size_t size=strlen(name);

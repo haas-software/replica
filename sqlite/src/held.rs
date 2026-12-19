@@ -167,16 +167,16 @@ fn no_storage_callback_runs_with_a_mutex_held() {
         let mut y = engine.open_with(c"db", &mut b).unwrap();
         work(&mut x, 40_000);
         work(&mut y, 4_000);
-        // De ene bekende uitzondering (docs/port.md): deze pragma vraagt
-        // `exists` met STATIC_TEMPDIR in de hand. Geen app mag hem gebruiken.
-        assert!(y.execute(c"PRAGMA temp_store_directory='x'").is_err());
+        // Deze pragma vraagt SQLite's VFS om een map met STATIC_VFS1 in de
+        // hand (docs/port.md). De VFS zegt zelf nee, zonder de opslag: ook
+        // voor een naam die bestaat is het "not a writable directory".
+        assert!(y.execute(c"PRAGMA temp_store_directory='db'").is_err());
     }
     // Het zaad van de PRNG: één keer, in `initialize`, onder STATIC_PRNG.
     assert_eq!(engine_store.held[RANDOM], 1);
     assert_eq!(engine_store.held(), 1, "{:?}", engine_store.held);
     assert_eq!(a.held(), 0, "{:?}", a.held);
-    assert_eq!(b.held[EXISTS], 1);
-    assert_eq!(b.held(), 1, "{:?}", b.held);
+    assert_eq!(b.held(), 0, "{:?}", b.held);
     // De toets zag elk soort callback echt lopen.
     for kind in [
         OPEN, CLOSE, READ, WRITE, TRUNCATE, SYNC, SIZE, REMOVE, EXISTS, RANDOM, TIME, COOPERATE,

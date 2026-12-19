@@ -20,6 +20,17 @@ fn integrity<B: Storage>(db: &mut Connection<'_, '_, B>) {
     assert!(!s.step().unwrap());
 }
 
+/// `PRAGMA temp_store_directory` faalt met "not a writable directory" en laat
+/// de waarde leeg.
+fn memory_free_pragma<B: Storage>(db: &mut Connection<'_, '_, B>) -> bool {
+    let refused = db
+        .execute(c"PRAGMA temp_store_directory='test.db'")
+        .is_err();
+    // Zonder waarde geeft de pragma geen rij.
+    let mut s = db.prepare(c"PRAGMA temp_store_directory").unwrap();
+    refused && !s.step().unwrap()
+}
+
 /// Alle initialisaties zitten bewust in één test: SQLite heeft globale C-staat.
 #[test]
 fn native_sqlite_contract() {
@@ -76,6 +87,9 @@ fn native_sqlite_contract() {
         assert!(db.prepare(c"SELECT 1; SELECT 2").is_err());
         assert!(db.prepare(c"  ").is_err());
         assert!(db.execute(c"broken syntax").is_err());
+        // De VFS kent geen mappen: ook een naam die bestaat is er geen, en de
+        // opslag wordt er niet naar gevraagd (docs/port.md, "SQLite's mutexen").
+        assert!(memory_free_pragma(&mut db));
         integrity(&mut db);
         // Ook vergeten statements moeten verdwijnen voordat de heap vrijkomt.
         std::mem::forget(db.prepare(c"SELECT * FROM item").unwrap());

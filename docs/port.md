@@ -102,7 +102,7 @@ SQLite-versie loopt iemand deze lijst opnieuw na.
 | `STATIC_LRU` | elke pcache1-methode: 58464-58866 (`pcache1Create` tot `pcache1Destroy`), `sqlite3PcacheReleaseMemory` 58925-58935 | alleen de heap, en daarvoor laat pcache1 de mutex los (58131-58137, 58232-58236). In heel `pcache1.c` (57683-58965) staat geen VFS- of pager-aanroep; de spill (`pagerStress`) loopt erbuiten |
 | `STATIC_PMEM` | `pcache1Alloc` 58030-58053, `pcache1Free` 58068-58086 | geen |
 | `STATIC_PRNG` | `sqlite3_randomness` 35437-35479 | **het zaad: `xRandomness` van de standaard-VFS (35456), één keer.** `replica_sqlite_init` zaait daarom zelf, vóór er een verbinding of tweede core is; daarna is deze sectie alleen rekenwerk |
-| `STATIC_VFS1` (= `TEMPDIR`) | `PRAGMA temp_store_directory` 145810-145838 | **`xAccess` van de verbinding (145817) als de pragma een waarde zet: de ene uitzondering, zie hieronder** |
+| `STATIC_VFS1` (= `TEMPDIR`) | `PRAGMA temp_store_directory` 145810-145838 | `xAccess` van de verbinding (145817) met `SQLITE_ACCESS_READWRITE`, alleen hier gebruikt. `vfs_access` antwoordt dan zelf "nee" zonder de opslag te vragen: de VFS kent geen mappen, de pragma geeft "not a writable directory" |
 | `STATIC_OPEN`, mutex per `BtShared` | 75847-76046, 72945-73025 | alleen met shared cache; die staat uit (geen URI's, geen `SQLITE_OPEN_SHAREDCACHE`) |
 | `STATIC_VFS1` in memdb, mutex per memdb | 55502-55537, 55865-55908 | alleen op de VFS `memdb`; elke verbinding opent op haar eigen VFS |
 | `STATIC_MAIN` voor auto-extensies | 144010-144122 | niet aangeroepen |
@@ -110,16 +110,10 @@ SQLite-versie loopt iemand deze lijst opnieuw na.
 | dynamisch: `db->mutex` | - | bestaat niet: elke verbinding opent met `SQLITE_OPEN_NOMUTEX` (`open_on`; `sqlite3.c:190755`) |
 | `STATIC_APP1` (de shim) | `connection`, `vfs_list`, `vfs_count` in `bridge.c` | geen: de open en het sluiten zelf lopen erbuiten |
 
-**De uitzondering:** `PRAGMA temp_store_directory = '...'` vraagt `exists` aan
-de opslag met `STATIC_VFS1` in de hand. De pragma is verouderd en heeft hier
-geen betekenis (de VFS kent geen mappen); geen app mag hem uitvoeren. Twee
-taken die hem tegelijk op één core doen, lopen in de trap. De shim blokkeert
-hem niet.
-
 De toets `sqlite/src/held.rs` telt het na: in elke opslagcallback (alle twaalf
 soorten, met spill, sorter naar tijdelijke bestanden, rollback en `VACUUM`)
 houdt de aanroeper nul statische mutexen vast, behalve het zaad in
-`initialize` en de pragma hierboven. `sqlite/tests/cores.rs` draait vier
+`initialize`. `sqlite/tests/cores.rs` draait vier
 threads op één engine (inserts, scans, een tweede verbinding open en dicht);
 met `SQLITE_THREADSAFE=0` gaf dat SIGSEGV.
 
