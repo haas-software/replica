@@ -61,10 +61,19 @@
 //!
 //! # Meer cores
 //!
-//! Een [`Engine`] is `Sync`: meer cores (op de host: threads) mogen er
-//! tegelijk verbindingen op openen met [`Engine::open_with`]. Een
-//! [`Connection`] blijft `!Send`: ze wordt geopend, gebruikt en gesloten op
-//! één core. Starten ([`Engine::initialize`]) en stoppen (de drop van de
+//! De start kiest één keer met [`Threads`] ([`Engine::initialize_with`]):
+//!
+//! - [`Threads::One`] (ook [`Engine::initialize`] en
+//!   [`Engine::initialize_paged`]): alles op de core die de engine startte.
+//!   SQLite neemt dan geen enkele mutex (`SQLITE_CONFIG_SINGLETHREAD`) en één
+//!   core betaalt niets. Een andere core die een verbinding opent, krijgt
+//!   [`Error::MISUSE`].
+//! - [`Threads::Many`]: meer cores (op de host: threads) mogen tegelijk
+//!   verbindingen openen met [`Engine::open_with`], onder de spinsloten.
+//!
+//! Een [`Engine`] is `Sync`; delen over cores heeft alleen zin met
+//! `Threads::Many`. Een [`Connection`] blijft `!Send`: ze wordt geopend,
+//! gebruikt en gesloten op één core. Starten en stoppen (de drop van de
 //! engine) doet één core, terwijl geen andere in SQLite is. De heap en de
 //! paginapool blijven één geheel voor alle cores.
 #![no_std]
@@ -143,6 +152,18 @@ pub(crate) fn check(code: i32) -> Result {
     }
 }
 
+/// Hoeveel cores (op de host: threads) tegelijk in SQLite mogen zijn; gekozen
+/// bij de start van de engine ([`Engine::initialize_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Threads {
+    /// Eén core: elke verbinding wordt geopend op de core die de engine
+    /// startte. SQLite neemt geen mutexen. Een open vanaf een andere core
+    /// faalt met [`Error::MISUSE`].
+    One,
+    /// Meer cores tegelijk, elke verbinding op één core. SQLite's mutexen zijn
+    /// spinsloten (`c/bridge.c`).
+    Many,
+}
 /// De unieke procesruntime; de heap en opslag blijven exclusief geleend.
 ///
 /// # Invariants
@@ -154,9 +175,12 @@ pub struct Engine<'a, B: Storage> {
     _owner: PhantomData<(&'a mut B, &'a mut [u64], *mut ())>,
 }
 // SAFETY: Via `&Engine` zijn alleen `open_with` en `open_read_only_with`
-// bereikbaar. Die raken `B` en de heap niet vanuit Rust. In C staat alles wat
-// verbindingen delen onder SQLite's mutexen (`SQLITE_THREADSAFE=2`) of onder
-// die van de shim (`c/bridge.c`). De callbacks naar `B` (de standaard-VFS)
+// bereikbaar. Die raken `B` en de heap niet vanuit Rust. Met `Threads::Many`
+// staat in C alles wat verbindingen delen onder SQLite's mutexen
+// (`SQLITE_THREADSAFE=2`) of onder die van de shim (`c/bridge.c`). Met
+// `Threads::One` zijn er geen mutexen, en weigert de shim elke open vanaf een
+// andere core dan die van de start (`SQLITE_MISUSE`), dus er komt geen tweede
+// core in SQLite. De callbacks naar `B` (de standaard-VFS)
 // lopen alleen in `initialize` (het zaad van de PRNG), op de verbinding uit
 // `Engine::open` (`&mut self`) en in de drop; geen van de drie kan vanaf een
 // andere core, want het type is niet `Send`. De verbinding die een andere
@@ -188,6 +212,21 @@ impl<'a, B: Storage> Engine<'a, B> {
         backend: &'a mut B,
         page_size: u32,
     ) -> Result<Self> {
+        // SAFETY: Dezelfde voorwaarden, doorgegeven aan de aanroeper.
+        unsafe { Self::initialize_with(heap, backend, page_size, Threads::One) }
+    }
+    /// Als [`Engine::initialize_paged`], met de keuze voor één of meer cores
+    /// ([`Threads`]). `initialize` en `initialize_paged` nemen
+    /// [`Threads::One`].
+    ///
+    /// # Safety
+    /// Als [`Engine::initialize`].
+    pub unsafe fn initialize_with(
+        heap: &'a mut [u64],
+        backend: &'a mut B,
+        page_size: u32,
+        threads: Threads,
+    ) -> Result<Self> {
         let bytes = heap
             .len()
             .checked_mul(8)
@@ -198,7 +237,13 @@ impl<'a, B: Storage> Engine<'a, B> {
         // SAFETY: De aanroeper bewijst de unieke boot-runtime; heap en B zijn geleend
         // tot Drop. De C-shim kopieert callbacks voordat deze stackwaarde verdwijnt.
         check(unsafe {
-            ffi::replica_sqlite_init(heap.as_mut_ptr().cast(), bytes, page_size, &callbacks)
+            ffi::replica_sqlite_init(
+                heap.as_mut_ptr().cast(),
+                bytes,
+                page_size,
+                i32::from(threads == Threads::Many),
+                &callbacks,
+            )
         })?;
         Ok(Self {
             _owner: PhantomData,
@@ -241,7 +286,9 @@ impl<'a, B: Storage> Engine<'a, B> {
     /// callbacks van `backend`; sluiten haalt die weer weg. `backend` mag in
     /// zijn callbacks parkeren (een [`asynchronous::Bridge`] op een eigen
     /// stack) terwijl een andere verbinding van deze engine SQL doet, op
-    /// dezelfde core of op een andere.
+    /// dezelfde core of, met [`Threads::Many`], op een andere. Op een engine
+    /// met [`Threads::One`] faalt een open vanaf een andere core dan die van
+    /// de start met [`Error::MISUSE`].
     pub fn open_with<'e, B2: Storage>(
         &'e self,
         path: &CStr,

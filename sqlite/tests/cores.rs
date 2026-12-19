@@ -9,7 +9,7 @@
 //!
 //! De lange versies draaien op verzoek, het liefst ook in release:
 //! `cargo test --release -p replica-sqlite --test cores -- --ignored --nocapture`.
-use replica_sqlite::{Connection, Engine, Storage, Value, host::Dir};
+use replica_sqlite::{Connection, Engine, Error as SqlError, Storage, Threads, Value, host::Dir};
 use std::{
     error::Error,
     ffi::CStr,
@@ -32,6 +32,8 @@ const BATCH: i64 = 1_000;
 const SIDE_EVERY: i64 = 5_000;
 
 struct Load {
+    /// `Threads::Many`, of `Threads::One` voor de meting op één thread.
+    mode: Threads,
     threads: usize,
     rows: i64,
     scans: usize,
@@ -134,7 +136,7 @@ fn run(name: &str, load: &Load) -> Fallible<Vec<Took>> {
     let mut engine_dir = Dir::volatile(root.join("engine"))?;
     // SAFETY: De enige SQLite-runtime in dit proces (RUNTIME); geen thread is
     // in SQLite tijdens de start en de drop.
-    let engine = unsafe { Engine::initialize(&mut heap, &mut engine_dir) }?;
+    let engine = unsafe { Engine::initialize_with(&mut heap, &mut engine_dir, 4096, load.mode) }?;
     let started = Instant::now();
     let took = if load.threads == 1 {
         // Zonder thread ertussen: dezelfde meting als op één core.
@@ -185,6 +187,7 @@ fn run(name: &str, load: &Load) -> Fallible<Vec<Took>> {
 #[test]
 fn four_threads_share_one_engine() -> Fallible {
     let load = Load {
+        mode: Threads::Many,
         threads: 4,
         rows: 20_000,
         scans: 20,
@@ -198,6 +201,7 @@ fn four_threads_share_one_engine() -> Fallible {
 #[ignore = "lang: draai op verzoek, drie keer, ook in release"]
 fn four_threads_share_one_engine_long() -> Fallible {
     let load = Load {
+        mode: Threads::Many,
         threads: 4,
         rows: 100_000,
         scans: 200,
@@ -205,14 +209,50 @@ fn four_threads_share_one_engine_long() -> Fallible {
     run("four-long", &load).map(drop)
 }
 
-/// Hetzelfde werk op één thread: wat de mutexen op één core kosten.
+/// Hetzelfde werk op één thread, zonder mutexen (`Threads::One`) en met
+/// (`Threads::Many`): wat de mutexen op één core kosten.
 #[test]
 #[ignore = "meting: draai op verzoek, in release"]
 fn one_thread_timing() -> Fallible {
-    let load = Load {
-        threads: 1,
-        rows: 100_000,
-        scans: 200,
-    };
-    run("one", &load).map(drop)
+    for (name, mode) in [("one", Threads::One), ("one-many", Threads::Many)] {
+        let load = Load {
+            mode,
+            threads: 1,
+            rows: 100_000,
+            scans: 200,
+        };
+        run(name, &load)?;
+    }
+    Ok(())
+}
+
+/// Een engine voor één core heeft geen mutexen: een tweede thread mag er geen
+/// verbinding op openen, de thread van de start wel.
+#[test]
+fn one_core_engine_refuses_a_second_thread() -> Fallible {
+    let _one_runtime = RUNTIME.lock().map_err(|_| "an earlier test failed")?;
+    let root = scratch("refuse")?;
+    let mut heap = vec![0_u64; HEAP_WORDS];
+    let mut engine_dir = Dir::volatile(root.join("engine"))?;
+    // SAFETY: De enige SQLite-runtime in dit proces (RUNTIME).
+    let engine =
+        unsafe { Engine::initialize_with(&mut heap, &mut engine_dir, 4096, Threads::One) }?;
+    let refused = thread::scope(|scope| {
+        let (engine, root) = (&engine, &root);
+        scope
+            .spawn(move || -> Fallible<Option<SqlError>> {
+                let mut dir = Dir::volatile(root.join("other"))?;
+                Ok(engine.open_with(c"db.sqlite", &mut dir).err())
+            })
+            .join()
+            .map_err(|_| "a thread panicked")?
+    })?;
+    assert_eq!(refused, Some(SqlError::MISUSE));
+    let mut dir = Dir::volatile(root.join("own"))?;
+    let mut db = engine.open_with(c"db.sqlite", &mut dir)?;
+    db.execute(c"CREATE TABLE t(x)")?;
+    drop(db);
+    drop(engine);
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
 }

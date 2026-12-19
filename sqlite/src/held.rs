@@ -6,7 +6,7 @@
 //! sectie dat SQLite dat niet doet; deze toets telt het na in elke callback,
 //! met `replica_sqlite_held`. Eén test in deze binary start de C-runtime.
 use crate::{
-    Connection, Engine, FileId, OpenFlags, Result, Storage, Value, ffi,
+    Connection, Engine, FileId, OpenFlags, Result, Storage, Threads, Value, ffi,
     memory::{Memory, Slot},
 };
 use core::ffi::CStr;
@@ -158,7 +158,9 @@ fn no_storage_callback_runs_with_a_mutex_held() {
     let mut heap = vec![0_u64; 1024 * 1024];
     {
         // SAFETY: De enige SQLite-runtime in deze testbinary, op deze thread.
-        let mut engine = unsafe { Engine::initialize(&mut heap, &mut engine_store) }.unwrap();
+        let mut engine =
+            unsafe { Engine::initialize_with(&mut heap, &mut engine_store, 4096, Threads::Many) }
+                .unwrap();
         {
             let mut db = engine.open(c"db").unwrap();
             work(&mut db, 4_000);

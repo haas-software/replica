@@ -236,8 +236,9 @@ This loss is accepted. Combining writes from separate histories is forbidden.
   databases, a fixed heap, compression, cached statements, read-only
   connections and cancellation. Use EXCLUSIVE, DELETE and synchronous=EXTRA.
   The database file is the sole source for capture.
-- A connection stays on one core. Several cores may share the engine
-  (`SQLITE_THREADSAFE=2`, SQLite's mutexes as spinlocks). No task parks
+- A connection stays on one core. The engine start chooses
+  `Threads::One` (no mutexes, one core, the default) or `Threads::Many`:
+  several cores share the engine, SQLite's mutexes as spinlocks. No task parks
   while holding one; `docs/port.md` has the proof per mutex and
   `sqlite/src/held.rs` and `sqlite/tests/cores.rs` test it. EasyFlor
   measured the need on 21 Nov 2026 (4 threads on one engine: SIGSEGV

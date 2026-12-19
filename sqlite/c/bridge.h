@@ -20,7 +20,8 @@ typedef struct {
  int (*time)(void *, int64_t *);
  int (*cooperate)(void *);
 } ReplicaStorage;
-int replica_sqlite_init(void *heap, int bytes, int page_size, const ReplicaStorage *storage);
+/* `cores` nul: één core, SQLite zonder mutexen. Anders: meer cores tegelijk. */
+int replica_sqlite_init(void *heap, int bytes, int page_size, int cores, const ReplicaStorage *storage);
 void replica_sqlite_end(void);
 int replica_sqlite_open(const char *path, sqlite3 **db);
 int replica_sqlite_open_read_only(const char *path, sqlite3 **db);

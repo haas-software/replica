@@ -44,7 +44,8 @@ struct ReplicaVfs {
 /* De globale staat van deze shim, en wie hem beschermt nu meer cores tegelijk
  * in SQLite mogen zijn (SQLITE_THREADSAFE=2, zie de mutexen hieronder):
  *
- * - `backend`, `vfs`, `active`, `cache_pages`, `app`: alleen geschreven in
+ * - `backend`, `vfs`, `active`, `cache_pages`, `app`, `many`, `starter`:
+ *   alleen geschreven in
  *   replica_sqlite_init en replica_sqlite_end. Die lopen alleen (het
  *   unsafe-contract van Engine::initialize, en Drop van de engine: er leeft
  *   dan geen verbinding en geen lening meer). Daartussen alleen gelezen.
@@ -66,8 +67,14 @@ static int active;
 /* De paginacache in pagina's: de pool uit replica_sqlite_init, en de
  * cache_size waarmee elke verbinding opent. */
 static int cache_pages;
-/* SQLITE_MUTEX_STATIC_APP1, gezet in replica_sqlite_init. */
+/* SQLITE_MUTEX_STATIC_APP1, gezet in replica_sqlite_init; nul op een engine
+ * voor één core (`many` is dan nul, en SQLite neemt geen enkele mutex). */
 static sqlite3_mutex *app;
+/* Mogen meer cores tegelijk in SQLite zijn (Threads::Many)? */
+static int many;
+/* De core (host: thread) die de engine startte. Op een engine voor één core
+ * mag alleen hij verbindingen openen. */
+static uintptr_t starter;
 
 /* De mutexen van SQLite. Met SQLITE_OS_OTHER kiest SQLite voor
  * SQLITE_THREADSAFE=2 zelf MUTEX_NOOP (sqlite3.c:18419-18427); deze methoden
@@ -296,7 +303,7 @@ static sqlite3_vfs vfs;
 int sqlite3_os_init(void){vfs=base;return sqlite3_vfs_register(&vfs,1);}
 int sqlite3_os_end(void){return SQLITE_OK;}
 
-int replica_sqlite_init(void *heap,int bytes,int page_size,const ReplicaStorage *storage) {
+int replica_sqlite_init(void *heap,int bytes,int page_size,int cores,const ReplicaStorage *storage) {
  if(active || bytes<65536 || !heap || !storage)return SQLITE_MISUSE;
  if(page_size<512 || page_size>65536 || (page_size&(page_size-1)))return SQLITE_MISUSE;
  /* De paginacache uit een eigen pool: in memsys5 (machten van twee) kost een
@@ -306,8 +313,12 @@ int replica_sqlite_init(void *heap,int bytes,int page_size,const ReplicaStorage 
   * een app hoeft niets te zetten. GEMETEN 04-10: 24 MiB cache_size liet in
   * een heap van 64 MiB maar een paar MiB voor de sorter over, die daardoor
   * PMA's van enkele MiB schreef en in meer lagen moest mergen. */
- /* De mutexen eerst, vóór elke andere config. */
- int hdr=0,rc=sqlite3_config(SQLITE_CONFIG_MUTEX,&mutexes);
+ /* De mutexen eerst, vóór elke andere config. Voor één core: SINGLETHREAD,
+  * dan vraagt SQLite geen enkele mutex aan en kost het slot niets. Voor meer
+  * cores: MULTITHREAD met de spinsloten. Beide elke start opnieuw: de config
+  * van SQLite overleeft een vorige engine in dit proces. */
+ int hdr=0,rc=sqlite3_config(cores?SQLITE_CONFIG_MULTITHREAD:SQLITE_CONFIG_SINGLETHREAD);
+ if(rc==SQLITE_OK)rc=sqlite3_config(SQLITE_CONFIG_MUTEX,&mutexes);
  if(rc==SQLITE_OK)rc=sqlite3_config(SQLITE_CONFIG_PCACHE_HDRSZ,&hdr);
  if(rc!=SQLITE_OK)return rc;
  /* Een slot per pagina van de paginamaat van de app (standaard 4 KiB): een
@@ -342,7 +353,9 @@ int replica_sqlite_init(void *heap,int bytes,int page_size,const ReplicaStorage 
   * de sorter naar zijn tempbestand en geeft de paginacache pagina's terug
   * boven de pool, en gaat de transactie door. */
  sqlite3_soft_heap_limit64((bytes-pool)-(bytes-pool)/16);
- app=sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
+ many=cores!=0;
+ starter=self();
+ app=many?sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1):0;
  /* De PRNG nu zaaien, niet bij het eerste gebruik: SQLite leest het zaad via
   * de standaard-VFS met STATIC_PRNG in de hand (sqlite3.c:35437-35456). Hier
   * is er nog geen tweede taak of core, en de opslag van de engine wordt zo
@@ -452,7 +465,7 @@ static int open_on(const char *path,sqlite3 **db,int readonly,const char *vfs_na
 }
 /* Engine::open leent de hele engine exclusief: er loopt geen tweede open. */
 static int open_default(const char *path,sqlite3 **db,int readonly) {
- if(!active)return SQLITE_MISUSE;
+ if(!active || (!many && self()!=starter))return SQLITE_MISUSE;
  sqlite3_mutex_enter(app);
  int busy=connection!=0;
  sqlite3_mutex_leave(app);
@@ -469,6 +482,8 @@ int replica_sqlite_open_read_only(const char *path,sqlite3 **db) {return open_de
 int replica_sqlite_open_with(const char *path,const ReplicaStorage *storage,int readonly,sqlite3 **db) {
  if(!active || !storage || !db)return SQLITE_MISUSE;
  *db=0;
+ /* Een engine voor één core heeft geen mutexen: een andere core mag er niet in. */
+ if(!many && self()!=starter)return SQLITE_MISUSE;
  ReplicaVfs *v=sqlite3_malloc((int)sizeof(*v));
  if(!v)return SQLITE_NOMEM;
  memset(v,0,sizeof(*v));

@@ -68,9 +68,17 @@ HopOS/Hop.
 
 ## SQLite's mutexen: meer cores op één engine
 
-SQLite is gebouwd met `SQLITE_THREADSAFE=2`. Een `Engine` is `Sync`: meer
-cores van één app mogen er tegelijk verbindingen op openen
-(`Engine::open_with`). Een `Connection` is `!Send`: openen, gebruiken en
+SQLite is gebouwd met `SQLITE_THREADSAFE=2`. De start van de engine kiest één
+keer (`replica_sqlite::Threads`, `Engine::initialize_with`):
+
+- `Threads::One` (ook `initialize` en `initialize_paged`): alles op de core
+  die de engine startte. SQLite neemt geen enkele mutex
+  (`SQLITE_CONFIG_SINGLETHREAD`). Een open vanaf een andere core faalt met
+  `SQLITE_MISUSE`.
+- `Threads::Many`: meer cores van één app mogen tegelijk verbindingen openen
+  (`Engine::open_with`), onder de mutexen hieronder.
+
+Een `Engine` is `Sync`. Een `Connection` is `!Send`: openen, gebruiken en
 sluiten op één core. Starten en stoppen van de engine doet één core, alleen.
 Er is één heap en één paginapool voor alle cores.
 
@@ -117,10 +125,19 @@ houdt de aanroeper nul statische mutexen vast, behalve het zaad in
 threads op één engine (inserts, scans, een tweede verbinding open en dicht);
 met `SQLITE_THREADSAFE=0` gaf dat SIGSEGV.
 
-Gemeten op één thread (19-12-2026, host, release, beste van 150 rondes, laptop
-onder load): 30.000 inserts 13,7 → 14,1 ms, 30.000 keer prepare 27,4 → 27,9 ms,
-een sortering per record 33,4 → 35,2 ms; 100.000 inserts en 200 scans met I/O
-vallen in de ruis.
+Gemeten op één thread (19-12-2026, host, release, om en om, 12 runs per
+variant, laptop onder load 48; beste / mediaan in ms):
+
+| Werk | v4.0.3 | `Threads::One` | `Threads::Many` |
+| --- | --- | --- | --- |
+| 100.000 inserts met I/O | 129 / 224 | 117 / 145 | 110 / 148 |
+| 200 scans met I/O | 5.233 / 5.597 | 4.634 / 5.601 | 4.980 / 5.542 |
+| 30.000 inserts in de cache | 13,8 / 14,0 | 13,9 / 14,1 | 14,0 / 14,2 |
+| 30.000 keer prepare | 27,7 / 28,1 | 28,0 / 28,5 | 28,2 / 28,8 |
+| sortering, een allocatie per record | 33,6 / 34,5 | 34,4 / 50,0 | 35,9 / 37,0 |
+
+Met I/O valt het verschil in de ruis. In de cache kost `Many` 1 tot 7 % en
+`One` 1 tot 2 % (de lege mutex-aanroepen blijven in de C-code staan).
 
 ## Contracten per module
 
