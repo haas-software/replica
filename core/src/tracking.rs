@@ -9,7 +9,7 @@ use crate::{
 };
 use alloc::vec::Vec;
 use core::ffi::CStr;
-use replica_sqlite::{FileId, OpenFlags, Storage};
+use replica_sqlite::{FileId, Lock, OpenFlags, Storage};
 /// De eigenaar bewaart de volledige Replica-marker; deze callback zet Clean=false.
 pub trait CleanMarker<B: Storage> {
     /// Moet duurzaam slagen vóór de eerste databasewrite/truncate na een clean marker.
@@ -425,6 +425,15 @@ impl<B: Storage, M: CleanMarker<B>> Tracked<'_, B, M> {
 impl<B: Storage, M: CleanMarker<B>> Storage for Tracked<'_, B, M> {
     fn cooperate(&mut self) -> replica_sqlite::Result {
         self.storage.cooperate()
+    }
+    fn lock(&mut self, file: FileId, level: Lock) -> replica_sqlite::Result {
+        self.storage.lock(file, level)
+    }
+    fn unlock(&mut self, file: FileId, level: Lock) -> replica_sqlite::Result {
+        self.storage.unlock(file, level)
+    }
+    fn reserved(&mut self, file: FileId) -> replica_sqlite::Result<bool> {
+        self.storage.reserved(file)
     }
     fn open(&mut self, name: &CStr, flags: OpenFlags) -> replica_sqlite::Result<FileId> {
         let main = name == self.tracking.path.cstr().map_err(sqlite_error)?;

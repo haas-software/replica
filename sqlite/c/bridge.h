@@ -19,6 +19,11 @@ typedef struct {
  int (*random)(void *, unsigned char *, int);
  int (*time)(void *, int64_t *);
  int (*cooperate)(void *);
+ /* Sloten op een databasebestand (SQLITE_LOCK_*): lock vraagt hoger,
+  * unlock zakt naar SHARED of NONE, reserved zegt of een ander schrijft. */
+ int (*lock)(void *, uint32_t, int);
+ int (*unlock)(void *, uint32_t, int);
+ int (*reserved)(void *, uint32_t, int *);
 } ReplicaStorage;
 /* `cores` nul: één core, SQLite zonder mutexen. Anders: meer cores tegelijk. */
 int replica_sqlite_init(void *heap, int bytes, int page_size, int cores, const ReplicaStorage *storage);
@@ -26,7 +31,10 @@ void replica_sqlite_end(void);
 int replica_sqlite_open(const char *path, sqlite3 **db);
 int replica_sqlite_open_read_only(const char *path, sqlite3 **db);
 /* Een verbinding met een eigen VFS (`replica-<n>`) over deze callbacks. */
-int replica_sqlite_open_with(const char *path, const ReplicaStorage *storage, int readonly, sqlite3 **db);
+#define REPLICA_OPEN_READONLY 1
+/* locking_mode=NORMAL: meer verbindingen op één bestand, de sloten in de opslag. */
+#define REPLICA_OPEN_SHARED 2
+int replica_sqlite_open_with(const char *path, const ReplicaStorage *storage, int flags, sqlite3 **db);
 void replica_sqlite_close(sqlite3 *db);
 /* Voor toetsen: hoeveel statische SQLite-mutexen deze core of thread nu
  * vasthoudt. In een opslagcallback hoort dat nul te zijn. */

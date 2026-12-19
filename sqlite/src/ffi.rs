@@ -16,6 +16,9 @@ pub(crate) struct Callbacks {
     pub random: unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int,
     pub time: unsafe extern "C" fn(*mut c_void, *mut i64) -> c_int,
     pub cooperate: unsafe extern "C" fn(*mut c_void) -> c_int,
+    pub lock: unsafe extern "C" fn(*mut c_void, u32, c_int) -> c_int,
+    pub unlock: unsafe extern "C" fn(*mut c_void, u32, c_int) -> c_int,
+    pub reserved: unsafe extern "C" fn(*mut c_void, u32, *mut c_int) -> c_int,
 }
 unsafe extern "C" {
     pub(crate) fn replica_sqlite_init(
@@ -32,7 +35,7 @@ unsafe extern "C" {
     pub(crate) fn replica_sqlite_open_with(
         path: *const c_char,
         storage: *const Callbacks,
-        readonly: c_int,
+        flags: c_int,
         db: *mut *mut c_void,
     ) -> c_int;
     pub(crate) fn replica_sqlite_close(db: *mut c_void);

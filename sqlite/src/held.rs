@@ -6,7 +6,7 @@
 //! sectie dat SQLite dat niet doet; deze toets telt het na in elke callback,
 //! met `replica_sqlite_held`. Eén test in deze binary start de C-runtime.
 use crate::{
-    Connection, Engine, FileId, OpenFlags, Result, Storage, Threads, Value, ffi,
+    Connection, Engine, FileId, Lock, OpenFlags, Result, Storage, Threads, Value, ffi,
     memory::{Memory, Slot},
 };
 use core::ffi::CStr;
@@ -24,7 +24,8 @@ const EXISTS: usize = 8;
 const RANDOM: usize = 9;
 const TIME: usize = 10;
 const COOPERATE: usize = 11;
-const KINDS: usize = 12;
+const LOCK: usize = 12;
+const KINDS: usize = 13;
 
 /// Telt per soort callback hoe vaak hij liep, en hoe vaak met een mutex.
 struct Watched<S> {
@@ -55,6 +56,18 @@ impl<S: Storage> Storage for Watched<S> {
     fn cooperate(&mut self) -> Result {
         self.see(COOPERATE);
         self.inner.cooperate()
+    }
+    fn lock(&mut self, file: FileId, level: Lock) -> Result {
+        self.see(LOCK);
+        self.inner.lock(file, level)
+    }
+    fn unlock(&mut self, file: FileId, level: Lock) -> Result {
+        self.see(LOCK);
+        self.inner.unlock(file, level)
+    }
+    fn reserved(&mut self, file: FileId) -> Result<bool> {
+        self.see(LOCK);
+        self.inner.reserved(file)
     }
     fn open(&mut self, name: &CStr, flags: OpenFlags) -> Result<FileId> {
         self.see(OPEN);
@@ -148,12 +161,13 @@ fn work<B: Storage>(db: &mut Connection<'_, '_, B>, rows: i64) {
 #[test]
 fn no_storage_callback_runs_with_a_mutex_held() {
     const FILE: usize = 16 * 1024 * 1024;
-    let mut bytes = vec![0_u8; 12 * FILE];
+    let mut bytes = vec![0_u8; 16 * FILE];
     let mut slots = bytes.chunks_mut(FILE).map(Slot::new);
     let mut take = || [(); 4].map(|()| slots.next().unwrap());
     let mut engine_store = Watched::new(Memory::new(take(), 1_790_683_200_000, 7));
     let mut a = Watched::new(Memory::new(take(), 1_790_683_200_000, 8));
     let mut b = Watched::new(Memory::new(take(), 1_790_683_200_000, 9));
+    let mut c = Watched::new(Memory::new(take(), 1_790_683_200_000, 10));
     // Een kleine heap: de paginacache spilt en de zachte grens gaat af.
     let mut heap = vec![0_u64; 1024 * 1024];
     {
@@ -169,6 +183,9 @@ fn no_storage_callback_runs_with_a_mutex_held() {
         let mut y = engine.open_with(c"db", &mut b).unwrap();
         work(&mut x, 40_000);
         work(&mut y, 4_000);
+        // Een gedeelde verbinding (NORMAL): sloten bij elke transactie.
+        let mut z = engine.open_shared_with(c"db", &mut c).unwrap();
+        work(&mut z, 4_000);
         // Deze pragma vraagt SQLite's VFS om een map met STATIC_VFS1 in de
         // hand (docs/port.md). De VFS zegt zelf nee, zonder de opslag: ook
         // voor een naam die bestaat is het "not a writable directory".
@@ -179,6 +196,8 @@ fn no_storage_callback_runs_with_a_mutex_held() {
     assert_eq!(engine_store.held(), 1, "{:?}", engine_store.held);
     assert_eq!(a.held(), 0, "{:?}", a.held);
     assert_eq!(b.held(), 0, "{:?}", b.held);
+    assert_eq!(c.held(), 0, "{:?}", c.held);
+    assert!(c.calls[LOCK] > a.calls[LOCK], "{:?} {:?}", c.calls, a.calls);
     // De toets zag elk soort callback echt lopen.
     for kind in [
         OPEN, CLOSE, READ, WRITE, TRUNCATE, SYNC, SIZE, REMOVE, EXISTS, RANDOM, TIME, COOPERATE,

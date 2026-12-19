@@ -27,6 +27,8 @@ typedef struct {
  ReplicaStorage *storage;
  uint32_t handle;
  int lock;
+ /* Van een gedeelde verbinding (REPLICA_OPEN_SHARED): zie file_characteristics. */
+ int shared;
  /* Een tijdelijk bestand (sorter, temp-B-tree): de VFS verzint de naam en
   * verwijdert het bij sluiten (SQLITE_OPEN_DELETEONCLOSE), zoals unixOpen. */
  char temp[TEMP_NAME];
@@ -39,6 +41,8 @@ struct ReplicaVfs {
  ReplicaStorage storage;
  sqlite3 *db;
  ReplicaVfs *next;
+ /* REPLICA_OPEN_SHARED; gezet vóór de open, daarna alleen gelezen. */
+ int shared;
  char name[32];
 };
 /* De globale staat van deze shim, en wie hem beschermt nu meer cores tegelijk
@@ -213,12 +217,30 @@ static int file_size(sqlite3_file *file,sqlite3_int64 *size) {
  *size=(sqlite3_int64)n;
  return rc;
 }
-/* Elke verbinding heeft een exclusieve eigenaar van haar map: geen tweede
- * verbinding of schrijver op dezelfde bestanden, dus het lockniveau leeft
- * alleen hier (geen OS-locks, geen I/O). */
-static int file_lock(sqlite3_file *file,int level) {((ReplicaFile *)file)->lock=level;return SQLITE_OK;}
-static int file_unlock(sqlite3_file *file,int level) {((ReplicaFile *)file)->lock=level;return SQLITE_OK;}
-static int file_reserved(sqlite3_file *file,int *locked) {*locked=((ReplicaFile *)file)->lock>=SQLITE_LOCK_RESERVED;return SQLITE_OK;}
+/* Het lockniveau leeft hier; de opslag beslist (geen OS-locks). Een
+ * verbinding in EXCLUSIVE heeft haar bestanden voor zich alleen en haar
+ * opslag zegt altijd ja (Storage::lock, standaard). Verbindingen die één
+ * bestand delen (REPLICA_OPEN_SHARED) hebben opslagen die samen de sloten
+ * houden. Zoals unixLock: een slot dat er al is, vraagt niets. */
+static int file_lock(sqlite3_file *file,int level) {
+ ReplicaFile *f=(ReplicaFile *)file;
+ if(f->lock>=level)return SQLITE_OK;
+ int rc=f->storage->lock(f->storage->context,f->handle,level);
+ if(rc==SQLITE_OK)f->lock=level;
+ return rc;
+}
+static int file_unlock(sqlite3_file *file,int level) {
+ ReplicaFile *f=(ReplicaFile *)file;
+ if(f->lock<=level)return SQLITE_OK;
+ int rc=f->storage->unlock(f->storage->context,f->handle,level);
+ if(rc==SQLITE_OK)f->lock=level;
+ return rc;
+}
+static int file_reserved(sqlite3_file *file,int *locked) {
+ ReplicaFile *f=(ReplicaFile *)file;
+ if(f->lock>=SQLITE_LOCK_RESERVED){*locked=1;return SQLITE_OK;}
+ return f->storage->reserved(f->storage->context,f->handle,locked);
+}
 static int file_control(sqlite3_file *file,int op,void *arg) {
  if(op==SQLITE_FCNTL_LOCKSTATE){*(int *)arg=((ReplicaFile *)file)->lock;return SQLITE_OK;}
  return SQLITE_NOTFOUND;
@@ -230,7 +252,15 @@ static int file_sector(sqlite3_file *file) {(void)file;return 4096;}
  * de data, dus een bestand groeit nooit vóór zijn bytes er staan. SQLite
  * schrijft dan het aantal records niet meer in de journalkop en spaart per
  * commit één sync van het journal (syncJournal). */
-static int file_characteristics(sqlite3_file *file) {(void)file;return SQLITE_IOCAP_SAFE_APPEND;}
+/* Een gedeelde verbinding houdt haar journal open tussen transacties
+ * (UNDELETABLE_WHEN_OPEN, met journal_mode=PERSIST): anders sluit SQLite het
+ * in NORMAL na elke transactie en maakt het bij de volgende opnieuw
+ * (pager_unlock), een open en een verwijdering per commit. Het journal is
+ * één bestand van de opslag (één handvat bij de eigenaar), zoals bij een
+ * eigenaar in EXCLUSIVE. */
+static int file_characteristics(sqlite3_file *file) {
+ return SQLITE_IOCAP_SAFE_APPEND|(((ReplicaFile *)file)->shared?SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN:0);
+}
 static const sqlite3_io_methods methods={
  .iVersion=1,.xClose=file_close,.xRead=file_read,.xWrite=file_write,
  .xTruncate=file_truncate,.xSync=file_sync,.xFileSize=file_size,
@@ -255,6 +285,8 @@ static int vfs_open(sqlite3_vfs *vfs,const char *name,sqlite3_file *file,int fla
  int rc=s->open(s->context,name,flags,&f->handle);
  if(rc!=SQLITE_OK)return rc;
  f->storage=s;
+ /* Een eigen VFS (niet de standaard-VFS) is het begin van een ReplicaVfs. */
+ if(vfs->pAppData!=&backend)f->shared=((ReplicaVfs *)vfs)->shared;
  f->base.pMethods=&methods;
  if(out)*out=flags;
  return SQLITE_OK;
@@ -381,10 +413,15 @@ static int dead_exists(void *c,const char *n,int *f){(void)c;(void)n;*f=0;return
 static int dead_random(void *c,unsigned char *b,int n){(void)c;(void)b;(void)n;return 0;}
 static int dead_time(void *c,int64_t *o){(void)c;(void)o;return SQLITE_ERROR;}
 static int dead_cooperate(void *c){(void)c;return SQLITE_INTERRUPT;}
+static int dead_lock(void *c,uint32_t h,int l){(void)c;(void)h;(void)l;return SQLITE_IOERR_LOCK;}
+/* Sluiten zakt naar NONE; dat moet lukken. */
+static int dead_unlock(void *c,uint32_t h,int l){(void)c;(void)h;(void)l;return SQLITE_OK;}
+static int dead_reserved(void *c,uint32_t h,int *r){(void)c;(void)h;*r=0;return SQLITE_IOERR_CHECKRESERVEDLOCK;}
 static const ReplicaStorage dead={
  .context=0,.open=dead_open,.close=dead_close,.read=dead_read,.write=dead_write,
  .truncate=dead_truncate,.sync=dead_sync,.size=dead_size,.remove=dead_remove,
- .exists=dead_exists,.random=dead_random,.time=dead_time,.cooperate=dead_cooperate
+ .exists=dead_exists,.random=dead_random,.time=dead_time,.cooperate=dead_cooperate,
+ .lock=dead_lock,.unlock=dead_unlock,.reserved=dead_reserved
 };
 /* Sluit één verbinding, ook met vergeten statements; de VFS blijft staan. */
 static void close_raw(sqlite3 *db) {
@@ -433,7 +470,7 @@ void replica_sqlite_end(void) {
 /* De progresshandler krijgt de callbacks van zijn eigen verbinding mee. */
 static int cooperate(void *p) {ReplicaStorage *s=p;return s->cooperate(s->context)!=SQLITE_OK;}
 /* Opent en zet de pragma's van één eigenaar; bij een fout is *db gesloten en nul. */
-static int open_on(const char *path,sqlite3 **db,int readonly,const char *vfs_name,ReplicaStorage *storage) {
+static int open_on(const char *path,sqlite3 **db,int readonly,int shared,const char *vfs_name,ReplicaStorage *storage) {
  int flags=readonly?SQLITE_OPEN_READONLY:SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE;
  int rc=sqlite3_open_v2(path,db,flags|SQLITE_OPEN_NOMUTEX,vfs_name);
  if(rc!=SQLITE_OK){if(*db)sqlite3_close(*db);*db=0;return rc;}
@@ -448,7 +485,12 @@ static int open_on(const char *path,sqlite3 **db,int readonly,const char *vfs_na
   * met een sync; verwijderen plus de barrière van de map (EXTRA) spaart dat
   * uit. HopFS bewaart naamverwijdering pas na een bevestigde
   * directorybarrière; EXTRA vraagt die bij het sluiten nog steeds. */
- rc=sqlite3_exec(*db,"PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA",0,0,0);
+ /* Een gedeelde verbinding (REPLICA_OPEN_SHARED) is er een van meer op
+  * hetzelfde bestand: NORMAL, dus per transactie een slot via de opslag, de
+  * proef op een heet journal, de change counter (bij een andere waarde gaat
+  * de cache leeg) en de maat. PERSIST: na een commit blijft het journal
+  * open met een gewiste kop, zoals bij EXCLUSIVE (file_characteristics). */
+ rc=sqlite3_exec(*db,shared?"PRAGMA locking_mode=NORMAL; PRAGMA journal_mode=PERSIST; PRAGMA synchronous=EXTRA":"PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA",0,0,0);
  /* De paginacache zo groot als de pool (replica_sqlite_init); ook de PMA-maat
   * van de sorter volgt cache_size. Elke verbinding krijgt dezelfde grens op
   * dezelfde gedeelde pool (pcache1 in mode 2, zie lib.rs): de soft heap limit
@@ -470,7 +512,7 @@ static int open_default(const char *path,sqlite3 **db,int readonly) {
  int busy=connection!=0;
  sqlite3_mutex_leave(app);
  if(busy)return SQLITE_MISUSE;
- int rc=open_on(path,db,readonly,"replica",&backend);
+ int rc=open_on(path,db,readonly,0,"replica",&backend);
  if(rc!=SQLITE_OK)return rc;
  sqlite3_mutex_enter(app);
  connection=*db;
@@ -479,8 +521,8 @@ static int open_default(const char *path,sqlite3 **db,int readonly) {
 }
 int replica_sqlite_open(const char *path,sqlite3 **db) {return open_default(path,db,0);}
 int replica_sqlite_open_read_only(const char *path,sqlite3 **db) {return open_default(path,db,1);}
-int replica_sqlite_open_with(const char *path,const ReplicaStorage *storage,int readonly,sqlite3 **db) {
- if(!active || !storage || !db)return SQLITE_MISUSE;
+int replica_sqlite_open_with(const char *path,const ReplicaStorage *storage,int flags,sqlite3 **db) {
+ if(!active || !storage || !db || (flags&~(REPLICA_OPEN_READONLY|REPLICA_OPEN_SHARED)))return SQLITE_MISUSE;
  *db=0;
  /* Een engine voor één core heeft geen mutexen: een andere core mag er niet in. */
  if(!many && self()!=starter)return SQLITE_MISUSE;
@@ -488,6 +530,7 @@ int replica_sqlite_open_with(const char *path,const ReplicaStorage *storage,int 
  if(!v)return SQLITE_NOMEM;
  memset(v,0,sizeof(*v));
  v->storage=*storage;
+ v->shared=(flags&REPLICA_OPEN_SHARED)!=0;
  v->vfs=base;
  v->vfs.pAppData=&v->storage;
  sqlite3_mutex_enter(app);
@@ -502,7 +545,7 @@ int replica_sqlite_open_with(const char *path,const ReplicaStorage *storage,int 
  vfs_list=v;
  sqlite3_mutex_leave(app);
  /* Zonder `app`: open leest en schrijft, dus parkeert. */
- rc=open_on(path,db,readonly,v->name,&v->storage);
+ rc=open_on(path,db,flags&REPLICA_OPEN_READONLY,flags&REPLICA_OPEN_SHARED,v->name,&v->storage);
  if(rc!=SQLITE_OK){vfs_drop(v);return rc;}
  sqlite3_mutex_enter(app);
  v->db=*db;

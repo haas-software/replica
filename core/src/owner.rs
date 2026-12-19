@@ -68,7 +68,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::{Cell, Ref, RefCell};
 use core::ffi::CStr;
-use replica_sqlite::{FileId, OpenFlags, Storage};
+use replica_sqlite::{FileId, Lock, OpenFlags, Storage};
 /// Configuratie vóór Prepare. De app bezit transport, klok en entropie.
 pub struct Config {
     /// `prefix/domain` in objectopslag.
@@ -501,6 +501,15 @@ impl<B: Storage> Vfs<'_, B> {
 impl<B: Storage> Storage for Vfs<'_, B> {
     fn cooperate(&mut self) -> replica_sqlite::Result {
         self.storage.cooperate()
+    }
+    fn lock(&mut self, file: FileId, level: Lock) -> replica_sqlite::Result {
+        self.storage.lock(file, level)
+    }
+    fn unlock(&mut self, file: FileId, level: Lock) -> replica_sqlite::Result {
+        self.storage.unlock(file, level)
+    }
+    fn reserved(&mut self, file: FileId) -> replica_sqlite::Result<bool> {
+        self.storage.reserved(file)
     }
     fn open(&mut self, name: &CStr, flags: OpenFlags) -> replica_sqlite::Result<FileId> {
         let main = name == self.tracker.path.cstr().map_err(sqlite_error)?;

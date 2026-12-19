@@ -24,7 +24,7 @@ use crate::object::{Batch, Object, Parallel, Replies, Store, StoreError};
 use crate::writer::{Backend, LeaseState, discovery};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::ffi::CStr;
-use replica_sqlite::{FileId, OpenFlags, Storage};
+use replica_sqlite::{FileId, Lock, OpenFlags, Storage};
 /// De twee banen van een eigenaar (zie de moduledocs): elk een eigen stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
@@ -98,6 +98,15 @@ pub(crate) struct DynStorage<'a>(pub(crate) &'a mut dyn Storage);
 impl Storage for DynStorage<'_> {
     fn cooperate(&mut self) -> replica_sqlite::Result {
         self.0.cooperate()
+    }
+    fn lock(&mut self, file: FileId, level: Lock) -> replica_sqlite::Result {
+        self.0.lock(file, level)
+    }
+    fn unlock(&mut self, file: FileId, level: Lock) -> replica_sqlite::Result {
+        self.0.unlock(file, level)
+    }
+    fn reserved(&mut self, file: FileId) -> replica_sqlite::Result<bool> {
+        self.0.reserved(file)
     }
     fn open(&mut self, name: &CStr, flags: OpenFlags) -> replica_sqlite::Result<FileId> {
         self.0.open(name, flags)

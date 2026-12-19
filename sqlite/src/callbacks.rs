@@ -1,5 +1,5 @@
 //! De VFS leent tijdens elke C-callback kort de exclusieve opslag-eigenaar.
-use crate::{Error, FileId, OpenFlags, Result, Storage, ffi::Callbacks};
+use crate::{Error, FileId, Lock, OpenFlags, Result, Storage, ffi::Callbacks};
 use core::{
     ffi::{CStr, c_char, c_int, c_void},
     slice,
@@ -20,6 +20,9 @@ pub(crate) fn callbacks<B: Storage>(backend: &mut B) -> Callbacks {
         random: random::<B>,
         time: time::<B>,
         cooperate: cooperate::<B>,
+        lock: lock::<B>,
+        unlock: unlock::<B>,
+        reserved: reserved::<B>,
     }
 }
 fn code(result: Result) -> c_int {
@@ -178,4 +181,30 @@ unsafe extern "C" fn cooperate<B: Storage>(p: *mut c_void) -> c_int {
     // SAFETY: De progress-handler loopt binnen de unieke SQLite-eigenaar;
     // herintrede is uitgesloten, zoals bij de VFS-callbacks.
     code(unsafe { owner::<B>(p) }.cooperate())
+}
+unsafe extern "C" fn lock<B: Storage>(p: *mut c_void, id: u32, level: c_int) -> c_int {
+    let Some(level) = Lock::from_level(level) else {
+        return Error::MISUSE.code;
+    };
+    // SAFETY: Het handvat komt uit open en deze callback is exclusief.
+    code(unsafe { owner::<B>(p) }.lock(FileId(id), level))
+}
+unsafe extern "C" fn unlock<B: Storage>(p: *mut c_void, id: u32, level: c_int) -> c_int {
+    let Some(level) = Lock::from_level(level) else {
+        return Error::MISUSE.code;
+    };
+    // SAFETY: Het handvat komt uit open en deze callback is exclusief.
+    code(unsafe { owner::<B>(p) }.unlock(FileId(id), level))
+}
+unsafe extern "C" fn reserved<B: Storage>(p: *mut c_void, id: u32, out: *mut c_int) -> c_int {
+    // SAFETY: De C-VFS levert een geldig out en dezelfde exclusieve eigenaar.
+    unsafe {
+        match owner::<B>(p).reserved(FileId(id)) {
+            Ok(held) => {
+                *out = i32::from(held);
+                0
+            }
+            Err(e) => e.code,
+        }
+    }
 }

@@ -28,6 +28,36 @@ impl OpenFlags {
     }
 }
 
+/// SQLite's lockniveau van een databasebestand (`SQLITE_LOCK_*`), van laag
+/// naar hoog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lock {
+    /// Geen slot.
+    None,
+    /// Lezen: een leestransactie loopt.
+    Shared,
+    /// Het schrijfrecht: een schrijftransactie loopt, de database zelf is nog
+    /// ongewijzigd. Lezers mogen door.
+    Reserved,
+    /// Op weg naar `Exclusive`: nieuwe lezers wachten.
+    Pending,
+    /// De database wordt geschreven: geen lezer.
+    Exclusive,
+}
+impl Lock {
+    /// Het niveau bij SQLite's nummer (0..=4).
+    pub fn from_level(level: i32) -> Option<Self> {
+        Some(match level {
+            0 => Self::None,
+            1 => Self::Shared,
+            2 => Self::Reserved,
+            3 => Self::Pending,
+            4 => Self::Exclusive,
+            _ => return None,
+        })
+    }
+}
+
 /// Synchrone opslag van één eigenaar; callbacks mogen niet herintreden in SQLite.
 ///
 /// `sync` moet alle voorafgaande writes duurzaam maken als deze backend duurzame
@@ -36,12 +66,40 @@ impl OpenFlags {
 /// stroomuitval heen. Een RAM-backend belooft uitsluitend behoud tijdens zijn levensduur.
 /// Een async HopOS-client hoort niet via een geneste executor in dit contract.
 /// De eigenaar heeft exclusieve toegang tot het hele opslagdomein: er is geen
-/// OS-locking voor schrijvers buiten deze runtime. Padnamen zijn canonieke namen
+/// OS-locking voor schrijvers buiten deze runtime. Delen meer verbindingen
+/// één bestand ([`crate::Engine::open_shared_with`]), dan zijn hun opslagen
+/// samen die eigenaar en beslissen zij over de sloten ([`Storage::lock`]). Padnamen zijn canonieke namen
 /// van de backend; aliassen naar hetzelfde bestand moeten worden geweigerd.
 pub trait Storage {
     /// Geef de eigenaar periodiek ruimte; een fout onderbreekt de SQL-uitvoering.
     fn cooperate(&mut self) -> Result {
         Ok(())
+    }
+    /// SQLite vraagt een hoger slot op een databasebestand (xLock; nooit
+    /// `None`). Standaard ja zonder meer: één verbinding in
+    /// `locking_mode=EXCLUSIVE` heeft haar bestanden voor zich alleen, en het
+    /// niveau leeft alleen in de VFS. Een opslag van een gedeelde verbinding
+    /// ([`crate::Engine::open_shared_with`]) beslist hier: `SQLITE_BUSY`
+    /// weigert zonder iets te veranderen, en wachten (parkeren) mag, want
+    /// SQLite houdt hier geen mutex vast.
+    fn lock(&mut self, file: FileId, level: Lock) -> Result {
+        let _ = (file, level);
+        Ok(())
+    }
+    /// SQLite laat een slot zakken naar `Shared` of `None` (xUnlock). Na
+    /// `Exclusive` is de database weer heel: het journal is afgerond.
+    fn unlock(&mut self, file: FileId, level: Lock) -> Result {
+        let _ = (file, level);
+        Ok(())
+    }
+    /// Houdt een andere verbinding `Reserved` of hoger op `file`
+    /// (xCheckReservedLock)? SQLite vraagt het alleen als er een journal ligt
+    /// terwijl hij zelf niet schrijft: ja betekent dat het journal van een
+    /// lopende schrijver is, niet heet. Standaard nee (er is geen andere
+    /// verbinding).
+    fn reserved(&mut self, file: FileId) -> Result<bool> {
+        let _ = file;
+        Ok(false)
     }
     /// Opent een bestand; het handvat blijft geldig tot `close`.
     fn open(&mut self, name: &CStr, flags: OpenFlags) -> Result<FileId>;

@@ -33,7 +33,11 @@ delete, exists) wacht via `replica_sqlite::asynchronous::Bridge` en
 `replica_hopos::Wait` met `Suspender::wait` op de async system-client. Geen
 blokkerende of gepolde variant ernaast. SQLite-locks vragen geen I/O: de VFS
 houdt het lockniveau in C bij, want er is precies één eigenaar van de map, en
-SQLite draait in `locking_mode=EXCLUSIVE`. Een tijdelijk bestand (sorter,
+SQLite draait in `locking_mode=EXCLUSIVE`; de opslag zegt standaard ja
+(`Storage::lock`). Een gedeelde verbinding (`Engine::open_shared_with`, meer
+lees-schrijfverbindingen op één bestand) draait in NORMAL met
+`journal_mode=PERSIST` en een journal dat open blijft: daar beslissen de
+opslagen samen over de sloten. Een tijdelijk bestand (sorter,
 temp-B-tree) krijgt van de VFS een naam `etilqs_` plus zestien hexcijfers in
 dezelfde map en verdwijnt bij sluiten.
 

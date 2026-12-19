@@ -73,7 +73,7 @@
 //! Een `open` van een bestand dat in deze `Maps` niet open is, leest de
 //! superblokken, het snapshot en het log: het bestand is de enige waarheid.
 //! Een eigenaar met eigen kaarten ([`Compressed::new`]) is een `Maps` van één.
-use crate::{Error, FileId, OpenFlags, Result, Storage, lz};
+use crate::{Error, FileId, Lock, OpenFlags, Result, Storage, lz};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -2634,6 +2634,18 @@ fn pick_victim(c: &mut Container) -> Result<Option<(u32, u64)>> {
 impl<S: Storage> Storage for Compressed<S> {
     fn cooperate(&mut self) -> Result {
         self.inner.cooperate()
+    }
+    fn lock(&mut self, file: FileId, level: Lock) -> Result {
+        let h = self.handle(file)?;
+        self.inner.lock(h.inner, level)
+    }
+    fn unlock(&mut self, file: FileId, level: Lock) -> Result {
+        let h = self.handle(file)?;
+        self.inner.unlock(h.inner, level)
+    }
+    fn reserved(&mut self, file: FileId) -> Result<bool> {
+        let h = self.handle(file)?;
+        self.inner.reserved(h.inner)
     }
     fn open(&mut self, name: &CStr, flags: OpenFlags) -> Result<FileId> {
         let id = self.inner.open(name, flags)?;

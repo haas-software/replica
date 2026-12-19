@@ -59,6 +59,16 @@
 //! (één stack per taak). Een opslag mag wél parkeren terwijl een andere
 //! verbinding verder SQL doet; dat is de bedoeling.
 //!
+//! # Meer verbindingen op één bestand
+//!
+//! [`Engine::open_shared_with`] opent een verbinding in `locking_mode=NORMAL`
+//! met `journal_mode=PERSIST`, naast andere op dezelfde database (elk op een
+//! eigen core, met een opslag die naar één eigenaar van het bestand gaat).
+//! SQLite vraagt dan per transactie zijn sloten aan de opslag
+//! ([`Storage::lock`], [`Storage::unlock`], [`Storage::reserved`]); de opslagen
+//! samen houden ze, in Rust, nooit via het OS. Een eigenaar in EXCLUSIVE
+//! ([`Engine::open_with`]) merkt daar niets van: zijn opslag zegt standaard ja.
+//!
 //! # Meer cores
 //!
 //! De start kiest één keer met [`Threads`] ([`Engine::initialize_with`]):
@@ -110,7 +120,7 @@ use core::{
     ptr,
 };
 pub use statement::{CACHE_SIZE, CacheStats, CachedStatement, Statement, Value};
-pub use storage::{FileId, OpenFlags, Storage};
+pub use storage::{FileId, Lock, OpenFlags, Storage};
 
 /// Resultaat met SQLite's primaire of uitgebreide foutcode.
 pub type Result<T = ()> = core::result::Result<T, Error>;
@@ -151,6 +161,10 @@ pub(crate) fn check(code: i32) -> Result {
         Err(Error { code })
     }
 }
+
+/// `REPLICA_OPEN_READONLY` en `REPLICA_OPEN_SHARED` uit `c/bridge.h`.
+const OPEN_READ_ONLY: i32 = 1;
+const OPEN_SHARED: i32 = 2;
 
 /// Hoeveel cores (op de host: threads) tegelijk in SQLite mogen zijn; gekozen
 /// bij de start van de engine ([`Engine::initialize_with`]).
@@ -294,7 +308,7 @@ impl<'a, B: Storage> Engine<'a, B> {
         path: &CStr,
         backend: &'e mut B2,
     ) -> Result<Connection<'e, 'a, B2>> {
-        self.open_own(path, backend, false)
+        self.open_own(path, backend, 0)
     }
     /// Als [`Engine::open_with`], alleen-lezen (`query_only`).
     pub fn open_read_only_with<'e, B2: Storage>(
@@ -302,13 +316,36 @@ impl<'a, B: Storage> Engine<'a, B> {
         path: &CStr,
         backend: &'e mut B2,
     ) -> Result<Connection<'e, 'a, B2>> {
-        self.open_own(path, backend, true)
+        self.open_own(path, backend, OPEN_READ_ONLY)
+    }
+    /// Als [`Engine::open_with`], als één van meer lees-schrijfverbindingen
+    /// op hetzelfde bestand: `locking_mode=NORMAL`, `journal_mode=PERSIST`,
+    /// en het journal blijft open tussen transacties (zoals bij EXCLUSIVE:
+    /// geen open en verwijdering per commit). Elke transactie vraagt
+    /// dan een slot aan `backend` ([`Storage::lock`]): `Shared` om te lezen,
+    /// `Reserved` om te gaan schrijven, `Exclusive` vóór de eerste write in
+    /// de database, en terug na het journal. De opslagen van die verbindingen
+    /// houden samen de sloten; zonder dat is het bestand niet veilig.
+    ///
+    /// SQLite kijkt in deze modus bij elke transactie naar een heet journal
+    /// ([`Storage::exists`], [`Storage::reserved`], en ligt er een: de maat
+    /// en de eerste byte), naar de change counter (16 bytes op offset 24) en
+    /// naar de maat; is de counter anders, dan gaat de hele paginacache van
+    /// deze verbinding leeg. Een opslag mag die vragen zelf beantwoorden
+    /// zolang hij weet dat er niets veranderde, en de proef op een heet
+    /// journal zolang hij weet dat er geen is (`exists` nee, `reserved` ja).
+    pub fn open_shared_with<'e, B2: Storage>(
+        &'e self,
+        path: &CStr,
+        backend: &'e mut B2,
+    ) -> Result<Connection<'e, 'a, B2>> {
+        self.open_own(path, backend, OPEN_SHARED)
     }
     fn open_own<'e, B2: Storage>(
         &'e self,
         path: &CStr,
         backend: &'e mut B2,
-        readonly: bool,
+        flags: i32,
     ) -> Result<Connection<'e, 'a, B2>> {
         let callbacks = callbacks::callbacks(backend);
         let mut raw = ptr::null_mut();
@@ -319,7 +356,7 @@ impl<'a, B: Storage> Engine<'a, B> {
         // de verbinding vergeten (mem::forget), dan wijst de shim haar
         // callbacks bij `Engine::drop` naar dode stubs vóór het sluiten.
         check(unsafe {
-            ffi::replica_sqlite_open_with(path.as_ptr(), &callbacks, i32::from(readonly), &mut raw)
+            ffi::replica_sqlite_open_with(path.as_ptr(), &callbacks, flags, &mut raw)
         })?;
         if raw.is_null() {
             return Err(Error::MEMORY);
