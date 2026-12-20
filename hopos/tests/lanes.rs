@@ -1220,6 +1220,30 @@ fn a_lease_task_that_ends_while_a_lease_leaves_writes_nothing_after() {
     assert_eq!(held.expires_at, u64::try_from(T0).unwrap() + TTL);
 }
 
+/// The app drops the data lane while a job of a leaving lease waits for its
+/// PUT: the job is cut off, not done (its PUT may still land), so it never
+/// counts as ran and the lease is not handed back; it runs out on its term.
+#[test]
+fn a_data_job_cut_off_by_the_stop_does_not_count_as_ran() {
+    let rig = Rig::new("cutoff");
+    let mut run = rig.start();
+    let a = rig.open("a");
+    rig.push(&["a1"]);
+    run.turn();
+    rig.close(&a);
+    run.turn();
+    let held = rig.stored("a");
+    run.pump = None;
+    assert_eq!(rig.log(), ["start a1", "cancelled a1"]);
+    run.turn();
+    assert!(rig.asked.borrow().is_empty() && rig.gone().is_empty());
+    assert_eq!(rig.stored("a"), held);
+    assert!(
+        rig.lanes.handing_back(),
+        "the app ends without the hand-back"
+    );
+}
+
 /// A job that fails (its store call returned an error) has ended: nothing of
 /// it is in flight, and it counts as ran.
 #[test]

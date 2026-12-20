@@ -29,7 +29,7 @@ use applib::{
 };
 use core::{
     cell::{Cell, RefCell},
-    future::{Future, poll_fn},
+    future::{Future, poll_fn, ready},
     pin::Pin,
     task::{Poll, Waker},
     time::Duration,
@@ -425,6 +425,12 @@ impl Lanes {
                 while let Ok(job) = sus.wait(self.data.next()) {
                     self.data.running.set(true);
                     job.run(side);
+                    // Afgebroken door de stop (de app dropt de taak): een PUT
+                    // van deze job kan nog onderweg zijn. Hij telt dan niet
+                    // als gelopen, en geen lease gaat erna terug; die loopt af.
+                    if sus.wait(ready(())).is_err() {
+                        return;
+                    }
                     self.data.done();
                 }
             }
