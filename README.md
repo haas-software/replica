@@ -30,9 +30,10 @@ the tests count the calls. The bucket format is unchanged.
 A host passes the term itself (`ttl_ms`) and sets its own deadline per lease
 call: keep that at `writer::CALL_MS` (10 s), not at a share of the term.
 With a term of 5 minutes, a restart on the same node starts at once only
-after a stop that expired the lease (an idle data lane at close). After a
-crash, or a stop with work still on the data lane, it waits out the term,
-like another node.
+after a stop that expired the lease (once the jobs on the data lane at
+close have run, within the app's grace: `Lanes::handing_back`). After a
+crash, or a stop whose data lane did not drain in its grace, it waits out
+the term, like another node.
 
 One call changed for hosts that run maintenance themselves:
 `Maintenance::run` takes `&mut self`, and `Replica::maintenance_finish` takes
@@ -158,8 +159,8 @@ node and generation): one JSON object per namespace in the bucket, created
 with `If-None-Match: *` and renewed with `If-Match: <etag>`. A Hop cluster and
 Replica read each other's lease without translation; a Hop tag with a
 different lease format means a new Replica version. Replica never deletes
-the lease object. On a clean stop with the data lane idle, a writer can
-expire the lease with one conditional write. Otherwise the lease runs out.
+the lease object. On a clean stop, once its data lane has drained, a writer
+expires the lease with one conditional write. Otherwise the lease runs out.
 
 ## Build and test
 
@@ -325,11 +326,13 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
 7. **Close.** Close SQL, give the pump a moment (`Group::flush` says honestly
    what is not published), then `Replica::close` / `Group::close`: the right
    is revoked locally, also for jobs still on a lane. Nothing is released
-   or deleted. When the data lane is idle at that moment, the lease task
-   writes the lease once more with `expires_at = now` (`Lanes::revoked`,
-   `Lease::expire`) and the next holder claims at once; while a job still
-   runs or waits there (a PUT may be in flight) the lease runs out, and the
-   next holder claims at most one TTL later.
+   or deleted. Once every job that ran or waited on the data lane at that
+   moment has run (no PUT of this writer can be in flight any more), the
+   lease task writes the lease once more with `expires_at = now`
+   (`Lanes::revoked`, `Lease::expire`) and the next holder claims at once; a
+   stopping app waits for that within its grace (`Lanes::handing_back`).
+   When the app ends first, the lease runs out, and the next holder claims
+   at most one TTL later.
    What was not published stays durable locally for the next life of this
    volume; another node gets the previous restore point.
 

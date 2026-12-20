@@ -155,8 +155,10 @@ De host opent de kopie met `open_read_only` of `open_read_only_with`.
    `Error::LeaseLost` betekent sluiten. `Group::phase` zegt of writes wachten.
 6. Sluiten: SQL dicht, `Group::flush`, `Group::close`, dan
    `Lanes::revoked`. Geen vrijgave en geen delete: de leasetaak schrijft de
-   lease nog één keer met `expires_at = nu` als de databaan leeg is, en laat
-   hem anders aflopen (er kan nog een PUT onderweg zijn).
+   lease nog één keer met `expires_at = nu` zodra elke job die bij de
+   intrekking op de databaan stond gelopen heeft (dan is er geen PUT meer
+   onderweg). Een app die stopt, wacht daarop binnen zijn gratie
+   (`Lanes::handing_back`); eindigt hij eerder, dan loopt de lease af.
 
 `Report`: `retry` (met oorzaak en `next_ms`), `failed`, `published`,
 `restored`.

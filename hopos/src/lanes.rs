@@ -183,8 +183,9 @@ impl Lanes {
     /// Tot 20-12-2026 schreef de taak de lease alleen verlopen als de
     /// databaan op het moment van de intrekking leeg was, en anders nooit:
     /// een publicatie die bij een stop nog liep (de flush van de stop is
-    /// begrensd), kostte de opvolger de hele termijn (EasySupport op de M6:
-    /// 287 s bij een termijn van 5 min).
+    /// begrensd), kostte de opvolger de hele termijn van 5 min (de
+    /// recreate-ring van EasyFlor met een trage bucket: 283 s; EasySupport
+    /// op de M6 wachtte 287 s).
     pub fn revoked(&self) {
         self.lease.revoked.set(true);
         if let Some(w) = self.lease.worker.borrow_mut().take() {
