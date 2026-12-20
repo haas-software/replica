@@ -990,6 +990,65 @@ fn a_lease_closed_before_the_task_saw_it_goes_back_also_when_the_next_one_is_kep
     assert!(b.allows(rig.mono.get()));
 }
 
+/// Slot reuse: A closes with its upload hanging, B opens on the slot. B is
+/// renewed on its own timer while A leaves, and A's hand-back does not push
+/// B's renewal back (the tick stays where it was). Then B closes fast, behind
+/// a job of its own, and the next tenant pushes one more: B goes back after
+/// its own job, not after the next tenant's.
+#[test]
+fn a_new_lease_is_renewed_on_its_tick_while_the_previous_one_leaves() {
+    let rig = Rig::new("reuse");
+    let mut run = rig.start();
+    let every = TTL / 6;
+    let a = rig.open("a");
+    rig.push(&["a1"]);
+    run.turn();
+    rig.close(&a);
+    run.turn();
+    assert!(rig.lanes.handing_back());
+    let b = rig.open("b");
+    run.turn();
+    assert_eq!(
+        rig.slept.borrow().last(),
+        Some(&Duration::from_millis(every))
+    );
+    rig.advance(every);
+    run.fire(&rig, 1);
+    assert_eq!((rig.writes("a"), rig.writes("b")), (1, 2));
+    assert!(rig.lanes.handing_back());
+    // A's upload lands 100 ms before B's next tick.
+    rig.advance(every - 100);
+    rig.release("a1");
+    run.turn();
+    assert_eq!(rig.gone(), [gone("a", true, 2 * every - 100)]);
+    assert!(!rig.lanes.handing_back());
+    assert_eq!(rig.slept.borrow().last(), Some(&Duration::from_millis(100)));
+    rig.advance(100);
+    run.fire(&rig, 1);
+    assert_eq!(rig.writes("b"), 3);
+    assert_eq!(
+        rig.stored("b").expires_at,
+        u64::try_from(rig.wall()).unwrap() + TTL
+    );
+    assert!(b.allows(rig.mono.get()));
+
+    rig.push(&["b1"]);
+    run.turn();
+    rig.close(&b);
+    run.turn();
+    rig.push(&["c1"]);
+    assert!(rig.lanes.handing_back());
+    rig.advance(10);
+    rig.release("b1");
+    run.turn();
+    assert_eq!(
+        rig.gone(),
+        [gone("a", true, 2 * every - 100), gone("b", true, 10)]
+    );
+    assert!(!rig.lanes.handing_back());
+    assert_eq!(rig.log().last().map(String::as_str), Some("start c1"));
+}
+
 /// Two leases leaving at once: each goes back after the jobs of before its
 /// own revoke (A after x; B after x and y). Two leases behind the same jobs
 /// go back in one pass, also when the gate of the later job opened first.

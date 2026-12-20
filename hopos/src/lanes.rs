@@ -287,12 +287,20 @@ impl Lanes {
             if wait == 0 {
                 wait = lease.every_ms();
             }
+            let from = clock().1;
             match sus.wait(select(
                 select(self.lease.arrives(), self.data.ran_to(mark)),
                 sleep(Duration::from_millis(wait)),
             )) {
                 Err(_) => return,
-                Ok(Either::Left(_)) => continue,
+                // Gewekt door een lease, een intrekking of een teruggave: de
+                // tik blijft staan waar hij stond (20-12-2026: elke teruggave
+                // van een vorige lease schoof de vernieuwing van deze een
+                // hele tik op).
+                Ok(Either::Left(_)) => {
+                    wait = wait.saturating_sub(clock().1.saturating_sub(from)).max(1);
+                    continue;
+                }
                 Ok(Either::Right(())) => {}
             }
             wait = lease.every_ms();
