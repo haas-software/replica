@@ -4,10 +4,11 @@ mod support;
 use replica_core::{
     Error,
     local::Name,
+    object::StoreError,
     owner::{Config, Replica},
     time::Time,
     writer::{
-        Backend, Lease, LeaseState, MemBackend, Phase, Role, claim,
+        Backend, Lease, LeaseState, MIN_TTL_MS, MemBackend, Phase, Role, claim,
         discovery::{self, Error as LeaseError},
         settled, take_over,
     },
@@ -696,4 +697,153 @@ fn a_transaction_in_flight_finishes_after_the_deadline() {
     let mut s = db.prepare(c"PRAGMA integrity_check").unwrap();
     assert!(s.step().unwrap());
     assert_eq!(s.column(0).unwrap(), replica_sqlite::Value::Text("ok"));
+}
+
+/// `expire` is one conditional write on the last handle, and says whether it
+/// landed: nothing without a revoke, nothing on a wall clock that cannot be a
+/// lease time, `false` and nothing changed while the store does not answer
+/// (the lease runs out, or a later expire lands), and never twice: after its
+/// own expire the handle is old and a second one changes nothing.
+#[test]
+fn expire_is_one_conditional_write_and_says_whether_it_landed() {
+    let mut fs = Fs::default();
+    let mut lease = Faulty::default();
+    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0), mono(0)).unwrap());
+    w.renew(&mut lease, at(5_000), mono(5_000));
+    let held = lease.inner.read().unwrap().0;
+    let writes = lease.writes;
+    assert!(!w.expire(&mut lease, at(6_000), mono(6_000)), "not revoked");
+    w.right().revoke();
+    // A wall clock before 2020 is not a time to write in a lease.
+    assert!(!w.expire(&mut lease, Time::ZERO, mono(6_000)));
+    assert!(!w.expire(
+        &mut lease,
+        Time::unix(1_577_836_799, 0).unwrap(),
+        mono(6_000)
+    ));
+    assert_eq!(lease.writes, writes);
+    lease.down = true;
+    assert!(!w.expire(&mut lease, at(6_000), mono(6_000)));
+    lease.down = false;
+    assert_eq!(
+        (lease.writes, lease.inner.read().unwrap().0),
+        (writes, held.clone())
+    );
+    assert!(w.expire(&mut lease, at(7_000), mono(7_000)));
+    let expired = LeaseState {
+        expires_at: 1_790_765_296_000 + 7_000 - 1,
+        ..held
+    };
+    assert_eq!(lease.inner.read().unwrap().0, expired);
+    assert!(!w.expire(&mut lease, at(8_000), mono(8_000)));
+    assert_eq!(lease.writes, writes + 2);
+    assert_eq!(lease.inner.read().unwrap().0, expired);
+}
+/// A wall clock set back an hour at the close: the lease goes back on that
+/// clock, earlier than the lease said. Giving it back early is always safe
+/// (the lease task only expires once nothing of this writer is in flight);
+/// the next claim, on a correct clock, takes it at once.
+#[test]
+fn expire_on_a_clock_set_back_gives_the_lease_back_earlier() {
+    let mut fs = Fs::default();
+    let mut lease = MemBackend::new();
+    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(100_000), mono(100_000)).unwrap());
+    w.right().revoke();
+    let back = 100_000 - 3_600_000;
+    assert!(w.expire(&mut lease, at(back), mono(101_000)));
+    assert_eq!(
+        lease.read().unwrap().0.expires_at,
+        u64::try_from(1_790_765_296_000 + back).unwrap() - 1
+    );
+    let b = writer(claim(&mut fs, &mut lease, "b", TTL, at(101_000), mono(101_000)).unwrap());
+    assert_eq!(b.generation(), 2);
+}
+/// The shortest lease and terms that do not divide: a tick of a sixth
+/// (rounded down), a write deadline two thirds of the term after the
+/// confirmation (a third rounded down is taken off), read on the monotonic
+/// clock: valid one millisecond before, unconfirmed at the deadline. The
+/// node name: at most 96 bytes. A wall clock from 2020 on.
+#[test]
+fn the_shortest_lease_and_its_arithmetic() {
+    let mut fs = Fs::default();
+    for (ttl, every, deadline) in [
+        (MIN_TTL_MS, 2_500, 10_000),
+        (15_001, 2_500, 10_001),
+        (30_005, 5_000, 20_004),
+    ] {
+        let mut lease = MemBackend::new();
+        let w = writer(claim(&mut fs, &mut lease, "a", ttl, at(0), mono(7)).unwrap());
+        assert_eq!((w.ttl_ms(), w.every_ms()), (ttl, every));
+        let right = w.right();
+        assert_eq!(right.phase(7), Phase::Valid(7 + deadline));
+        assert!(right.allows(7 + deadline - 1));
+        assert_eq!(right.phase(7 + deadline), Phase::Unconfirmed);
+        assert_eq!(lease.read().unwrap().0.expires_at, 1_790_765_296_000 + ttl);
+    }
+    let mut lease = MemBackend::new();
+    assert!(claim(&mut fs, &mut lease, &"n".repeat(97), TTL, at(0), mono(0)).is_err());
+    writer(claim(&mut fs, &mut lease, &"n".repeat(96), TTL, at(0), mono(0)).unwrap());
+    let mut lease = MemBackend::new();
+    let first = Time::unix(1_577_836_800, 0).unwrap();
+    writer(claim(&mut fs, &mut lease, "a", TTL, first, mono(0)).unwrap());
+}
+/// A monotonic clock that goes back (it should not, but a host may get it
+/// wrong) never moves the lease back: the write deadline stays, and the
+/// `expires_at` in the store never comes earlier than one written before,
+/// also with the wall clock set back at the same time.
+#[test]
+fn a_monotonic_clock_that_goes_back_never_moves_the_lease_back() {
+    let mut fs = Fs::default();
+    let mut lease = MemBackend::new();
+    let mut w = writer(claim(&mut fs, &mut lease, "a", TTL, at(0), mono(0)).unwrap());
+    let right = w.right();
+    let stored = |lease: &mut MemBackend| lease.read().unwrap().0.expires_at;
+    assert_eq!(
+        w.renew(&mut lease, at(5_000), mono(5_000)),
+        Phase::Valid(25_000)
+    );
+    let mut last = stored(&mut lease);
+    for (wall, mono) in [
+        (6_000, 3_000),
+        (1_000, 4_000),
+        (9_000, 2_000),
+        (2_000, 2_500),
+    ] {
+        w.renew(&mut lease, at(wall), mono);
+        assert!(stored(&mut lease) >= last, "wall {wall} mono {mono}");
+        last = stored(&mut lease);
+        assert_eq!(right.phase(mono), Phase::Valid(25_000));
+    }
+    assert_eq!(right.token(), 1);
+}
+/// A claim whose write landed while its answer was lost is an error, and
+/// never two writers: the next claim (a new owner, even on the same node)
+/// finds the lease held by the lost one and is a reader until its term ran
+/// out, then takes it over with the next generation. A store that does not
+/// answer at all is an error too, with nothing written.
+#[test]
+fn a_claim_whose_answer_was_lost_never_makes_two_writers() {
+    let mut fs = Fs::default();
+    let mut lease = Faulty {
+        down: true,
+        ..Faulty::default()
+    };
+    assert_eq!(
+        claim(&mut fs, &mut lease, "a", TTL, at(0), mono(0)).err(),
+        Some(Error::Object(StoreError::Transport))
+    );
+    assert_eq!(lease.writes, 0);
+    lease.down = false;
+    lease.lose_reply = true;
+    assert_eq!(
+        claim(&mut fs, &mut lease, "a", TTL, at(0), mono(0)).err(),
+        Some(Error::Object(StoreError::Transport))
+    );
+    let lost = lease.inner.read().unwrap().0;
+    assert!(lost.owner.starts_with("a#"));
+    let seen = leader(claim(&mut fs, &mut lease, "a", TTL, at(1_000), mono(1_000)).unwrap());
+    assert_eq!(seen.as_deref(), Some(lost.owner.as_str()));
+    leader(claim(&mut fs, &mut lease, "b", TTL, at(30_000), mono(30_000)).unwrap());
+    let b = writer(claim(&mut fs, &mut lease, "b", TTL, at(30_001), mono(30_001)).unwrap());
+    assert_eq!(b.generation(), lost.generation + 1);
 }
