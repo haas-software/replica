@@ -437,6 +437,55 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A close right after the claim, before the lease task saw the lease: it
+/// still goes back expired, and a stopping app waits for that.
+#[test]
+fn a_lease_revoked_before_the_task_saw_it_goes_back() {
+    let root = std::env::temp_dir().join(format!("replica-lanes-early-{}", std::process::id()));
+    let mut local = Dir::new(&root).unwrap();
+    let lanes = Lanes::new();
+    let backend = RefCell::new(Counting::default());
+    let asked = RefCell::new(Vec::new());
+    let down = Cell::new(false);
+    let gone = RefCell::new(Vec::new());
+    let (lanes, backend, asked, down, gone) = (&lanes, &backend, &asked, &down, &gone);
+    let task = move |sus: &Suspender| {
+        let sleep = |_: Duration| -> Sleeping<'_> { Box::pin(pending()) };
+        let millis = || (Some(T0 + 1_000), mono(T0 + 1_000));
+        let failed = |key: &str| panic!("no renewal runs here ({key})");
+        let left = |key: &str, expired: bool, _ms: u64| {
+            gone.borrow_mut().push((key.to_string(), expired));
+        };
+        let mut side = LeaseSide {
+            backend,
+            asked,
+            down,
+        };
+        lanes.keep_lease(sus, &mut side, &sleep, &millis, &failed, &left);
+    };
+    // SAFETY: De leasetaak parkeert alleen via `Suspender::wait`; geen
+    // verwijzing naar de stack na terugkeer, geen longjmp.
+    let mut task = unsafe { Task::new(1 << 20, task) }.unwrap();
+    let lease = claimed(&mut local, backend, "node", T0);
+    let right = lease.right();
+    lanes.keep("tenant/lease", lease);
+    right.revoke();
+    lanes.revoked();
+    assert!(lanes.handing_back());
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..50 {
+        assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+    }
+    assert!(!lanes.handing_back());
+    assert_eq!(*gone.borrow(), [("tenant/lease".to_string(), true)]);
+    assert_eq!(
+        backend.borrow_mut().inner.read().unwrap().0.expires_at,
+        u64::try_from(T0).unwrap() + 1_000 - 1
+    );
+    drop(task);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A close while the data lane still works (a PUT may be in flight): the
 /// lease is not written expired while that job runs, so nobody claims before
 /// that PUT has landed (12 Dec 2026, second review of v4). Once the job has

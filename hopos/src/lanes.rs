@@ -234,13 +234,9 @@ impl Lanes {
                 Some((wall.and_then(|ms| time_at(ms).ok())?, mono))
             };
             // Een recht dat weg is: de lease vertrekt na de jobs die er nu
-            // staan (een job van later is van een volgende lease).
-            if kept.as_ref().is_some_and(|(_, l)| l.right().is_lost())
-                && let Some((key, lease)) = kept.take()
-            {
-                leaving.push((key, lease, self.data.pushed.get(), clock().1));
-                self.lease.leaving.set(true);
-            }
+            // staan (een job van later is van een volgende lease). Ook een
+            // lease die al ingetrokken was voor de taak hem zag.
+            self.leave(&mut kept, &mut leaving, clock().1);
             self.lease.revoked.set(false);
             if let Some(next) = self.lease.next.borrow_mut().take() {
                 kept = Some(next);
@@ -248,6 +244,7 @@ impl Lanes {
                 failing = false;
                 retry = RETRY_MS;
             }
+            self.leave(&mut kept, &mut leaving, clock().1);
             // Wiens jobs gelopen hebben: geen PUT van die schrijver is nog
             // onderweg, en de lease gaat verlopen terug.
             while let Some(i) = leaving
@@ -310,6 +307,21 @@ impl Lanes {
                 wait = retry.min(wait);
                 retry = retry.saturating_mul(2);
             }
+        }
+    }
+    /// Een gehouden lease zonder recht gaat naar `leaving`, met het aantal
+    /// jobs dat de databaan nu gekregen heeft en de monotone klok `mono`.
+    fn leave(
+        &self,
+        kept: &mut Option<(String, Lease)>,
+        leaving: &mut Vec<(String, Lease, u64, u64)>,
+        mono: u64,
+    ) {
+        if kept.as_ref().is_some_and(|(_, l)| l.right().is_lost())
+            && let Some((key, lease)) = kept.take()
+        {
+            leaving.push((key, lease, self.data.pushed.get(), mono));
+            self.lease.leaving.set(true);
         }
     }
     fn is_idle(&self) -> bool {
