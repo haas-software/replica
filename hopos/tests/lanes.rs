@@ -16,10 +16,14 @@ use replica_core::{
     lanes::{Job, Lane, LaneSide, LaneStore, Offload},
     object::StoreError,
     time::Time,
-    writer::{Backend, Lease, LeaseState, MemBackend, Phase, Role, claim, discovery},
+    writer::{Backend, Lease, LeaseState, MemBackend, Phase, Right, Role, claim, discovery},
 };
 use replica_hopos::lanes::{Lanes, OwnerLanes};
 use replica_sqlite::{Storage, host::Dir};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 type Sleeping<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
@@ -145,12 +149,14 @@ fn data_jobs_run_in_order_and_settle_waits_for_an_idle_data_lane() {
     drop(pump);
 }
 
-/// The lease in the store, counting the calls that reach it.
+/// The lease in the store, counting the calls that reach it; `refuse`: the
+/// store answers every write with an error (it does not land).
 #[derive(Default)]
 struct Counting {
     inner: MemBackend,
     writes: usize,
     reads: usize,
+    refuse: bool,
 }
 impl Backend for Counting {
     fn read(&mut self) -> discovery::Result<(LeaseState, String)> {
@@ -159,6 +165,9 @@ impl Backend for Counting {
     }
     fn write(&mut self, prev: &str, state: &LeaseState) -> discovery::Result<String> {
         self.writes += 1;
+        if self.refuse {
+            return Err(discovery::Error::Unreachable);
+        }
         self.inner.write(prev, state)
     }
     fn delete(&mut self, handle: &str) -> discovery::Result {
@@ -597,4 +606,594 @@ fn a_revoked_lease_goes_back_once_the_jobs_before_it_ran() {
     assert_eq!(*gone.borrow(), [("tenant/lease".to_string(), true)]);
     drop((task, pump));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ------------------------------------------------- the hand-back, edge by edge
+
+/// A stack of the slot (`applib::stacktask`), as the executor polls it.
+type Stack<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+/// Everything the lanes of one slot touch in the tests below: the lease
+/// objects in the store (one per key), the data jobs and their gates, the
+/// clocks and the timer of the app, and what the lease task reported.
+///
+/// A data job `d` starts, parks until the test opens its gate (its PUT is in
+/// flight) and then lands: `start d`, `land d` in the log; dropped while it
+/// parks, it is `cancelled d`. A job `fail…` fails at once (a store error).
+struct Rig {
+    lanes: Lanes,
+    root: PathBuf,
+    local: RefCell<Dir>,
+    stores: RefCell<BTreeMap<String, Counting>>,
+    /// Every key the lease task opened its lease side for.
+    asked: RefCell<Vec<String>>,
+    /// The lease side cannot open (the store does not answer).
+    down: Cell<bool>,
+    gates: RefCell<BTreeSet<String>>,
+    log: RefCell<Vec<String>>,
+    /// The monotonic clock (ms); the wall clock runs with it from `T0`,
+    /// unless it is not set.
+    mono: Cell<u64>,
+    unset: Cell<bool>,
+    fired: Cell<u32>,
+    slept: RefCell<Vec<Duration>>,
+    failures: RefCell<Vec<String>>,
+    /// `REPLICA_LEASE_LEFT`: key, expired, ms.
+    gone: RefCell<Vec<(String, bool, u64)>>,
+}
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+impl Rig {
+    fn new(name: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("replica-lanes-{name}-{}", std::process::id()));
+        let local = Dir::new(&root).unwrap();
+        Rig {
+            lanes: Lanes::new(),
+            root,
+            local: RefCell::new(local),
+            stores: RefCell::default(),
+            asked: RefCell::default(),
+            down: Cell::new(false),
+            gates: RefCell::default(),
+            log: RefCell::default(),
+            mono: Cell::new(0),
+            unset: Cell::new(false),
+            fired: Cell::new(0),
+            slept: RefCell::default(),
+            failures: RefCell::default(),
+            gone: RefCell::default(),
+        }
+    }
+    fn wall(&self) -> i64 {
+        T0 + i64::try_from(self.mono.get()).unwrap()
+    }
+    fn clock(&self) -> (Option<i64>, u64) {
+        ((!self.unset.get()).then(|| self.wall()), self.mono.get())
+    }
+    fn advance(&self, ms: u64) {
+        self.mono.set(self.mono.get() + ms);
+    }
+    /// A claim on `key` by `node`, now: its lease, or `None` (a reader).
+    fn claim_as(&self, node: &str, key: &str) -> Option<Lease> {
+        let mut stores = self.stores.borrow_mut();
+        let store = stores.entry(key.to_string()).or_default();
+        let at = time(self.wall());
+        match claim(
+            &mut *self.local.borrow_mut(),
+            store,
+            node,
+            TTL,
+            at,
+            self.mono.get(),
+        )
+        .unwrap()
+        {
+            Role::Writer(lease) => Some(lease),
+            Role::Reader { .. } => None,
+        }
+    }
+    fn claim(&self, key: &str) -> Option<Lease> {
+        self.claim_as("node", key)
+    }
+    /// A claim that must succeed, handed to the lease task.
+    fn open(&self, key: &str) -> Right {
+        let lease = self.claim(key).unwrap();
+        let right = lease.right();
+        self.lanes.keep(key, lease);
+        right
+    }
+    /// The owner closes: its right is revoked and the lease task is told.
+    fn close(&self, right: &Right) {
+        right.revoke();
+        self.lanes.revoked();
+    }
+    fn stored(&self, key: &str) -> LeaseState {
+        let mut stores = self.stores.borrow_mut();
+        stores.get_mut(key).unwrap().inner.read().unwrap().0
+    }
+    fn writes(&self, key: &str) -> usize {
+        self.stores.borrow()[key].writes
+    }
+    fn now_expired(&self) -> u64 {
+        u64::try_from(self.wall()).unwrap() - 1
+    }
+    fn release(&self, domain: &str) {
+        self.gates.borrow_mut().insert(domain.to_string());
+    }
+    fn log(&self) -> Vec<String> {
+        self.log.borrow().clone()
+    }
+    fn gone(&self) -> Vec<(String, bool, u64)> {
+        self.gone.borrow().clone()
+    }
+    /// An owner stack puts `domains` on the data lane and returns.
+    fn push(&self, domains: &[&str]) {
+        let jobs: Vec<Job> = domains.iter().map(|d| gated(d)).collect();
+        let lanes = &self.lanes;
+        let owner = move |sus: &Suspender| {
+            let never = |_: Duration| -> Sleeping<'_> { Box::pin(pending()) };
+            let off = OwnerLanes::new(lanes, sus, &never);
+            jobs.into_iter().for_each(|job| off.push(job));
+        };
+        // SAFETY: De eigenaar zet jobs op de baan en keert terug; geen
+        // verwijzing naar de stack na terugkeer, geen longjmp.
+        let mut owner = unsafe { Task::new(1 << 16, owner) }.unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut owner).poll(&mut cx).is_ready());
+    }
+    /// The data lane of the slot.
+    fn pump(&self) -> Stack<'_> {
+        let rig = self;
+        let run = move |sus: &Suspender| {
+            let mut side = Gated { sus, rig };
+            rig.lanes.run(Lane::Data, sus, &mut side);
+        };
+        // SAFETY: De lus van één baan met een kant die alleen parkeert via
+        // `Suspender::wait`; geen verwijzing naar de stack na terugkeer,
+        // geen longjmp.
+        Box::pin(unsafe { Task::new(1 << 20, run) }.unwrap())
+    }
+    /// The lease task of the slot, on the timer and the clocks of the rig.
+    fn lease_task(&self) -> Stack<'_> {
+        let rig = self;
+        let run = move |sus: &Suspender| {
+            let sleep = |d: Duration| -> Sleeping<'_> {
+                rig.slept.borrow_mut().push(d);
+                Box::pin(poll_fn(move |_| {
+                    if rig.fired.get() == 0 {
+                        return Poll::Pending;
+                    }
+                    rig.fired.set(rig.fired.get() - 1);
+                    Poll::Ready(())
+                }))
+            };
+            let clock = || rig.clock();
+            let failed = |key: &str| rig.failures.borrow_mut().push(key.to_string());
+            let left = |key: &str, expired: bool, ms: u64| {
+                rig.gone.borrow_mut().push((key.to_string(), expired, ms));
+            };
+            let mut side = Stores(rig);
+            rig.lanes
+                .keep_lease(sus, &mut side, &sleep, &clock, &failed, &left);
+        };
+        // SAFETY: De leasetaak parkeert alleen via `Suspender::wait`; geen
+        // verwijzing naar de stack na terugkeer, geen longjmp.
+        Box::pin(unsafe { Task::new(1 << 20, run) }.unwrap())
+    }
+    fn start(&self) -> Running<'_> {
+        Running {
+            pump: Some(self.pump()),
+            lease: Some(self.lease_task()),
+        }
+    }
+}
+/// A data job that waits for its gate ([`Rig`]).
+fn gated(domain: &str) -> Job {
+    let domain = domain.to_string();
+    Job::new(move |side: &mut dyn LaneSide| {
+        let _ = side.files(&domain, &mut |_, _| {});
+    })
+}
+/// The side of the data lane of a [`Rig`].
+struct Gated<'a> {
+    sus: &'a Suspender,
+    rig: &'a Rig,
+}
+impl LaneSide for Gated<'_> {
+    fn files(
+        &mut self,
+        domain: &str,
+        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
+    ) -> replica_core::Result {
+        let rig = self.rig;
+        if domain.starts_with("fail") {
+            rig.log.borrow_mut().push(format!("fail {domain}"));
+            return Err(replica_core::Error::Object(StoreError::Transport));
+        }
+        rig.log.borrow_mut().push(format!("start {domain}"));
+        let waited = self.sus.wait(poll_fn(|cx| {
+            if rig.gates.borrow().contains(domain) {
+                Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }));
+        let end = if waited.is_ok() { "land" } else { "cancelled" };
+        rig.log.borrow_mut().push(format!("{end} {domain}"));
+        Ok(())
+    }
+    fn lease(
+        &mut self,
+        key: &str,
+        _ttl_ms: u64,
+        _f: &mut dyn FnMut(&mut dyn Backend),
+    ) -> Result<(), StoreError> {
+        panic!("the data lane never touches the lease ({key})");
+    }
+}
+/// The side of the lease lane of a [`Rig`]: one lease object per key.
+struct Stores<'a>(&'a Rig);
+impl LaneSide for Stores<'_> {
+    fn files(
+        &mut self,
+        domain: &str,
+        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
+    ) -> replica_core::Result {
+        panic!("the lease task never touches files ({domain})");
+    }
+    fn lease(
+        &mut self,
+        key: &str,
+        ttl_ms: u64,
+        f: &mut dyn FnMut(&mut dyn Backend),
+    ) -> Result<(), StoreError> {
+        assert_eq!(ttl_ms, TTL);
+        self.0.asked.borrow_mut().push(key.to_string());
+        if self.0.down.get() {
+            return Err(StoreError::Transport);
+        }
+        let mut stores = self.0.stores.borrow_mut();
+        f(stores.entry(key.to_string()).or_default());
+        Ok(())
+    }
+}
+/// The two stacks of the slot; `None` once the app dropped it.
+struct Running<'a> {
+    pump: Option<Stack<'a>>,
+    lease: Option<Stack<'a>>,
+}
+impl Running<'_> {
+    /// The executor polls both stacks, as often as it likes.
+    fn turn(&mut self) {
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..50 {
+            for stack in [&mut self.pump, &mut self.lease].into_iter().flatten() {
+                assert!(stack.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+    }
+    /// `timers` timers fire, and each was a sleep of the lease task.
+    fn fire(&mut self, rig: &Rig, timers: u32) {
+        rig.fired.set(timers);
+        self.turn();
+        assert_eq!(rig.fired.get(), 0, "every fired timer was a sleep");
+    }
+}
+fn gone(key: &str, expired: bool, ms: u64) -> (String, bool, u64) {
+    (key.to_string(), expired, ms)
+}
+
+/// A close while a job runs and two more wait behind it: the lease goes back
+/// once all three ran (any of them could still PUT), not one job earlier, and
+/// the job the next tenant pushed after the revoke does not hold it back.
+#[test]
+fn a_revoked_lease_waits_for_the_running_job_and_the_jobs_behind_it_only() {
+    let rig = Rig::new("queued");
+    let mut run = rig.start();
+    let right = rig.open("a");
+    rig.push(&["a1", "a2", "a3"]);
+    run.turn();
+    assert!(!rig.lanes.handing_back());
+    rig.advance(100);
+    rig.close(&right);
+    assert!(rig.lanes.handing_back());
+    run.turn();
+    assert!(rig.lanes.handing_back());
+    // The next tenant of the slot: its job comes after the revoke, and hangs.
+    rig.push(&["b1"]);
+    for job in ["a1", "a2"] {
+        rig.advance(50);
+        rig.release(job);
+        run.turn();
+        assert!(rig.lanes.handing_back(), "{job} ran, one of before is left");
+        assert!(rig.asked.borrow().is_empty());
+        assert_eq!(rig.writes("a"), 1);
+    }
+    rig.advance(50);
+    rig.release("a3");
+    run.turn();
+    assert_eq!(
+        rig.log(),
+        [
+            "start a1", "land a1", "start a2", "land a2", "start a3", "land a3", "start b1"
+        ]
+    );
+    assert!(!rig.lanes.handing_back());
+    assert_eq!(rig.gone(), [gone("a", true, 150)]);
+    assert_eq!(*rig.asked.borrow(), ["a"]);
+    assert_eq!(rig.writes("a"), 2);
+    assert_eq!(rig.stored("a").expires_at, rig.now_expired());
+}
+
+/// `revoked` without a revoked lease: nothing to hand back, and a stopping app
+/// does not wait for it. A right that still holds keeps its renewals; once
+/// it is revoked (even without telling the task), its next tick hands it back.
+#[test]
+fn a_revoke_without_a_revoked_lease_hands_nothing_back_and_does_not_hang() {
+    let rig = Rig::new("nolease");
+    let mut run = rig.start();
+    run.turn();
+    rig.lanes.revoked();
+    assert!(rig.lanes.handing_back());
+    run.turn();
+    assert!(!rig.lanes.handing_back());
+    assert!(rig.asked.borrow().is_empty() && rig.gone().is_empty());
+    assert!(rig.slept.borrow().is_empty());
+
+    let right = rig.open("a");
+    run.turn();
+    rig.lanes.revoked();
+    run.turn();
+    assert!(!rig.lanes.handing_back());
+    assert!(rig.gone().is_empty());
+    rig.advance(TTL / 6);
+    run.fire(&rig, 1);
+    assert_eq!(rig.writes("a"), 2);
+    assert!(right.allows(rig.mono.get()));
+
+    right.revoke();
+    rig.advance(TTL / 6);
+    run.fire(&rig, 1);
+    assert_eq!(rig.gone(), [gone("a", true, 0)]);
+    assert!(!rig.lanes.handing_back());
+    assert_eq!(rig.stored("a").expires_at, rig.now_expired());
+}
+
+/// Two leases leaving at once: each goes back after the jobs of before its
+/// own revoke (A after x; B after x and y). Two leases behind the same jobs
+/// go back in one pass, also when the gate of the later job opened first.
+#[test]
+fn leases_that_leave_together_go_back_each_after_their_own_jobs() {
+    let rig = Rig::new("together");
+    let mut run = rig.start();
+    let a = rig.open("a");
+    rig.push(&["x"]);
+    run.turn();
+    rig.close(&a);
+    run.turn();
+    let b = rig.open("b");
+    rig.push(&["y"]);
+    run.turn();
+    rig.close(&b);
+    run.turn();
+    assert!(rig.lanes.handing_back());
+    rig.release("x");
+    run.turn();
+    assert_eq!(rig.gone(), [gone("a", true, 0)]);
+    assert!(rig.lanes.handing_back());
+    rig.release("y");
+    run.turn();
+    assert_eq!(rig.gone(), [gone("a", true, 0), gone("b", true, 0)]);
+    assert!(!rig.lanes.handing_back());
+
+    let c = rig.open("c");
+    rig.push(&["z1"]);
+    run.turn();
+    rig.close(&c);
+    run.turn();
+    let d = rig.open("d");
+    rig.push(&["z2"]);
+    run.turn();
+    rig.close(&d);
+    run.turn();
+    rig.release("z2");
+    run.turn();
+    assert_eq!(rig.gone().len(), 2, "z2 cannot run before z1");
+    assert!(rig.lanes.handing_back());
+    rig.release("z1");
+    run.turn();
+    let mut both = rig.gone()[2..].to_vec();
+    both.sort();
+    assert_eq!(both, [gone("c", true, 0), gone("d", true, 0)]);
+    assert!(!rig.lanes.handing_back());
+    for key in ["a", "b", "c", "d"] {
+        assert_eq!(rig.writes(key), 2, "{key}: the claim and the expire");
+    }
+}
+
+/// The same tenant again: while its lease leaves, a new claim is a reader
+/// (the PUT may still land); after the hand-back it claims at once, with the
+/// next generation, and a close without jobs goes back at once.
+#[test]
+fn the_same_tenant_reopens_after_the_hand_back_and_closes_again_at_once() {
+    let rig = Rig::new("again");
+    let mut run = rig.start();
+    let first = rig.open("a");
+    assert_eq!(first.token(), 1);
+    rig.push(&["a1"]);
+    run.turn();
+    rig.close(&first);
+    run.turn();
+    assert!(rig.claim("a").is_none(), "the lease stands until a1 landed");
+    rig.release("a1");
+    run.turn();
+    let second = rig.open("a");
+    assert_eq!(second.token(), 2);
+    run.turn();
+    rig.close(&second);
+    run.turn();
+    assert!(!rig.lanes.handing_back());
+    assert_eq!(rig.gone(), [gone("a", true, 0), gone("a", true, 0)]);
+    assert_eq!(rig.claim("a").unwrap().generation(), 3);
+}
+
+/// Another holder claimed while the job hung past the term: the expire loses
+/// on its handle and overwrites nothing (`expired=0`).
+#[test]
+fn a_hand_back_the_store_refuses_overwrites_nothing() {
+    let rig = Rig::new("refused");
+    let mut run = rig.start();
+    let a = rig.open("a");
+    rig.push(&["a1"]);
+    run.turn();
+    rig.close(&a);
+    run.turn();
+    rig.advance(TTL + 1);
+    let other = rig.claim_as("other", "a").unwrap();
+    assert_eq!(other.generation(), 2);
+    let held = rig.stored("a");
+    rig.release("a1");
+    run.turn();
+    assert_eq!(rig.gone(), [gone("a", false, TTL + 1)]);
+    assert_eq!(rig.stored("a"), held);
+    assert_eq!(rig.writes("a"), 3, "two claims and the refused expire");
+    assert!(!rig.lanes.handing_back());
+    assert!(other.right().allows(rig.mono.get()));
+}
+
+/// A store that does not answer, a write it refuses, or a wall clock that is
+/// not set at the hand-back: `expired=0` is reported once, the app does not
+/// wait, and nothing is tried again (not on the next turns, not when the
+/// store or the clock is back): the lease runs out on its term.
+#[test]
+fn a_hand_back_without_store_or_clock_is_tried_once_and_reported() {
+    for case in ["down", "refused", "unset"] {
+        let rig = Rig::new(&format!("once-{case}"));
+        let mut run = rig.start();
+        let a = rig.open("a");
+        rig.push(&["a1"]);
+        run.turn();
+        rig.close(&a);
+        run.turn();
+        let held = rig.stored("a");
+        match case {
+            "down" => rig.down.set(true),
+            "refused" => rig.stores.borrow_mut().get_mut("a").unwrap().refuse = true,
+            _ => rig.unset.set(true),
+        }
+        rig.advance(20);
+        rig.release("a1");
+        run.turn();
+        assert_eq!(rig.gone(), [gone("a", false, 20)], "{case}");
+        assert!(!rig.lanes.handing_back(), "{case}");
+        let asked = usize::from(case != "unset");
+        let writes = 1 + usize::from(case == "refused");
+        assert_eq!((rig.asked.borrow().len(), rig.writes("a")), (asked, writes));
+        rig.down.set(false);
+        rig.stores.borrow_mut().get_mut("a").unwrap().refuse = false;
+        rig.unset.set(false);
+        for _ in 0..5 {
+            rig.advance(TTL / 6);
+            rig.fired.set(1);
+            run.turn();
+            assert_eq!(rig.fired.get(), 1, "{case}: no timer runs");
+        }
+        rig.fired.set(0);
+        assert_eq!((rig.asked.borrow().len(), rig.writes("a")), (asked, writes));
+        assert_eq!(rig.stored("a"), held);
+        assert_eq!(held.expires_at, u64::try_from(T0).unwrap() + TTL);
+        assert!(rig.failures.borrow().is_empty());
+        assert_eq!(rig.gone().len(), 1);
+    }
+}
+
+/// The app ends at its grace while a lease still leaves (the lease task is
+/// dropped): nothing is written after that, also once the job lands; the
+/// lease runs out on its term.
+#[test]
+fn a_lease_task_that_ends_while_a_lease_leaves_writes_nothing_after() {
+    let rig = Rig::new("taskgone");
+    let mut run = rig.start();
+    let a = rig.open("a");
+    rig.push(&["a1"]);
+    run.turn();
+    rig.close(&a);
+    run.turn();
+    assert!(rig.lanes.handing_back());
+    let held = rig.stored("a");
+    run.lease = None;
+    rig.release("a1");
+    run.turn();
+    assert_eq!(rig.log(), ["start a1", "land a1"]);
+    assert!(rig.asked.borrow().is_empty() && rig.gone().is_empty());
+    assert_eq!(rig.stored("a"), held);
+    assert_eq!(held.expires_at, u64::try_from(T0).unwrap() + TTL);
+}
+
+/// A job that fails (its store call returned an error) has ended: nothing of
+/// it is in flight, and it counts as ran.
+#[test]
+fn a_data_job_that_fails_counts_as_ran() {
+    let rig = Rig::new("failed");
+    let mut run = rig.start();
+    let a = rig.open("a");
+    rig.push(&["a1", "fail-a2"]);
+    run.turn();
+    rig.close(&a);
+    run.turn();
+    rig.release("a1");
+    run.turn();
+    assert_eq!(rig.log(), ["start a1", "land a1", "fail fail-a2"]);
+    assert_eq!(rig.gone(), [gone("a", true, 0)]);
+    assert!(!rig.lanes.handing_back());
+}
+
+/// `settle` at its edges: two owners waiting for the same busy lane both
+/// see it idle; a bound of zero is true on an idle lane and false on a busy
+/// one.
+#[test]
+fn settle_wakes_every_owner_and_a_zero_bound_reads_the_lane() {
+    let rig = Rig::new("settle");
+    let mut run = Running {
+        pump: Some(rig.pump()),
+        lease: None,
+    };
+    let seen = RefCell::new(Vec::new());
+    let (lanes, seen) = (&rig.lanes, &seen);
+    let waits = move |sus: &Suspender| {
+        let never = |_: Duration| -> Sleeping<'_> { Box::pin(pending()) };
+        let idle = OwnerLanes::new(lanes, sus, &never).settle(1_000);
+        seen.borrow_mut().push(idle);
+    };
+    let looks = move |sus: &Suspender| {
+        let now = |_: Duration| -> Sleeping<'_> { Box::pin(ready(())) };
+        let idle = OwnerLanes::new(lanes, sus, &now).settle(0);
+        seen.borrow_mut().push(idle);
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    rig.push(&["s1"]);
+    run.turn();
+    // SAFETY: De eigenaars parkeren alleen via `Suspender::wait`; geen
+    // verwijzing naar de stack na terugkeer, geen longjmp.
+    let (mut one, mut two) = unsafe { (Task::new(1 << 16, waits), Task::new(1 << 16, waits)) };
+    let (one, two) = (one.as_mut().unwrap(), two.as_mut().unwrap());
+    assert!(Pin::new(&mut *one).poll(&mut cx).is_pending());
+    assert!(Pin::new(&mut *two).poll(&mut cx).is_pending());
+    // SAFETY: Idem.
+    let mut busy = unsafe { Task::new(1 << 16, looks) }.unwrap();
+    assert!(Pin::new(&mut busy).poll(&mut cx).is_ready());
+    assert_eq!(*seen.borrow(), [false]);
+    rig.release("s1");
+    run.turn();
+    assert!(Pin::new(&mut *one).poll(&mut cx).is_ready());
+    assert!(Pin::new(&mut *two).poll(&mut cx).is_ready());
+    // SAFETY: Idem.
+    let mut idle = unsafe { Task::new(1 << 16, looks) }.unwrap();
+    assert!(Pin::new(&mut idle).poll(&mut cx).is_ready());
+    assert_eq!(*seen.borrow(), [false, true, true, true]);
 }
