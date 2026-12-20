@@ -23,8 +23,9 @@ use replica_sqlite::{Storage, host::Dir};
 
 type Sleeping<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
-/// De kant van de databaan: elke `files` noteert zijn domein, en een domein
-/// `hang` parkeert tot de toets `release` zet (S3 die niet antwoordt).
+/// De kant van de databaan: elke `files` noteert zijn domein, een domein
+/// `hang` parkeert tot de toets `release` zet (S3 die niet antwoordt), en een
+/// domein `stuck` parkeert voor altijd (tot de baan gedropt wordt).
 struct Side<'a> {
     sus: &'a Suspender,
     trace: &'a RefCell<Vec<String>>,
@@ -36,6 +37,13 @@ impl LaneSide for Side<'_> {
         domain: &str,
         _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
     ) -> replica_core::Result {
+        if domain == "stuck" {
+            let _ = self.sus.wait(poll_fn(|cx| {
+                cx.waker().wake_by_ref();
+                Poll::<()>::Pending
+            }));
+            return Ok(());
+        }
         if domain == "hang" {
             let release = self.release;
             let _ = self.sus.wait(poll_fn(|cx| {
@@ -231,6 +239,8 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
     let slept = RefCell::new(Vec::new());
     let failures = RefCell::new(Vec::new());
     let failures = &failures;
+    let gone = RefCell::new(Vec::new());
+    let gone = &gone;
     let (lanes, backend, asked, down) = (&lanes, &backend, &asked, &down);
     let (clock, fired, slept) = (&clock, &fired, &slept);
     let task = move |sus: &Suspender| {
@@ -253,12 +263,14 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
             (clock.get(), last.get())
         };
         let failed = |key: &str| failures.borrow_mut().push(key.to_string());
+        let left =
+            |key: &str, expired: bool, _ms: u64| gone.borrow_mut().push((key.to_string(), expired));
         let mut side = LeaseSide {
             backend,
             asked,
             down,
         };
-        lanes.keep_lease(sus, &mut side, &sleep, &millis, &failed);
+        lanes.keep_lease(sus, &mut side, &sleep, &millis, &failed, &left);
     };
     // SAFETY: De leasetaak parkeert alleen via `Suspender::wait`; geen
     // verwijzing naar de stack na terugkeer, geen longjmp.
@@ -365,9 +377,12 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
     );
     right.revoke();
     lanes.revoked();
+    assert!(lanes.handing_back());
     let closed = confirmed + 27_000;
     clock.set(Some(closed));
     turn(0);
+    assert!(!lanes.handing_back());
+    assert_eq!(*gone.borrow(), [("tenant/lease".to_string(), true)]);
     let expired = LeaseState {
         expires_at: u64::try_from(closed).unwrap() - 1,
         ..before.1.clone()
@@ -423,10 +438,14 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
 }
 
 /// A close while the data lane still works (a PUT may be in flight): the
-/// lease is not written expired, it runs out. Nobody then claims before that
-/// PUT has landed or its term is over (12 Dec 2026, second review of v4).
+/// lease is not written expired while that job runs, so nobody claims before
+/// that PUT has landed (12 Dec 2026, second review of v4). Once the job has
+/// run, the lease goes back expired (20 Dec 2026: before, it ran its whole
+/// term, 5 min, also after a stop whose last publish was still on the lane);
+/// a job queued after the revoke (the next tenant of the slot) does not hold
+/// it back.
 #[test]
-fn a_revoked_lease_runs_out_while_the_data_lane_works() {
+fn a_revoked_lease_goes_back_once_the_jobs_before_it_ran() {
     let root = std::env::temp_dir().join(format!("replica-lanes-busy-{}", std::process::id()));
     let mut local = Dir::new(&root).unwrap();
     let lanes = Lanes::new();
@@ -435,8 +454,9 @@ fn a_revoked_lease_runs_out_while_the_data_lane_works() {
     let down = Cell::new(false);
     let trace = RefCell::new(Vec::new());
     let release = Cell::new(false);
+    let gone = RefCell::new(Vec::new());
     let (lanes, backend, asked, down) = (&lanes, &backend, &asked, &down);
-    let (trace, release) = (&trace, &release);
+    let (trace, release, gone) = (&trace, &release, &gone);
     let pump = move |sus: &Suspender| {
         let mut side = Side {
             sus,
@@ -453,12 +473,14 @@ fn a_revoked_lease_runs_out_while_the_data_lane_works() {
         let sleep = |_: Duration| -> Sleeping<'_> { Box::pin(pending()) };
         let millis = || (Some(T0 + 1_000), mono(T0 + 1_000));
         let failed = |key: &str| panic!("no renewal runs here ({key})");
+        let left =
+            |key: &str, expired: bool, _ms: u64| gone.borrow_mut().push((key.to_string(), expired));
         let mut side = LeaseSide {
             backend,
             asked,
             down,
         };
-        lanes.keep_lease(sus, &mut side, &sleep, &millis, &failed);
+        lanes.keep_lease(sus, &mut side, &sleep, &millis, &failed, &left);
     };
     // SAFETY: De leasetaak parkeert alleen via `Suspender::wait`; geen
     // verwijzing naar de stack na terugkeer, geen longjmp.
@@ -469,6 +491,15 @@ fn a_revoked_lease_runs_out_while_the_data_lane_works() {
     };
     // SAFETY: Idem; de eigenaar zet één job op de baan en keert terug.
     let mut owner = unsafe { Task::new(1 << 20, owner) }.unwrap();
+    // The next tenant of the slot: its job comes after the revoke.
+    let next = move |sus: &Suspender| {
+        let never = |_: Duration| -> Sleeping<'_> { Box::pin(pending()) };
+        let off = OwnerLanes::new(lanes, sus, &never);
+        off.push(data("next"));
+        off.push(data("stuck"));
+    };
+    // SAFETY: Idem.
+    let mut next = unsafe { Task::new(1 << 20, next) }.unwrap();
     let mut turn = || {
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..50 {
@@ -489,15 +520,32 @@ fn a_revoked_lease_runs_out_while_the_data_lane_works() {
     right.revoke();
     lanes.revoked();
     turn();
-    release.set(true);
-    turn();
-    assert_eq!(*trace.borrow(), ["data hang"]);
-    // The lease task made no store call: the lease stands as it was claimed
-    // and runs out by itself, also after the lane went idle.
+    // While the job runs the lease task makes no store call: the lease
+    // stands as it was claimed, and the app that stops waits for it.
+    assert!(lanes.handing_back());
     assert!(asked.borrow().is_empty());
     assert_eq!(backend.borrow().writes, 1);
     assert_eq!(backend.borrow_mut().inner.read().unwrap().0, held);
     assert_eq!(held.expires_at, u64::try_from(T0).unwrap() + TTL);
+    // The next tenant queues a job, and one that hangs, behind the first.
+    assert!(Pin::new(&mut next).poll(&mut cx).is_ready());
+    release.set(true);
+    turn();
+    assert_eq!(*trace.borrow(), ["data hang", "data next"]);
+    // The job of before the revoke ran: one conditional write, expired now,
+    // while the next tenant's job still hangs on the lane.
+    assert!(!lanes.handing_back());
+    assert_eq!(asked.borrow().len(), 1);
+    assert_eq!(backend.borrow().writes, 2);
+    let stored = backend.borrow_mut().inner.read().unwrap().0;
+    assert_eq!(
+        stored,
+        LeaseState {
+            expires_at: u64::try_from(T0).unwrap() + 1_000 - 1,
+            ..held
+        }
+    );
+    assert_eq!(*gone.borrow(), [("tenant/lease".to_string(), true)]);
     drop((task, pump));
     std::fs::remove_dir_all(&root).unwrap();
 }

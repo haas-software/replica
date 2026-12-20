@@ -375,18 +375,21 @@ impl Lease {
     /// laat die na de claim van de opvolger landen en verbergt diens
     /// publicatie tot zijn onderhoud `current` terugzet (12-12-2026, tweede
     /// review van v4). Loopt er nog iets: niet aanroepen, de lease loopt af.
-    pub fn expire<L: Backend + ?Sized>(&mut self, lease: &mut L, now: Time, mono: u64) {
+    ///
+    /// `true`: de store nam de verlopen lease aan (de volgende claimt meteen).
+    pub fn expire<L: Backend + ?Sized>(&mut self, lease: &mut L, now: Time, mono: u64) -> bool {
         let (true, Ok(now)) = (self.right.is_lost(), millis(now)) else {
-            return;
+            return false;
         };
         let at = self.wall(now, mono);
-        if let RenewOp::Write { prev, mut state } = self.discovery.renew_op(at) {
-            // Eén milliseconde terug: een claim neemt een lease over zodra
-            // zijn klok voorbij `expires_at` is, dus ook een op dit moment.
-            // De kale wandklok als die vroeger is: weggeven mag altijd eerder.
-            state.expires_at = at.min(now).saturating_sub(1);
-            let _ = lease.write(&prev, &state);
-        }
+        let RenewOp::Write { prev, mut state } = self.discovery.renew_op(at) else {
+            return false;
+        };
+        // Eén milliseconde terug: een claim neemt een lease over zodra
+        // zijn klok voorbij `expires_at` is, dus ook een op dit moment.
+        // De kale wandklok als die vroeger is: weggeven mag altijd eerder.
+        state.expires_at = at.min(now).saturating_sub(1);
+        lease.write(&prev, &state).is_ok()
     }
 }
 /// Hoe lang de leasetaak wacht na de eerste vernieuwing die de store niet

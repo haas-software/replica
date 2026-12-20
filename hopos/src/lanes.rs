@@ -8,7 +8,10 @@
 //!   ([`Lanes::keep`]) en vernieuwt hem op haar eigen timer, elke zesde
 //!   termijn (`EXEC.after`, door `Suspender::wait`: de stack slaapt, de
 //!   executor wekt hem). Niets anders loopt op deze stack, dus een hangende
-//!   upload houdt een vernieuwing nooit op.
+//!   upload houdt een vernieuwing nooit op. Sluit de eigenaar, dan geeft zij
+//!   de lease terug zodra de jobs van vóór de sluiting gelopen hebben
+//!   ([`Lanes::revoked`]); een app die stopt, wacht daarop binnen zijn
+//!   gratie ([`Lanes::handing_back`]).
 //! - **Databaan**: de pomp (de delen en het manifest van elke publicatie) en
 //!   het onderhoud, als jobs, met een eigen lokaal handvat en de
 //!   S3-verbindingen van deze baan.
@@ -44,6 +47,13 @@ struct Queue {
     running: Cell<bool>,
     /// Eigenaars die wachten tot de banen leeg zijn ([`Offload::settle`]).
     idle: RefCell<Vec<Waker>>,
+    /// Hoeveel jobs er ooit in de rij kwamen, en hoeveel er gelopen hebben:
+    /// een lease die vertrekt, wacht tot elke job van vóór zijn intrekking
+    /// gelopen heeft ([`Lanes::revoked`]).
+    pushed: Cell<u64>,
+    ran: Cell<u64>,
+    /// De leasetaak, wachtend tot er genoeg jobs gelopen hebben.
+    progress: RefCell<Option<Waker>>,
 }
 impl Queue {
     const fn new() -> Self {
@@ -52,9 +62,13 @@ impl Queue {
             worker: RefCell::new(None),
             running: Cell::new(false),
             idle: RefCell::new(Vec::new()),
+            pushed: Cell::new(0),
+            ran: Cell::new(0),
+            progress: RefCell::new(None),
         }
     }
     fn push(&self, job: Job) {
+        self.pushed.set(self.pushed.get().wrapping_add(1));
         self.jobs.borrow_mut().push_back(job);
         if let Some(w) = self.worker.borrow_mut().take() {
             w.wake();
@@ -74,9 +88,23 @@ impl Queue {
     fn is_idle(&self) -> bool {
         !self.running.get() && self.jobs.borrow().is_empty()
     }
+    /// Klaar zodra `mark` jobs gelopen hebben (`None`: nooit).
+    fn ran_to(&self, mark: Option<u64>) -> impl Future<Output = ()> + '_ {
+        poll_fn(move |cx| match mark {
+            Some(mark) if self.ran.get() >= mark => Poll::Ready(()),
+            _ => {
+                *self.progress.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+    }
     /// Een job is klaar: de eigenaars die op lege banen wachten, kijken opnieuw.
     fn done(&self) {
         self.running.set(false);
+        self.ran.set(self.ran.get().wrapping_add(1));
+        if let Some(w) = self.progress.borrow_mut().take() {
+            w.wake();
+        }
         if self.jobs.borrow().is_empty() {
             let waiting = core::mem::take(&mut *self.idle.borrow_mut());
             waiting.into_iter().for_each(Waker::wake);
@@ -88,6 +116,9 @@ struct Handed {
     next: RefCell<Option<(String, Lease)>>,
     /// De eigenaar trok het recht in ([`Lanes::revoked`]): de taak kijkt nu.
     revoked: Cell<bool>,
+    /// Een lease zonder recht wacht op de jobs van vóór zijn intrekking, om
+    /// dan verlopen geschreven te worden ([`Lanes::handing_back`]).
+    leaving: Cell<bool>,
     /// De leasestack, wachtend op een lease.
     worker: RefCell<Option<Waker>>,
 }
@@ -121,6 +152,7 @@ impl Lanes {
             lease: Handed {
                 next: RefCell::new(None),
                 revoked: Cell::new(false),
+                leaving: Cell::new(false),
                 worker: RefCell::new(None),
             },
             data: Queue::new(),
@@ -137,13 +169,22 @@ impl Lanes {
         }
     }
     /// De eigenaar trok het recht van zijn lease in (hij sloot): de leasetaak
-    /// wacht haar tik niet af en laat de lease in de store nu verlopen
-    /// ([`Lease::expire`]), als de databaan op dat moment leeg is. Loopt of
-    /// wacht daar nog een job, dan kan een PUT van deze schrijver onderweg
-    /// zijn: de lease blijft staan en loopt vanzelf af, zodat niemand claimt
-    /// vóór die PUT geland of verlopen is (12-12-2026, tweede review van v4:
-    /// een `current` onderweg bij de sluiting landde na de claim van de
-    /// opvolger en verborg diens publicatie).
+    /// wacht haar tik niet af en laat de lease in de store verlopen
+    /// ([`Lease::expire`]) zodra elke job die nu op de databaan loopt of
+    /// wacht, gelopen heeft: daarna is er geen PUT van deze schrijver meer
+    /// onderweg (12-12-2026, tweede review van v4: een `current` onderweg bij
+    /// de sluiting landde na de claim van de opvolger en verborg diens
+    /// publicatie). Zolang loopt de lease niet: een app die stopt, wacht
+    /// daarop ([`Lanes::handing_back`]); eindigt hij eerder (zijn gratie is
+    /// om, een kill), dan loopt de lease vanzelf af. Elke lease die vertrekt,
+    /// is één regel `REPLICA_LEASE_LEFT key= expired=0|1 ms=` (ms: het
+    /// wachten op de databaan en de schrijf).
+    ///
+    /// Tot 20-12-2026 schreef de taak de lease alleen verlopen als de
+    /// databaan op het moment van de intrekking leeg was, en anders nooit:
+    /// een publicatie die bij een stop nog liep (de flush van de stop is
+    /// begrensd), kostte de opvolger de hele termijn (EasySupport op de M6:
+    /// 287 s bij een termijn van 5 min).
     pub fn revoked(&self) {
         self.lease.revoked.set(true);
         if let Some(w) = self.lease.worker.borrow_mut().take() {
@@ -158,9 +199,12 @@ impl Lanes {
     /// dubbele en hoogstens na een tik; is de deadline voorbij, dan op de
     /// gewone tik: een store die niet antwoordt, kost dan niet meer calls
     /// dan een die het doet (`failed` krijgt de sleutel,
-    /// voor de ene logregel per storing van de host). Is het recht ingetrokken en de
-    /// databaan leeg, dan schrijft zij de lease nog één keer, verlopen
-    /// ([`Lease::expire`]); anders loopt hij af ([`Lanes::revoked`]).
+    /// voor de ene logregel per storing van de host). Is het recht weg, dan
+    /// vertrekt de lease: zodra elke job die er bij de intrekking op de
+    /// databaan stond gelopen heeft, schrijft zij hem nog één keer, verlopen
+    /// ([`Lease::expire`]), en meldt dat aan `left` (sleutel, of de store hem
+    /// aannam, en hoe lang het sinds de intrekking duurde in ms); eindigt de
+    /// taak eerder, dan loopt hij af ([`Lanes::revoked`]).
     /// `sleep` is de timer (op HopOS het timerwiel van de executor), `clock`
     /// de wandklok (Unix-ms, `None` zolang die niet gezet is: dan geen
     /// vernieuwing, en het recht loopt af op zijn eigen deadline) en de
@@ -172,39 +216,59 @@ impl Lanes {
         sleep: Sleep<'_>,
         clock: &dyn Fn() -> (Option<i64>, u64),
         failed: &dyn Fn(&str),
+        left: &dyn Fn(&str, bool, u64),
     ) {
         let mut kept: Option<(String, Lease)> = None;
+        // Leases zonder recht: elk met het aantal jobs dat de databaan bij de
+        // intrekking had gekregen, en de monotone klok van toen.
+        let mut leaving: Vec<(String, Lease, u64, u64)> = Vec::new();
         let mut wait = 0;
         // De store bevestigde de vorige vernieuwing niet: de storing is
         // gemeld, en zo lang wacht de volgende herkansing.
         let mut failing = false;
         let mut retry = RETRY_MS;
         loop {
-            self.lease.revoked.set(false);
             let now = || {
                 let (wall, mono) = clock();
                 Some((wall.and_then(|ms| time_at(ms).ok())?, mono))
             };
-            // Een recht dat weg is: ingetrokken laat de lease nog verlopen,
-            // maar alleen als er geen PUT meer onderweg kan zijn.
-            if kept.as_ref().is_some_and(|(_, l)| l.right().is_lost()) {
-                if let (true, Some((key, mut lease)), Some((wall, mono))) =
-                    (self.is_idle(), kept.take(), now())
-                {
-                    let _ = side.lease(&key, lease.ttl_ms(), &mut |backend| {
-                        lease.expire(backend, wall, mono);
-                    });
-                }
-                kept = None;
+            // Een recht dat weg is: de lease vertrekt na de jobs die er nu
+            // staan (een job van later is van een volgende lease).
+            if kept.as_ref().is_some_and(|(_, l)| l.right().is_lost())
+                && let Some((key, lease)) = kept.take()
+            {
+                leaving.push((key, lease, self.data.pushed.get(), clock().1));
+                self.lease.leaving.set(true);
             }
+            self.lease.revoked.set(false);
             if let Some(next) = self.lease.next.borrow_mut().take() {
                 kept = Some(next);
                 wait = 0;
                 failing = false;
                 retry = RETRY_MS;
             }
+            // Wiens jobs gelopen hebben: geen PUT van die schrijver is nog
+            // onderweg, en de lease gaat verlopen terug.
+            while let Some(i) = leaving
+                .iter()
+                .position(|(_, _, mark, _)| self.data.ran.get() >= *mark)
+            {
+                let (key, mut lease, _, since) = leaving.swap_remove(i);
+                let mut expired = false;
+                if let Some((wall, mono)) = now() {
+                    let _ = side.lease(&key, lease.ttl_ms(), &mut |backend| {
+                        expired = lease.expire(backend, wall, mono);
+                    });
+                }
+                left(&key, expired, clock().1.saturating_sub(since));
+            }
+            self.lease.leaving.set(!leaving.is_empty());
+            let mark = leaving.iter().map(|(_, _, mark, _)| *mark).min();
             let Some((key, lease)) = kept.as_mut() else {
-                if sus.wait(self.lease.arrives()).is_err() {
+                if sus
+                    .wait(select(self.lease.arrives(), self.data.ran_to(mark)))
+                    .is_err()
+                {
                     return;
                 }
                 continue;
@@ -214,11 +278,11 @@ impl Lanes {
                 wait = lease.every_ms();
             }
             match sus.wait(select(
-                self.lease.arrives(),
+                select(self.lease.arrives(), self.data.ran_to(mark)),
                 sleep(Duration::from_millis(wait)),
             )) {
                 Err(_) => return,
-                Ok(Either::Left(())) => continue,
+                Ok(Either::Left(_)) => continue,
                 Ok(Either::Right(())) => {}
             }
             wait = lease.every_ms();
@@ -249,6 +313,13 @@ impl Lanes {
     }
     fn is_idle(&self) -> bool {
         self.data.is_idle()
+    }
+    /// Is er een lease die de eigenaar introk en die nog niet terug is (zijn
+    /// jobs lopen nog, of de schrijf)? Een app die stopt, wacht hierop binnen
+    /// zijn gratie voor hij eindigt: anders breekt het einde van de app de
+    /// teruggave af, en loopt de lease de hele termijn.
+    pub fn handing_back(&self) -> bool {
+        self.lease.revoked.get() || self.lease.leaving.get()
     }
     /// Twee banen op eigen stacks (`applib::stacktask`), elk op de executor
     /// van de app, voor zo lang als de app leeft. Op de stack van een baan
@@ -309,7 +380,14 @@ impl Lanes {
     /// de taak dropt (het wachten eindigt met `Cancelled`).
     pub fn run(&self, lane: Lane, sus: &Suspender, side: &mut dyn LaneSide) {
         match lane {
-            Lane::Lease => self.keep_lease(sus, side, &app_sleep, &app_clock, &renewal_failed),
+            Lane::Lease => self.keep_lease(
+                sus,
+                side,
+                &app_sleep,
+                &app_clock,
+                &renewal_failed,
+                &lease_left,
+            ),
             Lane::Data => {
                 while let Ok(job) = sus.wait(self.data.next()) {
                     self.data.running.set(true);
@@ -331,6 +409,13 @@ fn app_clock() -> (Option<i64>, u64) {
 /// De ene logregel van een vernieuwing die de store niet bevestigde.
 fn renewal_failed(key: &str) {
     applib::log!("REPLICA_LEASE_RENEWAL_FAILED key={key} retry_ms={RETRY_MS}");
+}
+/// De ene logregel van een lease die vertrok ([`Lanes::revoked`]).
+fn lease_left(key: &str, expired: bool, ms: u64) {
+    applib::log!(
+        "REPLICA_LEASE_LEFT key={key} expired={} ms={ms}",
+        u8::from(expired)
+    );
 }
 /// De stackmaten van de banen van een slot, in bytes (64 KiB tot 16 MiB,
 /// zoals `applib::stacktask`).
