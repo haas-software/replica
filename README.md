@@ -12,7 +12,7 @@ The vendored SQLite sources are public domain.
 
 ## Status
 
-**Version 4.1.0** backs up a local SQLite database to S3. The local file
+**Version 4.1.1** backs up a local SQLite database to S3. The local file
 is primary. A takeover may lose recent writes. Replica guarantees **one
 active writer** and **a complete restore point from a single history**,
 even when a request lands after the writer has lost its lease.
@@ -139,7 +139,7 @@ those pages at a checkpoint.
 
 ## Versions and pins
 
-Pin Replica by tag. Versions 4.0.1 and 4.0.2 pin HopOS v3.3.2 and Lean v3.3.0; 4.0.3 pins HopOS v3.3.3 and Lean v3.3.1 (`max-keys`, `start-after`); 4.1.0 pins HopOS v3.3.4 (SMP for apps) and adds SQLite on several cores (`Threads::Many`, shared connections whose locks go to the storage).
+Pin Replica by tag. Versions 4.0.1 and 4.0.2 pin HopOS v3.3.2 and Lean v3.3.0; 4.0.3 pins HopOS v3.3.3 and Lean v3.3.1 (`max-keys`, `start-after`); 4.1.0 pins HopOS v3.3.4 (SMP for apps) and adds SQLite on several cores (`Threads::Many`, shared connections whose locks go to the storage); 4.1.1 hands the writer lease back at a stop once the data lane drained, instead of letting it run its term.
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
