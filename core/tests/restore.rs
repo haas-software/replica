@@ -253,3 +253,48 @@ fn native_sqlite_snapshot_restores_and_opens_with_integrity_check() {
         assert_eq!(s.column(1).unwrap(), Value::Integer(2));
     }
 }
+/// Een deel van 1 MiB wordt in stukken gehasht (zijn eigen hash en die van
+/// het segment), met de opslag ertussen: een herstel geeft zijn core terug
+/// (review 20 dec 2026). Een fout ertussen stopt het lezen.
+#[test]
+fn a_part_is_hashed_in_pieces() {
+    let mut x = 0x9e37_79b9_u32;
+    let pages: Vec<(u32, Vec<u8>)> = (1..=64)
+        .map(|n| {
+            let page = (0..16384)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect();
+            (n, page)
+        })
+        .collect();
+    let refs: Vec<(u32, &[u8])> = pages.iter().map(|(n, p)| (*n, p.as_slice())).collect();
+    let bytes = segment::encode(16384, 64 * 16384, &refs).unwrap();
+    let part = Part {
+        key: format!("{PREFIX}data/9"),
+        size: bytes.len() as u64,
+        hash: leancrypto::sha256::Sha256::digest(&bytes),
+    };
+    let mut between = 0;
+    let seg = part
+        .read_with(&bytes, &mut || {
+            between += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seg.page_size(), 16384);
+    let pieces = bytes.len().div_ceil(replica_core::HASH_PIECE);
+    assert!(pieces >= 8, "{pieces}");
+    assert!(between >= 2 * pieces - 1, "{between} of {pieces} pieces");
+    let mut n = 0;
+    let stopped = part.read_with(&bytes, &mut || {
+        n += 1;
+        if n == 2 { Err(Error::Memory) } else { Ok(()) }
+    });
+    assert!(matches!(stopped, Err(Error::Memory)));
+    assert_eq!(n, 2);
+}

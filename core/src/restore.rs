@@ -210,7 +210,8 @@ impl Restore {
     ) -> Result {
         let m = plan.get(self.next.0).ok_or(Error::State)?;
         let part = m.parts.get(self.next.1).ok_or(Error::State)?;
-        let seg = part.read(bytes)?;
+        // Twee hashes over het hele deel (4 MiB): de core tussendoor terug.
+        let seg = part.read_with(bytes, &mut || file.cooperate())?;
         let size = seg.page_size();
         if seg.database_size() / u64::from(size) > u64::from(self.page_limit) {
             return Err(Error::Limit);

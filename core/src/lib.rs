@@ -102,3 +102,16 @@ pub(crate) fn string(s: &str) -> Result<String> {
 pub fn hash(data: &[u8]) -> [u8; 32] {
     leancrypto::sha256::Sha256::digest(data)
 }
+/// Zoveel bytes hasht [`hash_in_pieces`] tussen twee aanroepen van `between`.
+pub const HASH_PIECE: usize = 128 << 10;
+/// [`hash`] in stukken van [`HASH_PIECE`], met `between` na elk stuk: een
+/// herstel van delen van 4 MiB geeft zo zijn core tussendoor terug (de
+/// `cooperate` van de opslag). Een fout van `between` stopt het.
+pub fn hash_in_pieces(data: &[u8], between: &mut dyn FnMut() -> Result) -> Result<[u8; 32]> {
+    let mut h = leancrypto::sha256::Sha256::new();
+    for piece in data.chunks(HASH_PIECE) {
+        h.update(piece);
+        between()?;
+    }
+    Ok(h.finish())
+}

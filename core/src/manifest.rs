@@ -1,5 +1,5 @@
 //! Versie-2 commitmanifest en keuze van een aaneengesloten herstelpad.
-use crate::{Error, Result, hash, reserve, segment::Segment, string, time::Time};
+use crate::{Error, Result, hash_in_pieces, reserve, segment::Segment, string, time::Time};
 use alloc::{string::String, vec::Vec};
 use hop_types::json::{self, Object, Value};
 /// Bovenlimiet voor onderdelen per manifest.
@@ -21,10 +21,19 @@ pub struct Part {
 impl Part {
     /// Controleert de manifestreferentie vóór interpretatie van het segment.
     pub fn read<'a>(&self, bytes: &'a [u8]) -> Result<Segment<'a>> {
-        if bytes.len() as u64 != self.size || hash(bytes) != self.hash {
+        self.read_with(bytes, &mut || Ok(()))
+    }
+    /// [`Part::read`] met `between` tussen de stukken van beide hashes
+    /// ([`crate::hash_in_pieces`]).
+    pub fn read_with<'a>(
+        &self,
+        bytes: &'a [u8],
+        between: &mut dyn FnMut() -> Result,
+    ) -> Result<Segment<'a>> {
+        if bytes.len() as u64 != self.size || hash_in_pieces(bytes, between)? != self.hash {
             return Err(Error::Corrupt);
         }
-        Segment::decode(bytes)
+        Segment::decode_with(bytes, between)
     }
 }
 /// Een gepubliceerd manifest maakt alle bijbehorende onderdelen samen zichtbaar.
