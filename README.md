@@ -12,7 +12,7 @@ The vendored SQLite sources are public domain.
 
 ## Status
 
-**Version 4.0.3** backs up a local SQLite database to S3. The local file
+**Version 4.1.0** backs up a local SQLite database to S3. The local file
 is primary. A takeover may lose recent writes. Replica guarantees **one
 active writer** and **a complete restore point from a single history**,
 even when a request lands after the writer has lost its lease.
@@ -138,17 +138,17 @@ those pages at a checkpoint.
 
 ## Versions and pins
 
-Pin Replica by tag. Versions 4.0.1 and 4.0.2 pin HopOS v3.3.2 and Lean v3.3.0; 4.0.3 pins HopOS v3.3.3 and Lean v3.3.1 (`max-keys`, `start-after`).
+Pin Replica by tag. Versions 4.0.1 and 4.0.2 pin HopOS v3.3.2 and Lean v3.3.0; 4.0.3 pins HopOS v3.3.3 and Lean v3.3.1 (`max-keys`, `start-after`); 4.1.0 pins HopOS v3.3.4 (SMP for apps) and adds SQLite on several cores (`Threads::Many`, shared connections whose locks go to the storage).
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
-| HopOS (`hop-os/HopOS`) | `applib`, `sync` | `v3.3.3` |
+| HopOS (`hop-os/HopOS`) | `applib`, `sync` | `v3.3.4` |
 | Lean (`haas-software/lean`) | `leans3`, `leans3http`, `leanhttp`, `leanhttps`, `leantls`, `leancrypto` (and `leannet` via applib) | `v3.3.1` |
 | Hop (`hop-os/hop`) | `types`, `discovery` | `v3.2.1` |
 | SQLite | vendored in `vendor/sqlite` | 3.53.4 |
 | Rust | `rust-toolchain.toml` | 1.93.0 |
 
-Lean uses the tag HopOS itself pins (HopOS v3.3.3 pins Lean v3.3.1): applib
+Lean uses the tag HopOS itself pins (HopOS v3.3.4 pins Lean v3.3.1): applib
 brings `leannet`, and `TcpConn` must know the same `Dial` as leanhttp.
 `tools/gate.sh` checks this table against the `Cargo.toml` files.
 
