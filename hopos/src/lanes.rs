@@ -111,9 +111,10 @@ impl Queue {
         }
     }
 }
-/// De lease die de eigenaar aan de leasetaak gaf: een postvak van één.
+/// De leases die de eigenaar aan de leasetaak gaf en die zij nog niet zag,
+/// op volgorde: de laatste wordt gehouden, een eerdere zonder recht vertrekt.
 struct Handed {
-    next: RefCell<Option<(String, Lease)>>,
+    next: RefCell<Vec<(String, Lease)>>,
     /// De eigenaar trok het recht in ([`Lanes::revoked`]): de taak kijkt nu.
     revoked: Cell<bool>,
     /// Een lease zonder recht wacht op de jobs van vóór zijn intrekking, om
@@ -126,7 +127,7 @@ impl Handed {
     /// Klaar zodra er een lease in het postvak ligt.
     fn arrives(&self) -> impl Future<Output = ()> + '_ {
         poll_fn(|cx| {
-            if self.next.borrow().is_some() || self.revoked.get() {
+            if !self.next.borrow().is_empty() || self.revoked.get() {
                 Poll::Ready(())
             } else {
                 *self.worker.borrow_mut() = Some(cx.waker().clone());
@@ -150,7 +151,7 @@ impl Lanes {
     pub const fn new() -> Self {
         Lanes {
             lease: Handed {
-                next: RefCell::new(None),
+                next: RefCell::new(Vec::new()),
                 revoked: Cell::new(false),
                 leaving: Cell::new(false),
                 worker: RefCell::new(None),
@@ -161,9 +162,16 @@ impl Lanes {
     /// Geeft `lease` (de lease op `key`, net geclaimd) aan de leasetaak: zij
     /// vernieuwt hem vanaf nu elke [`Lease::every_ms`], tot zijn recht weg is
     /// (een andere houder, of de eigenaar sloot). Een lease die er nog lag of
-    /// liep, wordt vervangen: per slot is er één domein open.
+    /// liep, wordt vervangen: per slot is er één domein open. Was zijn recht
+    /// al weg, dan vertrekt hij ([`Lanes::revoked`]), ook als de taak hem nog
+    /// niet gezien had (20-12-2026: een lease die gesloten werd en achter de
+    /// volgende in het postvak lag voor de taak liep, verdween zonder
+    /// teruggave en zonder logregel, en liep zijn hele termijn).
     pub fn keep(&self, key: &str, lease: Lease) {
-        *self.lease.next.borrow_mut() = Some((String::from(key), lease));
+        self.lease
+            .next
+            .borrow_mut()
+            .push((String::from(key), lease));
         if let Some(w) = self.lease.worker.borrow_mut().take() {
             w.wake();
         }
@@ -238,7 +246,11 @@ impl Lanes {
             // lease die al ingetrokken was voor de taak hem zag.
             self.leave(&mut kept, &mut leaving, clock().1);
             self.lease.revoked.set(false);
-            if let Some(next) = self.lease.next.borrow_mut().take() {
+            let handed = core::mem::take(&mut *self.lease.next.borrow_mut());
+            for next in handed {
+                // De vorige vertrekt als zijn recht weg is, ook een die de
+                // taak nooit hield.
+                self.leave(&mut kept, &mut leaving, clock().1);
                 kept = Some(next);
                 wait = 0;
                 failing = false;

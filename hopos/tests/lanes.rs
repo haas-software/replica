@@ -964,6 +964,32 @@ fn a_revoke_without_a_revoked_lease_hands_nothing_back_and_does_not_hang() {
     assert_eq!(rig.stored("a").expires_at, rig.now_expired());
 }
 
+/// A closes and B opens on the slot before the lease task ran at all (the
+/// executor polled the owner's stack first): A is not lost behind B in the
+/// task's postbox. It goes back expired, and B is the lease kept.
+#[test]
+fn a_lease_closed_before_the_task_saw_it_goes_back_also_when_the_next_one_is_kept() {
+    let rig = Rig::new("postbox");
+    let mut run = rig.start();
+    run.turn();
+    let a = rig.open("a");
+    rig.close(&a);
+    let b = rig.open("b");
+    assert!(rig.lanes.handing_back());
+    run.turn();
+    assert_eq!(rig.gone(), [gone("a", true, 0)]);
+    assert!(!rig.lanes.handing_back());
+    assert_eq!(rig.stored("a").expires_at, rig.now_expired());
+    assert_eq!(
+        rig.slept.borrow().last(),
+        Some(&Duration::from_millis(TTL / 6))
+    );
+    rig.advance(TTL / 6);
+    run.fire(&rig, 1);
+    assert_eq!(rig.writes("b"), 2);
+    assert!(b.allows(rig.mono.get()));
+}
+
 /// Two leases leaving at once: each goes back after the jobs of before its
 /// own revoke (A after x; B after x and y). Two leases behind the same jobs
 /// go back in one pass, also when the gate of the later job opened first.
@@ -1196,4 +1222,103 @@ fn settle_wakes_every_owner_and_a_zero_bound_reads_the_lane() {
     let mut idle = unsafe { Task::new(1 << 16, looks) }.unwrap();
     assert!(Pin::new(&mut idle).poll(&mut cx).is_ready());
     assert_eq!(*seen.borrow(), [false, true, true, true]);
+}
+
+/// The rule of the hand-back over random interleavings of one slot (seeded,
+/// deterministic): owners open and close tenants `a` and `b`, push uploads
+/// whose PUTs land in any order the gates allow, and the executor polls the
+/// stacks or fires the timer at random moments. Within the term (the clock
+/// stays far below it) only a hand-back lets anybody claim.
+///
+/// Safety: once a claim of generation g on a key happened, no PUT of an
+/// earlier generation of that key lands. Liveness: after the stop (every
+/// owner closed, every PUT landed) nothing is handing back and every key can
+/// be claimed at once.
+#[test]
+fn a_successor_never_claims_before_every_put_of_its_predecessor_landed() {
+    for seed in 0..150_u64 {
+        let rig = Rig::new(&format!("model-{seed}"));
+        let mut run = rig.start();
+        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut roll = |n: usize| -> usize {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).unwrap() % n
+        };
+        let mut open: Option<(&str, Right)> = None;
+        let mut waiting: Vec<String> = Vec::new();
+        let mut keys = BTreeSet::new();
+        for step in 0..150 {
+            rig.advance(1);
+            match roll(7) {
+                0 if open.is_none() => {
+                    let key = ["a", "b"][roll(2)];
+                    if let Some(lease) = rig.claim(key) {
+                        let generation = lease.generation();
+                        rig.log
+                            .borrow_mut()
+                            .push(format!("claim {key}-{generation}"));
+                        open = Some((key, lease.right()));
+                        rig.lanes.keep(key, lease);
+                        keys.insert(key);
+                    }
+                }
+                1 | 2 => {
+                    if let Some((key, right)) = &open {
+                        let job = format!("{key}-{}-{step}", right.token());
+                        rig.push(&[&job]);
+                        waiting.push(job);
+                    }
+                }
+                3 => {
+                    if let Some((_, right)) = open.take() {
+                        rig.close(&right);
+                    }
+                }
+                4 if !waiting.is_empty() => {
+                    let job = waiting.swap_remove(roll(waiting.len()));
+                    rig.release(&job);
+                }
+                5 => {
+                    rig.fired.set(1);
+                    run.turn();
+                    rig.fired.set(0);
+                }
+                _ => run.turn(),
+            }
+        }
+        // The stop: the last owner closes and every PUT lands.
+        if let Some((_, right)) = open.take() {
+            rig.close(&right);
+        }
+        waiting.iter().for_each(|job| rig.release(job));
+        run.turn();
+        let log = rig.log();
+        assert!(!rig.lanes.handing_back(), "seed {seed}: {log:?}");
+        let mut claimed: BTreeMap<&str, u64> = BTreeMap::new();
+        for line in &log {
+            if let Some(c) = line.strip_prefix("claim ") {
+                let (key, generation) = c.split_once('-').unwrap();
+                claimed.insert(key, generation.parse().unwrap());
+            } else if let Some(job) = line.strip_prefix("land ") {
+                let mut parts = job.split('-');
+                let key = parts.next().unwrap();
+                let generation: u64 = parts.next().unwrap().parse().unwrap();
+                assert!(
+                    claimed[key] <= generation,
+                    "seed {seed}: {job} landed after the claim of {key}-{}: {log:?}",
+                    claimed[key]
+                );
+            }
+        }
+        for key in keys {
+            assert!(
+                rig.claim(key).is_some(),
+                "seed {seed}: {key} was not handed back: {log:?} {:?}",
+                rig.gone()
+            );
+        }
+        assert!(rig.gone().iter().all(|(_, expired, _)| *expired));
+    }
 }
