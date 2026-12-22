@@ -230,8 +230,8 @@ fn lease_is_a_conditional_put_and_412_means_held() {
     assert_eq!(lease.write("", &state), Err(Error::Unreachable));
     reply(&world, 200, b"{".to_vec(), Some(1));
     assert_eq!(lease.read(), Err(Error::Unreachable));
-    reply(&world, 204, Vec::new(), Some(0));
-    lease.delete("\"two\"").unwrap();
+    // Een lease wordt nooit verwijderd: dit vraagt de store niets.
+    assert!(lease.delete("\"two\"").is_err());
     assert_eq!(
         world.borrow().conditions,
         [
@@ -243,7 +243,6 @@ fn lease_is_a_conditional_put_and_412_means_held() {
             "if-none-match: *",
             "if-match: \"two\"",
             "if-none-match: *",
-            "if-match: \"two\"",
         ]
     );
     assert!(
@@ -906,7 +905,7 @@ fn a_put_or_delete_on_a_connection_that_turned_out_closed_goes_once_more() {
     reply(&world, 503, Vec::new(), Some(0));
     assert_eq!(s.put("test/d", b"x"), Err(StoreError::Transport));
     assert_eq!(sent("PUT ", "/test/d"), 1);
-    // De lease: de voorwaardelijke PUT en DELETE ook.
+    // De lease: de voorwaardelijke PUT ook.
     let state = LeaseState {
         generation: 1,
         expires_at: 1_790_765_326_000,
@@ -916,11 +915,7 @@ fn a_put_or_delete_on_a_connection_that_turned_out_closed_goes_once_more() {
     close(1);
     tagged(&world, 200, b"", "\"one\"");
     assert_eq!(lease.write("", &state).unwrap(), "\"one\"");
-    close(1);
-    reply(&world, 204, Vec::new(), Some(0));
-    lease.delete("\"one\"").unwrap();
     assert_eq!(sent("PUT ", "/test/lease"), 2);
-    assert_eq!(sent("DELETE ", "/test/lease"), 2);
     // Een GET gaat hier niet opnieuw (dat doet leanhttp zelf, op een pool-verbinding).
     close(1);
     assert_eq!(s.get("test/a", 16), Err(StoreError::Transport));

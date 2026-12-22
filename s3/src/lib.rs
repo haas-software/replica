@@ -497,9 +497,9 @@ impl<T: Transport, W: Suspend> S3<T, W> {
     }
 }
 /// Het CAS-protocol van de hop-lease op S3: GET geeft de lease met zijn ETag,
-/// PUT met `If-None-Match: *` maakt aan, PUT of DELETE met `If-Match` vervangt
-/// of verwijdert, en 412 (of 409) is "gehouden". Na een 412 op een geciteerde
-/// ETag volgt één poging met de kale (Hetzner, Ceph RGW).
+/// PUT met `If-None-Match: *` maakt aan, PUT met `If-Match` vervangt, en 412
+/// (of 409) is "gehouden". Na een 412 op een geciteerde ETag volgt één poging
+/// met de kale (Hetzner, Ceph RGW).
 /// Bunny Storage kan een "ghost" geven: GET 404 terwijl HEAD 200 en de
 /// aanmaak 412 zegt. Bleef die ETag een TTL onveranderd, dan is hij van
 /// niemand en volgt een overname op die ETag (gemeten 08-09-2026 in Hop).
@@ -572,26 +572,6 @@ impl<T: Transport, W: Suspend> Lease<'_, T, W> {
             }
         }
     }
-    fn delete_if(&mut self, handle: &str) -> discovery::Result {
-        self.s3.ready().map_err(|_| discovery::Error::Unreachable)?;
-        let options = leans3::DeleteOptions { if_match: handle };
-        let key = self.key;
-        let sent = once_more(self.s3, |s3| {
-            s3.wait
-                .wait(s3.client.delete(&mut s3.transport, key, &options))
-        });
-        let s3 = &mut *self.s3;
-        match sent {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(leans3::Error::NotFound)) => Err(discovery::Error::NoLease),
-            Ok(Err(leans3::Error::PreconditionFailed)) => Err(discovery::Error::LeaseHeld),
-            Ok(Err(_)) => Err(discovery::Error::Unreachable),
-            Err(_) => {
-                s3.poisoned = true;
-                Err(discovery::Error::Unreachable)
-            }
-        }
-    }
 }
 impl<T: Transport, W: Suspend> Backend for Lease<'_, T, W> {
     fn read(&mut self) -> discovery::Result<(LeaseState, String)> {
@@ -634,14 +614,9 @@ impl<T: Transport, W: Suspend> Backend for Lease<'_, T, W> {
         }
         result
     }
-    fn delete(&mut self, handle: &str) -> discovery::Result {
-        if handle.is_empty() {
-            return Err(discovery::Error::LeaseHeld);
-        }
-        match (self.delete_if(handle), wire::strip_quotes(handle)) {
-            (Err(discovery::Error::LeaseHeld), Some(bare)) => self.delete_if(bare),
-            (result, _) => result,
-        }
+    /// De interface van Hop vraagt hem; replica verwijdert een lease nooit.
+    fn delete(&mut self, _: &str) -> discovery::Result {
+        Err(discovery::Error::LeaseHeld)
     }
 }
 /// Faalde een verzoek op een verbinding die dicht bleek (gesloten, gereset,
@@ -661,8 +636,7 @@ fn is_closed(e: &leans3::Error) -> bool {
 /// Een keep-alive-verbinding die een tijd stil was, is vaak al dicht aan de
 /// kant van S3; het eerste verzoek erop faalt dan meteen zonder de store te
 /// bereiken. `leanhttp` speelt zo'n verzoek alleen opnieuw af voor GET en
-/// HEAD, dus faalde een lease-vrijgave of een manifest-PUT na een stilte
-/// (een host-app: de opvolger wachtte de hele TTL). Opnieuw is
+/// HEAD, dus faalde een lease- of een manifest-PUT na een stilte. Opnieuw is
 /// hier veilig: een PUT van dezelfde bytes naar dezelfde sleutel is
 /// idempotent; een tweede `If-None-Match: *` op een geland eerste geeft 412
 /// ([`StoreError::Exists`], `object::publish` leest dan terug); een tweede
