@@ -1,5 +1,5 @@
 //! Opslagcontract van de VFS; de aanroeper bezit bestanden, klok en entropie.
-use crate::Result;
+use crate::{Result, compress::Kept};
 use core::ffi::CStr;
 
 /// Een door de opslag uitgegeven bestandshandvat.
@@ -100,6 +100,17 @@ pub trait Storage {
     fn reserved(&mut self, file: FileId) -> Result<bool> {
         let _ = file;
         Ok(false)
+    }
+    /// Houdt wat deze opslag in het geheugen over `file` weet tot de [`Kept`]
+    /// valt, ook als elk handvat intussen sluit: wie een bestand in korte beurten
+    /// schrijft (een herstel in rondes), laat het dan niet bij elke `open`
+    /// opnieuw inlezen. Alleen snelheid; standaard niets. Een omhulsel om een
+    /// [`Compressed`](crate::compress::Compressed) geeft de vraag door, en
+    /// opslagen die elkaar per beurt opvolgen delen één
+    /// [`Maps`](crate::compress::Maps).
+    fn keep(&mut self, file: FileId) -> Option<Kept> {
+        let _ = file;
+        None
     }
     /// Opent een bestand; het handvat blijft geldig tot `close`.
     fn open(&mut self, name: &CStr, flags: OpenFlags) -> Result<FileId>;

@@ -2,7 +2,7 @@
 use crate::{Error, Result, reserve};
 use alloc::vec::Vec;
 use core::ffi::CStr;
-use replica_sqlite::{FileId, OpenFlags, Storage};
+use replica_sqlite::{FileId, OpenFlags, Storage, compress::Kept};
 /// Canonieke VFS-naam met ruimte voor SQLite's afsluitende nul.
 #[derive(Clone, Copy)]
 pub struct Name {
@@ -106,6 +106,10 @@ impl<'a, B: Storage> File<'a, B> {
     pub fn sync(&mut self) -> Result {
         let id = self.id()?;
         Ok(self.storage.sync(id, 3)?)
+    }
+    /// Houdt wat de opslag van dit bestand weet, ook na sluiten ([`Storage::keep`]).
+    pub fn keep(&mut self) -> Option<Kept> {
+        self.id.and_then(|id| self.storage.keep(id))
     }
     /// Expliciet sluiten kan een opslagfout aan de eigenaar doorgeven.
     pub fn close(mut self) -> Result {

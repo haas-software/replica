@@ -68,13 +68,14 @@
 //! (de oude ingangen van wat hij veranderde, bewaard zodra de `Maps` meer
 //! houders heeft) en na zijn commit meteen de nieuwe. Er schrijft er maar één tegelijk, zoals het [`Storage`]-contract al
 //! eist; een tweede krijgt `SQLITE_BUSY`. Sluit het laatste handvat op een
-//! bestand, dan gaat zijn kaart terug naar de heap.
+//! bestand, dan gaat zijn kaart terug naar de heap; alleen een bestand onder
+//! herstel houdt hem tussen twee rondes ([`Storage::keep`], [`Kept`]).
 //!
 //! Een `open` van een bestand dat in deze `Maps` niet open is, leest de
 //! superblokken, het snapshot en het log: het bestand is de enige waarheid.
 //! Een eigenaar met eigen kaarten ([`Compressed::new`]) is een `Maps` van één.
 use crate::{Error, FileId, Lock, OpenFlags, Result, Storage, lz};
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ffi::CStr;
@@ -489,6 +490,8 @@ struct Container {
     log_cap: u64,
     /// Gebruikt deel van het log, sectorgealigneerd.
     log_end: u64,
+    /// Het laatste logrecord: zijn plaats in het log en zijn checksum.
+    last: Option<(u64, u64)>,
     /// Bekende maat van het binnenste bestand.
     physical: u64,
     writer: Option<Writer>,
@@ -526,6 +529,7 @@ impl Container {
             log_off: HEADER,
             log_cap: 0,
             log_end: 0,
+            last: None,
             physical: 0,
             writer: None,
             dirty: Vec::new(),
@@ -548,6 +552,7 @@ impl Container {
         self.trunc = None;
         self.pending = false;
         self.log_end = 0;
+        self.last = None;
         self.seq = 0;
     }
     fn seg_base(&self, i: u32) -> u64 {
@@ -609,8 +614,8 @@ impl Container {
 /// Eén kaart per bestand: de SQL-kant, de sync-kant en elke leessessie van
 /// dezelfde map lezen dezelfde kaart, en de ene schrijver werkt hem bij. Een
 /// bestand verdwijnt uit de `Maps` zodra zijn laatste handvat (van welke
-/// eigenaar ook) sluit. Geef één `Maps` alleen aan eigenaren op hetzelfde
-/// domein: de sleutel is de bestandsnaam.
+/// eigenaar ook) sluit, tenzij een [`Kept`] hem vasthoudt. Geef één `Maps`
+/// alleen aan eigenaren op hetzelfde domein: de sleutel is de bestandsnaam.
 ///
 /// Gedeeld eigendom (`Rc`) met reden: de eigenaren zijn opslagen van
 /// verschillende verbindingen op verschillende stacks. Een lening van het
@@ -622,7 +627,7 @@ pub struct Maps(Rc<RefCell<Registry>>);
 /// Heap van de kaarten in een [`Maps`], voor toetsen en meetlatten.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Heap {
-    /// Bestanden met een kaart (open in minstens één eigenaar).
+    /// Bestanden met een kaart (open in minstens één eigenaar, of [`Kept`]).
     pub files: u64,
     /// Bytes van de kaarten (capaciteit × 8).
     pub map: u64,
@@ -670,6 +675,36 @@ impl core::fmt::Debug for Maps {
     }
 }
 
+/// Houdt de kaart van één bestand onder herstel in zijn [`Maps`], ook als daar
+/// geen handvat meer op open is ([`Storage::keep`]); `Drop` geeft hem terug.
+///
+/// De volgende `open` gebruikt een vastgehouden kaart alleen als het bestand
+/// bewijsbaar nog hetzelfde is (maat, superblok, laatste logrecord); anders
+/// gaat hij weg en leest `open` het bestand, zoals zonder `Kept`. Een
+/// `remove`, een `rename` of een mislukte commit geeft hem ook terug. Een
+/// tweede `Kept` op hetzelfde bestand vervangt de eerste.
+///
+/// Geen eigenaar van de `Maps` (`Weak`): met de laatste eigenaar gaat ook een
+/// vastgehouden kaart.
+pub struct Kept {
+    maps: Weak<RefCell<Registry>>,
+    core: usize,
+    ticket: u64,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(maps) = self.maps.upgrade()
+            && let Ok(mut reg) = maps.try_borrow_mut()
+            && let Some(Some(k)) = reg.cores.get_mut(self.core)
+            && k.kept == Some(self.ticket)
+        {
+            k.kept = None;
+            reg.reap(self.core);
+        }
+    }
+}
+
 /// Het register achter [`Maps`].
 #[derive(Default)]
 struct Registry {
@@ -678,6 +713,8 @@ struct Registry {
     cores: Vec<Option<Core>>,
     /// Laatst uitgegeven eigenaarnummer.
     owners: u32,
+    /// Laatst uitgegeven nummer van een [`Kept`].
+    tickets: u64,
 }
 
 impl Registry {
@@ -714,8 +751,27 @@ impl Registry {
             k.stale = true;
             k.version = k.version.wrapping_add(1);
         }
-        if k.attached == 0 {
+        self.reap(i);
+    }
+    /// Geeft kern `i` terug als niemand hem open heeft, tenzij een [`Kept`] een
+    /// kaart vasthoudt die nog bij het bestand hoort.
+    fn reap(&mut self, i: usize) {
+        if let Some(slot) = self.cores.get_mut(i)
+            && let Some(k) = slot
+            && k.attached == 0
+            && (k.kept.is_none() || !k.listed || k.stale)
+        {
             *slot = None;
+        }
+    }
+    /// Het bestand onder `name` verdwijnt of wordt een ander: zijn kern is niet
+    /// meer vindbaar. Wie hem open heeft, houdt hem.
+    fn unlist(&mut self, name: &[u8]) {
+        if let Some(i) = self.find(name) {
+            if let Some(Some(k)) = self.cores.get_mut(i) {
+                k.listed = false;
+            }
+            self.reap(i);
         }
     }
 }
@@ -769,6 +825,8 @@ struct Core {
     listed: bool,
     /// Eigenaren met een open handvat.
     attached: u32,
+    /// Het nummer van de [`Kept`] die de kaart ook zonder open handvat houdt.
+    kept: Option<u64>,
     /// De eigenaar met ongecommitte writes in de kaart.
     tx: Option<u32>,
     base: Base,
@@ -786,12 +844,23 @@ impl Core {
             c,
             listed: true,
             attached: 0,
+            kept: None,
             tx: None,
             base: Base::default(),
             undo: None,
             version: 0,
             stale: false,
         }
+    }
+    /// Wat de kaart van het bestand denkt te weten; `None` als dat niets zegt
+    /// (een lopende transactie, of verouderd).
+    fn known(&self) -> Option<Known> {
+        (self.tx.is_none() && !self.stale).then(|| Known {
+            page_size: self.c.page_size,
+            file_id: self.c.file_id,
+            generation: self.c.generation,
+            log: LogAt::of(&self.c),
+        })
     }
     /// Ziet `me` de gecommitte staat (een ander schrijft) in plaats van de kaart?
     fn is_reader(&self, me: u32) -> bool {
@@ -1277,6 +1346,7 @@ fn replay<S: Storage>(inner: &mut S, c: &mut Container, id: FileId) -> Result<u6
         seq += 1;
         if let Some((h, b, end)) = held.take() {
             apply(c, &h, &b)?;
+            c.last = Some((c.log_end, get_u64(&h, 40)));
             c.log_end = end;
             c.seq += 1;
             applied += 1;
@@ -1287,6 +1357,7 @@ fn replay<S: Storage>(inner: &mut S, c: &mut Container, id: FileId) -> Result<u6
         && slots_intact(inner, c, id, &b)?
     {
         apply(c, &h, &b)?;
+        c.last = Some((c.log_end, get_u64(&h, 40)));
         c.log_end = end;
         c.seq += 1;
         applied += 1;
@@ -1397,6 +1468,7 @@ fn load<S: Storage>(inner: &mut S, c: &mut Container, id: FileId, sb: Super, act
     c.log_off = sb.log_off;
     c.log_cap = sb.log_cap;
     c.log_end = 0;
+    c.last = None;
     c.writer = None;
     c.dirty.clear();
     c.trunc = None;
@@ -1471,6 +1543,30 @@ fn is_current<S: Storage>(inner: &mut S, id: FileId, k: Known) -> Result<bool> {
         return Ok(false);
     }
     Ok(read_record(inner, id, k.log, k.log.log_end, k.log.seq)?.is_none())
+}
+
+/// Hoort een kaart die niemand meer open had ([`Kept`]) nog bij het bestand?
+/// Strenger dan [`is_current`]: er was geen handvat dat het bestand vasthield,
+/// dus het kan ook afgekapt zijn, of een oudere kopie van zichzelf. De maat en
+/// het laatste record zeggen dat zonder het te lezen.
+fn is_unchanged<S: Storage>(
+    inner: &mut S,
+    id: FileId,
+    k: Known,
+    physical: u64,
+    last: Option<(u64, u64)>,
+) -> Result<bool> {
+    if inner.size(id)? != physical {
+        return Ok(false);
+    }
+    if let Some((pos, sum)) = last {
+        let mut found = [0u8; 8];
+        read_some(inner, id, k.log.log_off + pos + 40, &mut found)?;
+        if u64::from_le_bytes(found) != sum {
+            return Ok(false);
+        }
+    }
+    is_current(inner, id, k)
 }
 
 /// Bouwt de segmentboekhouding uit de kaart (eerste write na laden).
@@ -1713,18 +1809,27 @@ impl<S: Storage> Compressed<S> {
             }
             return Ok(Some(si));
         }
-        // Open in een andere eigenaar van deze `Maps`: dezelfde kaart.
+        // Open in een andere eigenaar van deze `Maps`: dezelfde kaart. Of alleen
+        // vastgehouden (`idle`, [`Kept`]): alleen als hij nog klopt.
         let found = {
             let reg = self.owner.maps.0.try_borrow().map_err(|_| Error::MISUSE)?;
-            reg.find(name)
+            reg.find(name).map(|core| {
+                let k = reg.cores.get(core).and_then(Option::as_ref);
+                (core, k.is_some_and(|k| k.attached == 0))
+            })
         };
-        if let Some(core) = found {
+        if let Some((core, idle)) = found {
             let si = self.attach(core)?;
-            if let Err(e) = self.revalidate(si, id) {
-                self.release(si);
-                return Err(e);
+            if idle && self.is_kept_current(si, id) {
+                return Ok(Some(si));
             }
-            return Ok(Some(si));
+            if !(idle && self.discard(si)?) {
+                if let Err(e) = self.revalidate(si, id) {
+                    self.release(si);
+                    return Err(e);
+                }
+                return Ok(Some(si));
+            }
         }
         let size = self.inner.size(id)?;
         let mut head = [0u8; 8];
@@ -1760,17 +1865,35 @@ impl<S: Storage> Compressed<S> {
         self.attach(core).map(Some)
     }
 
+    /// Klopt de vastgehouden kaart van slot `si` nog met het bestand? Een fout
+    /// is nee: dan leest `open` het bestand en geeft zelf de fout.
+    fn is_kept_current(&mut self, si: usize, id: FileId) -> bool {
+        let Ok(Some((known, physical, last))) = self.with(si, |k, _| {
+            k.known().map(|known| (known, k.c.physical, k.c.last))
+        }) else {
+            return false;
+        };
+        is_unchanged(&mut self.inner, id, known, physical, last).unwrap_or(false)
+    }
+
+    /// Geeft de kern van slot `si` terug, met het slot. `false`: een andere
+    /// eigenaar opende hem intussen ook; er is niets veranderd.
+    fn discard(&mut self, si: usize) -> Result<bool> {
+        let alone = self.with(si, |k, _| {
+            let alone = k.attached == 1;
+            k.listed &= !alone;
+            alone
+        })?;
+        if alone {
+            self.release(si);
+        }
+        Ok(alone)
+    }
+
     /// Kijkt een kern die een andere eigenaar al open had na tegen het bestand,
     /// en laadt opnieuw als een schrijver buiten deze `Maps` hem inhaalde.
     fn revalidate(&mut self, si: usize, id: FileId) -> Result {
-        let known = self.with(si, |k, _| {
-            (k.tx.is_none() && !k.stale).then(|| Known {
-                page_size: k.c.page_size,
-                file_id: k.c.file_id,
-                generation: k.c.generation,
-                log: LogAt::of(&k.c),
-            })
-        })?;
+        let known = self.with(si, |k, _| k.known())?;
         let behind = match known {
             Some(known) => !is_current(&mut self.inner, id, known)?,
             None => false,
@@ -1840,6 +1963,7 @@ impl<S: Storage> Compressed<S> {
             c.log_off = HEADER;
             c.log_cap = c.region_len;
             c.log_end = 0;
+            c.last = None;
             c.writer = None;
             let mut sb = c.superblock();
             sb.snapshot_sum = sum(&[]);
@@ -2265,6 +2389,7 @@ impl<S: Storage> Compressed<S> {
         self.with(si, |k, _| {
             let c = &mut k.c;
             c.physical = c.physical.max(at + rec.len() as u64);
+            c.last = Some((c.log_end, get_u64(&rec, 40)));
             c.log_end += align(rec.len() as u64, SECTOR);
             c.seq += 1;
         })?;
@@ -2328,6 +2453,7 @@ impl<S: Storage> Compressed<S> {
             c.log_off = sb.log_off;
             c.log_cap = sb.log_cap;
             c.log_end = 0;
+            c.last = None;
             c.fresh = false;
             if !plan.in_place {
                 let seg = u64::from(c.segment);
@@ -2647,6 +2773,19 @@ impl<S: Storage> Storage for Compressed<S> {
         let h = self.handle(file)?;
         self.inner.reserved(h.inner)
     }
+    fn keep(&mut self, file: FileId) -> Option<Kept> {
+        let si = self.handle(file).ok()?.container?;
+        let core = self.owner.files.get(si).copied().flatten()?.core;
+        let mut reg = self.owner.maps.0.try_borrow_mut().ok()?;
+        let ticket = reg.tickets + 1;
+        reg.tickets = ticket;
+        reg.cores.get_mut(core)?.as_mut()?.kept = Some(ticket);
+        Some(Kept {
+            maps: Rc::downgrade(&self.owner.maps.0),
+            core,
+            ticket,
+        })
+    }
     fn open(&mut self, name: &CStr, flags: OpenFlags) -> Result<FileId> {
         let id = self.inner.open(name, flags)?;
         let bytes = name.to_bytes();
@@ -2776,11 +2915,8 @@ impl<S: Storage> Storage for Compressed<S> {
         // Open bij een andere eigenaar: die houdt zijn kaart van het oude
         // bestand (zoals zijn handvat), een nieuw bestand met deze naam krijgt
         // een eigen kern.
-        if let Ok(mut reg) = self.owner.maps.0.try_borrow_mut()
-            && let Some(i) = reg.find(bytes)
-            && let Some(Some(k)) = reg.cores.get_mut(i)
-        {
-            k.listed = false;
+        if let Ok(mut reg) = self.owner.maps.0.try_borrow_mut() {
+            reg.unlist(bytes);
         }
         self.inner.remove(name, sync_directory)?;
         if let Some(si) = self.journal_owner(bytes) {
@@ -2796,11 +2932,8 @@ impl<S: Storage> Storage for Compressed<S> {
             if self.slot_named(name).is_some() {
                 return Err(BUSY);
             }
-            if let Ok(mut reg) = self.owner.maps.0.try_borrow_mut()
-                && let Some(i) = reg.find(name)
-                && let Some(Some(k)) = reg.cores.get_mut(i)
-            {
-                k.listed = false;
+            if let Ok(mut reg) = self.owner.maps.0.try_borrow_mut() {
+                reg.unlist(name);
             }
         }
         self.inner.rename(from, to)

@@ -119,7 +119,22 @@ kaart deelt), na zijn commit meteen de nieuwe. Een tweede schrijver krijgt
 kaart terug naar de heap; de volgende `open` leest
 superblokken, snapshot en log. Een `open` op een kaart die een andere eigenaar
 al had, kijkt superblok en log na: een schrijver buiten deze `Maps` laat hem
-opnieuw laden. Een lening van het register overleeft nooit een aanroep van de
+opnieuw laden.
+
+**Een herstel** schrijft zijn scratchbestand in rondes en sluit het na elke
+ronde (de rename van de installatie wil geen open handvat). Zijn kaart blijft
+daartussen in de `Maps`, zolang het herstel leeft (`Storage::keep`, `Kept`):
+anders leest elke ronde het snapshot, het log en de slots van de vorige ronde
+terug (gemeten op een CM5, 22-12-2026: 27,6 GB gelezen voor 1,45 GB
+geschreven). De volgende `open` gebruikt een vastgehouden kaart alleen als de
+maat van het bestand, het superblok en het laatste logrecord nog kloppen en er
+geen record na staat (vijf kleine reads); anders gaat hij weg en leest `open`
+het bestand. Hij gaat ook terug naar de heap bij `remove`, `rename`, een
+mislukte commit, en als het herstel klaar is of valt. Een `Storage`-omhulsel
+van een app moet `keep` doorgeven, en de opslagen van de opeenvolgende rondes
+moeten één `Maps` delen; anders is een herstel alleen trager.
+
+Een lening van het register overleeft nooit een aanroep van de
 binnenste opslag (die kan parkeren); de compiler bewijst dat (`with`).
 
 Na een commit gaat een grote gewijzigde-paginalijst terug naar de heap, en een
@@ -186,6 +201,8 @@ piekgeheugen van 44 MB.
 | `power_cut_at_every_write_and_sync_of_a_commit` | vijf soorten commits (eerste, log, checkpoint, schoonmaken, krimp) met een knip na elke write/sync/truncate, drie seeds voor wat landde (weg, heel, half per sector): heropenen, `integrity_check`, oud of nieuw, daarna bruikbaar |
 | `plain_files_stay_plain_and_both_formats_mix`, `two_owners_see_each_others_commits`, `vacuum_into_converts_to_compressed_16k`, `damaged_containers_give_errors_not_panics` | gemengde formaten (ATTACH), `Policy::plain`, twee eigenaren (ook met `synchronous=OFF` en `journal_mode=TRUNCATE`: de ander ziet elke afgeronde transactie), omzetten, 300 beschadigde containers |
 | `owners_on_one_maps_share_one_map_and_give_it_back`, `readers_see_the_committed_state_while_one_writes`, `a_writer_gone_mid_transaction_leaves_readers_the_file`, `a_restore_leaves_a_tight_map` | vier eigenaren op één `Maps`: één kaart, commits meteen zichtbaar (ook via SQLite), heap leeg na het laatste handvat; tijdens een transactie (overschrijven, groeien, deelwrite, krimp) ziet een lezer de gecommitte staat, een tweede schrijver `SQLITE_BUSY`, een late opener deelt de kaart; een schrijver weg zonder commit: de lezer leest het bestand opnieuw; een herstel van 40.000 pagina's laat een kaart van precies 8 B per pagina |
+| `sqlite/tests/kept_map.rs` | een vastgehouden kaart: blijft tussen eigenaren en gaat met zijn `Kept`, een `rename` of een `remove`; nooit gebruikt na een andere schrijver (log of checkpoint), een ander, leeg, gewoon, verdwenen of op elke sector afgekapt bestand, een oudere kopie van hetzelfde bestand, of een mislukte beurt |
+| `core/tests/restore_map.rs` | een herstel met per ronde een nieuwe opslag: een ronde leest hoogstens 1 KiB terug bij 3.000 en bij 60.000 pagina's (de schoonmaker soms een segment), samen < 5% van wat er geschreven wordt; een fout op elke write, sync, truncate, remove en rename: geen verkeerde of achtergebleven kaart, en opnieuw beginnen (ook na een stroomuitval) geeft de hele database |
 | `core/tests/formats.rs` | `SPINSEG2` rondgang (nul, ruis, JSON, half) voor 512 B..64 KiB, afgebroken en omgedraaide bytes, kapot LZ-blok onder een kloppende hash |
 | `core/tests/compact.rs` | een `SPINSEG2`-invoer geeft een `SPINSEG2`-compactie met dezelfde pagina's als de vaste fixture |
 | `core/tests/compressed.rs` | SQL- en sync-kant elk een `Compressed<Dir>`: publiceren (alleen `SPINSEG2`, store < 1/3 van logisch), increment, herstel op een lege map (container of gewoon), een oude replica (`SPINSEG1`, gewoon bestand) door de nieuwe code, en oud en nieuw door elkaar |

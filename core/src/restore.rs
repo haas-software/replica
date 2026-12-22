@@ -26,7 +26,7 @@ use crate::{
     time::Time,
 };
 use alloc::vec::Vec;
-use replica_sqlite::Storage;
+use replica_sqlite::{Storage, compress::Kept};
 /// De intentie naast de bestemming: zolang zij er staat, is de bestemming
 /// niet compleet.
 pub const INTENT: &str = ".replica-restoring";
@@ -62,6 +62,9 @@ pub struct Restore {
     shipped: Pages,
     result: Restored,
     progress: Progress,
+    /// De paginakaart van `target` tussen twee rondes (het handvat gaat elke
+    /// ronde dicht): anders leest elke `open` haar terug, met de laatste ronde.
+    _map: Option<Kept>,
 }
 /// Hoe ver een [`Restore`] is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +117,7 @@ impl Restore {
                 total,
                 ..Progress::default()
             },
+            _map: None,
         })
     }
     /// Hoe ver het herstel is.
@@ -133,8 +137,6 @@ impl Restore {
         streams: usize,
     ) -> Result<bool> {
         let plan = layout.plan(self.at)?;
-        let mut file = File::open(b, &self.target, false)?;
-        self.enter(&mut file, &plan)?;
         let parallel = store.parallel();
         let width = streams.min(parallel.requests).max(1);
         let mut keys = Vec::new();
@@ -158,10 +160,11 @@ impl Restore {
             p += 1;
         }
         if keys.is_empty() {
+            let mut file = File::open(b, &self.target, false)?;
+            self.enter(&mut file, &plan)?;
             file.close()?;
             return Ok(false);
         }
-        drop(file);
         let began = b.monotonic_millis()?;
         let replies = store.get_all(&keys)?;
         let waited = b.monotonic_millis()?.saturating_sub(began);
@@ -171,6 +174,8 @@ impl Restore {
             return Err(Error::State);
         }
         let mut file = File::open(b, &self.target, false)?;
+        self._map = file.keep();
+        self.enter(&mut file, &plan)?;
         let mut page = Vec::new();
         for (&(key, limit), reply) in keys.iter().zip(replies) {
             let bytes = object::settle(store, key, limit, reply)?;
