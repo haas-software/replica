@@ -10,13 +10,14 @@ use replica_core::{
     local::{self, Name},
     manifest::{Layout, Manifest, Part},
     object::{Parallel, StoreError},
+    owner::Replica,
     restore::{self, Restore},
     segment,
     time::Time,
 };
-use replica_sqlite::Storage;
 use replica_sqlite::compress::{Heap, Policy, SEGMENT};
-use support::node::{Count, Fault, Node, POLICY};
+use replica_sqlite::{OpenFlags, Storage};
+use support::node::{self, Count, Fault, Image, Node, POLICY, Remote, at, fetch};
 use support::{Bucket, Fs};
 
 const PREFIX: &str = "replica/test/gen/";
@@ -453,4 +454,41 @@ fn a_scratch_file_changed_between_two_rounds_is_read_again() {
     let staged: restore::Staged = again.finish(&mut node.dir()).unwrap();
     assert_eq!(staged.result().sequence, 3);
     assert_eq!(node.maps.heap(), Heap::default());
+}
+
+/// De container van een herstelde database krijgt haar paginamaat, niet die van
+/// de `Policy`. Kreeg hij die van de `Policy`, dan was elke pagina een
+/// read-modify-write: vijftien keer de I/O en drie keer het bestand.
+#[test]
+fn a_restored_container_has_the_page_size_of_its_database() {
+    for page in [512, 4096, 16384] {
+        let image = Image::new(page, 1_500_000 / page);
+        let mut store = Remote::default();
+        let source = Node::with(Fs::default(), Policy::plain());
+        let config = node::config;
+        let writer = support::writer();
+        let mut r = Replica::create(&mut source.dir(), writer, config(), at(0)).unwrap();
+        let all: Vec<usize> = (0..image.pages()).collect();
+        node::write(&r, &source, &image, &all).unwrap();
+        node::settle(&mut r, &source, &mut store, &mut 0, 10);
+        let restored = |page_size| {
+            let policy = Policy {
+                create: true,
+                page_size,
+            };
+            let node = Node::with(Fs::default(), policy);
+            fetch(&node, &mut store.clone(), &config(), at(20), 2, |_| ()).unwrap();
+            assert!(node.read("db").unwrap() == image.bytes);
+            let count = *node.count();
+            let mut dir = node.dir();
+            let id = dir.open(c"db", OpenFlags(2)).unwrap();
+            let stats = dir.stats(id).unwrap().unwrap();
+            assert_eq!(stats.page_size as usize, page, "policy {page_size}");
+            (count.written, stats.physical)
+        };
+        let own = restored(page as u32);
+        for policy in [512, 4096, 65536] {
+            assert_eq!(restored(policy), own, "database {page}, policy {policy}");
+        }
+    }
 }

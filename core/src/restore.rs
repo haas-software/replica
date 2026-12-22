@@ -238,7 +238,11 @@ impl Restore {
                 if m.min_size > u64::from(self.page_limit) * 65536 {
                     return Err(Error::Limit);
                 }
-                file.truncate(m.min_size)?;
+                // Een leeg bestand blijft leeg tot de eerste pagina: een
+                // container neemt de paginamaat uit de SQLite-kop daarin over.
+                if self.result.page_size != 0 {
+                    file.truncate(m.min_size)?;
+                }
             }
             if self.next.1 < m.parts.len() {
                 break;
