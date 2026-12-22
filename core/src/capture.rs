@@ -11,6 +11,7 @@ use crate::{
     tracking::Tracking,
 };
 use alloc::vec::Vec;
+use replica_sqlite::compress::Kept;
 /// Eén segment in de spool; de segmenten liggen er aaneengesloten, op volgorde.
 struct Chunk {
     len: usize,
@@ -208,6 +209,9 @@ pub struct Plan {
     witness: Option<(u32, [u8; 32])>,
     chunks: Vec<Chunk>,
     stats: Stats,
+    /// De paginakaart van de database tussen twee keer openen: heeft niemand
+    /// anders haar open, dan las elke `open` die kaart anders opnieuw.
+    map: Option<Kept>,
 }
 impl Plan {
     /// `None`: niets veranderde en de grootte bleef gelijk, of een snapshot
@@ -230,7 +234,9 @@ impl Plan {
         if tracking.needs_snapshot() && !snapshot {
             return Err(Error::State);
         }
-        let Some((size, page_size, counter)) = header(b, &path, tracking.page_limit())? else {
+        let mut map = None;
+        let head = header(b, &path, tracking.page_limit(), &mut map)?;
+        let Some((size, page_size, counter)) = head else {
             // Nog nooit geschreven (SQLite maakt een bijgevoegd bestand leeg
             // aan): geen database en niets te publiceren, geen schade.
             return if snapshot {
@@ -320,6 +326,7 @@ impl Plan {
             witness: None,
             chunks: Vec::new(),
             stats: Stats::default(),
+            map,
         }))
     }
     /// Is dit een snapshot (de eigenaar leest die over meer rustmomenten)?
@@ -394,7 +401,8 @@ impl Plan {
     /// weg: de database kromp, en het segment draagt de grootte van nu.
     fn segment<B: replica_sqlite::Storage>(&mut self, b: &mut B, mut numbers: Vec<u32>) -> Result {
         let page_size = self.page_size;
-        let Some((size, found, counter)) = header(b, &self.path, self.limit)? else {
+        let head = header(b, &self.path, self.limit, &mut self.map)?;
+        let Some((size, found, counter)) = head else {
             return Err(Error::Gap);
         };
         if found != page_size {
@@ -502,13 +510,16 @@ impl Plan {
     }
 }
 /// De kop van de database zoals zij nu is: grootte, paginamaat en de
-/// wijzigingsteller. `None`: 0 bytes.
+/// wijzigingsteller. `None`: 0 bytes. `map` houdt haar kaart vast voor de
+/// volgende keer openen.
 fn header<B: replica_sqlite::Storage>(
     b: &mut B,
     path: &Name,
     limit: u32,
+    map: &mut Option<Kept>,
 ) -> Result<Option<(u64, u32, u32)>> {
     let mut file = File::open(b, path, false)?;
+    *map = file.keep();
     let size = file.size()?;
     if size == 0 {
         file.close()?;
