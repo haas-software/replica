@@ -1,5 +1,5 @@
 //! Een herstel op gecomprimeerde opslag, zoals een host het doet: elke ronde
-//! een nieuwe opslag op dezelfde map, met één [`Maps`]. Een ronde schrijft haar
+//! een nieuwe opslag op dezelfde map, met één `Maps`. Een ronde schrijft haar
 //! delen en leest het scratchbestand niet terug (gemeten op een CM5,
 //! 22-12-2026: 27,6 GB gelezen voor 1,45 GB geschreven), en een fout of een
 //! stroomuitval op elk punt laat nooit een kaart achter die niet klopt.
@@ -14,112 +14,14 @@ use replica_core::{
     segment,
     time::Time,
 };
-use replica_sqlite::compress::{Compressed, Heap, Maps, Policy, SEGMENT};
-use replica_sqlite::{FileId, OpenFlags, Result, Storage};
-use std::ffi::CStr;
+use replica_sqlite::Storage;
+use replica_sqlite::compress::{Heap, Policy, SEGMENT};
+use support::node::{Count, Fault, Node, POLICY};
 use support::{Bucket, Fs};
 
 const PREFIX: &str = "replica/test/gen/";
 const PAGE: usize = 512;
 const LIMIT: u32 = 1 << 20;
-const POLICY: Policy = Policy {
-    create: true,
-    page_size: PAGE as u32,
-};
-
-/// De bytes die een herstel van de schijf leest en ernaar schrijft.
-#[derive(Default, Clone, Copy)]
-struct Count {
-    read: u64,
-    written: u64,
-    /// Writes, truncates, syncs en removes tot nu toe, en welke daarvan falen.
-    ops: usize,
-    burst: Option<(usize, usize)>,
-}
-/// De schijf onder de compressie, geteld.
-struct Counting<'a>(&'a mut Fs, &'a mut Count);
-impl Counting<'_> {
-    fn change(&mut self) -> Result {
-        self.1.ops += 1;
-        match self.1.burst {
-            Some((from, to)) if (from..to).contains(&self.1.ops) => Err(replica_sqlite::Error::IO),
-            _ => Ok(()),
-        }
-    }
-}
-impl Storage for Counting<'_> {
-    fn open(&mut self, name: &CStr, flags: OpenFlags) -> Result<FileId> {
-        self.0.open(name, flags)
-    }
-    fn close(&mut self, file: FileId) -> Result {
-        self.0.close(file)
-    }
-    fn read(&mut self, file: FileId, offset: u64, dst: &mut [u8]) -> Result<usize> {
-        let n = self.0.read(file, offset, dst)?;
-        self.1.read += n as u64;
-        Ok(n)
-    }
-    fn write(&mut self, file: FileId, offset: u64, src: &[u8]) -> Result {
-        self.change()?;
-        self.1.written += src.len() as u64;
-        self.0.write(file, offset, src)
-    }
-    fn truncate(&mut self, file: FileId, size: u64) -> Result {
-        self.change()?;
-        self.0.truncate(file, size)
-    }
-    fn sync(&mut self, file: FileId, flags: i32) -> Result {
-        self.change()?;
-        self.0.sync(file, flags)
-    }
-    fn size(&mut self, file: FileId) -> Result<u64> {
-        self.0.size(file)
-    }
-    fn remove(&mut self, name: &CStr, dir: bool) -> Result {
-        self.change()?;
-        self.0.remove(name, dir)
-    }
-    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
-        self.0.rename(from, to)
-    }
-    fn exists(&mut self, name: &CStr) -> Result<bool> {
-        self.0.exists(name)
-    }
-    fn random(&mut self, dst: &mut [u8]) -> Result {
-        self.0.random(dst)
-    }
-    fn unix_millis(&mut self) -> Result<i64> {
-        self.0.unix_millis()
-    }
-    fn monotonic_millis(&mut self) -> Result<u64> {
-        self.0.monotonic_millis()
-    }
-}
-/// Eén map met haar kaarten; elke beurt een eigen opslag, zoals
-/// `Local::dir` van een host.
-struct Node {
-    fs: Fs,
-    maps: Maps,
-    count: Count,
-    policy: Policy,
-}
-impl Node {
-    fn new(fs: Fs) -> Self {
-        Self {
-            fs,
-            maps: Maps::new(),
-            count: Count::default(),
-            policy: POLICY,
-        }
-    }
-    fn dir(&mut self) -> Compressed<Counting<'_>> {
-        let disk = Counting(&mut self.fs, &mut self.count);
-        Compressed::shared(disk, self.policy, &self.maps)
-    }
-    fn read(&mut self, name: &str) -> replica_core::Result<Vec<u8>> {
-        local::read(&mut self.dir(), &Name::new(name).unwrap(), 64 << 20)
-    }
-}
 
 /// Pagina `n` met merk `mark`: een kwart ruis, de rest samendrukbaar.
 fn page(n: u32, mark: u8) -> [u8; PAGE] {
@@ -192,16 +94,16 @@ fn remote(total: u32, each: usize) -> (Bucket, Layout, Vec<u8>) {
 fn measured(total: u32) -> (u64, u64, Count) {
     let (mut bucket, layout, image) = remote(total, 1000);
     let dest = Name::new("db").unwrap();
-    let mut node = Node::new(Fs::default());
+    let node = Node::new(Fs::default());
     let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
     let mut rounds = Vec::new();
     loop {
-        let before = node.count.read;
+        let before = node.count().read;
         let more = restore
             .step(&mut node.dir(), &mut bucket, &layout, 1)
             .unwrap();
         if restore.progress().rounds > 1 {
-            rounds.push(node.count.read - before);
+            rounds.push(node.count().read - before);
         }
         assert!(node.maps.heap().files <= 1);
         if !more {
@@ -209,7 +111,7 @@ fn measured(total: u32) -> (u64, u64, Count) {
         }
     }
     let staged = restore.finish(&mut node.dir()).unwrap();
-    let count = node.count;
+    let count = *node.count();
     assert_eq!(node.maps.heap(), Heap::default(), "nothing left behind");
     staged
         .verify(&mut node.dir(), |_, _| Ok(()))
@@ -248,7 +150,7 @@ fn a_round_reads_nothing_of_the_file_back_whatever_its_size() {
 fn every_fault_leaves_no_wrong_map_and_a_new_restore_completes() {
     let (bucket, layout, image) = remote(400, 100);
     let dest = Name::new("db").unwrap();
-    let whole = |node: &mut Node| -> replica_core::Result<()> {
+    let whole = |node: &Node| -> replica_core::Result<()> {
         let mut bucket = bucket.clone();
         let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT)?;
         while restore.step(&mut node.dir(), &mut bucket, &layout, 1)? {
@@ -261,35 +163,36 @@ fn every_fault_leaves_no_wrong_map_and_a_new_restore_completes() {
         Ok(())
     };
     let start = || {
-        let mut node = Node::new(Fs::default());
+        let node = Node::new(Fs::default());
         local::write(&mut node.dir(), &dest, b"old database").unwrap();
         node
     };
-    let mut node = start();
-    let first = node.fs.ops;
-    whole(&mut node).unwrap();
-    let ops = node.fs.ops - first;
+    let node = start();
+    let first = node.fs().ops;
+    whole(&node).unwrap();
+    let ops = node.fs().ops - first;
     assert!(node.read("db").unwrap() == image);
     let scratch = "db.replica-restore-data";
     for after in [false, true] {
         for step in 1..=ops {
             let what = format!("step {step} of {ops}, after {after}");
-            let mut node = start();
-            node.fs.fail = Some((node.fs.ops + step, after));
-            let result = whole(&mut node);
-            node.fs.fail = None;
+            let node = start();
+            let ops = node.fs().ops;
+            node.fs().fail = Some((ops + step, after));
+            let result = whole(&node);
+            node.fs().fail = None;
             assert_eq!(node.maps.heap(), Heap::default(), "{what}: a map left");
-            let truth = Node::new(node.fs.clone()).read(scratch);
+            let truth = Node::new(node.fs().clone()).read(scratch);
             assert!(node.read(scratch) == truth, "{what}: a stale map");
-            let mut cold = Node::new(node.fs.cold());
-            let intent = cold.fs.data("db.replica-restoring").is_some();
+            let cold = Node::new(node.fs().cold());
+            let intent = cold.fs().data("db.replica-restoring").is_some();
             let db = cold.read("db").unwrap();
             assert!(db == b"old database" || db == image, "{what}: a mix");
             assert!(result.is_err() || (db == image && !intent), "{what}");
-            for node in [&mut node, &mut cold] {
+            for node in [&node, &cold] {
                 whole(node).unwrap();
                 assert!(node.read("db").unwrap() == image, "{what}");
-                assert!(node.fs.data(scratch).is_none(), "{what}");
+                assert!(node.fs().data(scratch).is_none(), "{what}");
                 assert_eq!(node.maps.heap(), Heap::default(), "{what}");
             }
         }
@@ -297,12 +200,7 @@ fn every_fault_leaves_no_wrong_map_and_a_new_restore_completes() {
 }
 
 /// Zet `restore` door tot elk deel er is, door fouten heen; de fouten.
-fn drive(
-    node: &mut Node,
-    bucket: &mut Bucket,
-    layout: &Layout,
-    restore: &mut Restore,
-) -> Vec<Error> {
+fn drive(node: &Node, bucket: &mut Bucket, layout: &Layout, restore: &mut Restore) -> Vec<Error> {
     let mut errors = Vec::new();
     loop {
         let before = restore.progress();
@@ -339,27 +237,21 @@ fn the_same_restore_goes_on_after_any_failed_round_with_the_right_database() {
     .into_iter()
     .enumerate()
     {
-        for fault in ["before", "after", "burst"] {
+        for kind_of in [Fault::Before, Fault::After, |n| Fault::Burst(n, 4)] {
             for step in 1.. {
-                let what = format!("width {width}, step {step}, {fault}");
+                let fault = kind_of(step);
+                let what = format!("width {width}, {fault:?}");
                 let mut bucket = bucket.clone();
                 bucket.parallel = Some(Parallel {
                     requests: width,
                     bytes: 1 << 20,
                 });
-                let mut node = Node::new(Fs::default());
-                node.policy = policy;
+                let node = Node::with(Fs::default(), policy);
                 let mut restore =
                     Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
-                if fault == "burst" {
-                    let from = node.count.ops + step;
-                    node.count.burst = Some((from, from + 4));
-                } else {
-                    node.fs.fail = Some((node.fs.ops + step, fault == "after"));
-                }
-                let errors = drive(&mut node, &mut bucket, &layout, &mut restore);
-                node.fs.fail = None;
-                node.count.burst = None;
+                node.count().arm(fault);
+                let errors = drive(&node, &mut bucket, &layout, &mut restore);
+                node.count().fault = None;
                 let progress = restore.progress();
                 assert_eq!(progress.bytes, progress.total, "{what}");
                 let result = restore
@@ -418,7 +310,7 @@ fn a_failed_get_keeps_the_progress_and_writes_nothing() {
         ),
     ];
     for (hurt, error) in breaks {
-        let mut node = Node::new(Fs::default());
+        let node = Node::new(Fs::default());
         let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
         for _ in 0..2 {
             assert!(
@@ -430,18 +322,18 @@ fn a_failed_get_keeps_the_progress_and_writes_nothing() {
         let before = restore.progress();
         assert_eq!(before.parts, 4);
         hurt(&mut bucket, &key);
-        let ops = node.fs.ops;
+        let ops = node.fs().ops;
         for _ in 0..4 {
             let failed = restore.step(&mut node.dir(), &mut bucket, &layout, 2);
             assert_eq!(failed, Err(error));
             let now = restore.progress();
             assert_eq!((now.bytes, now.parts), (before.bytes, before.parts));
         }
-        assert_eq!(node.fs.ops, ops, "nothing written");
+        assert_eq!(node.fs().ops, ops, "nothing written");
         bucket.get_flaky = None;
         bucket.data.insert(key.clone(), good.clone());
         bucket.rounds.clear();
-        let errors = drive(&mut node, &mut bucket, &layout, &mut restore);
+        let errors = drive(&node, &mut bucket, &layout, &mut restore);
         assert_eq!(errors, []);
         // Alleen wat er nog niet was: deel 5 tot en met 8 en de incrementen.
         let first = &bucket.rounds[0][0].0;
@@ -465,19 +357,19 @@ fn a_restore_starts_over_whatever_lies_at_the_scratch_name() {
     let (bucket, layout, image) = remote(40, 20);
     let dest = Name::new("db").unwrap();
     let scratch = Name::new("db.replica-restore-data").unwrap();
-    let mut left = Node::new(Fs::default());
+    let left = Node::new(Fs::default());
     let mut restore = Restore::begin(&mut left.dir(), &layout, None, dest, LIMIT).unwrap();
     restore
         .step(&mut left.dir(), &mut bucket.clone(), &layout, 1)
         .unwrap();
-    let first = left.fs.data("db.replica-restore-data").unwrap().to_vec();
+    let first = left.fs().data("db.replica-restore-data").unwrap().to_vec();
     assert!(first.len() > 8192, "a whole first commit");
     for n in 0..=first.len() {
-        let mut node = Node::new(Fs::default());
-        local::write(&mut node.fs, &scratch, &first[..n]).unwrap();
+        let node = Node::new(Fs::default());
+        local::write(&mut *node.fs(), &scratch, &first[..n]).unwrap();
         Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT)
             .unwrap_or_else(|e| panic!("cut at {n}: {e:?}"));
-        assert_eq!(node.fs.data("db.replica-restore-data"), Some(&[][..]));
+        assert_eq!(node.fs().data("db.replica-restore-data"), Some(&[][..]));
     }
     // En tot het einde, met een greep uit die lengtes en met andere inhoud.
     let mut lying: Vec<Vec<u8>> = (0..=first.len())
@@ -493,12 +385,12 @@ fn a_restore_starts_over_whatever_lies_at_the_scratch_name() {
     lying.push([&first[..8192], &vec![0; first.len() - 8192][..]].concat());
     for (i, bytes) in lying.into_iter().enumerate() {
         let what = format!("case {i}, {} bytes", bytes.len());
-        let mut node = Node::new(Fs::default());
+        let node = Node::new(Fs::default());
         // Rechtstreeks op de schijf, onder de compressie.
-        local::write(&mut node.fs, &scratch, &bytes).unwrap();
+        local::write(&mut *node.fs(), &scratch, &bytes).unwrap();
         let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT)
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        let errors = drive(&mut node, &mut bucket.clone(), &layout, &mut restore);
+        let errors = drive(&node, &mut bucket.clone(), &layout, &mut restore);
         assert_eq!(errors, [], "{what}");
         restore.finish(&mut node.dir()).unwrap();
         assert!(
@@ -515,7 +407,7 @@ fn a_scratch_file_changed_between_two_rounds_is_read_again() {
     let (mut bucket, layout, _) = remote(3_000, 1000);
     let dest = Name::new("db").unwrap();
     let scratch = c"db.replica-restore-data";
-    let mut node = Node::new(Fs::default());
+    let node = Node::new(Fs::default());
     let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
     assert!(
         restore

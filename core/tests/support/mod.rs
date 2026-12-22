@@ -6,6 +6,7 @@ use replica_core::{
 };
 use replica_sqlite::{Error, FileId, OpenFlags, Result, Storage};
 use std::{collections::BTreeMap, ffi::CStr};
+pub(crate) mod node;
 /// Een schrijver zonder lease-einde: elke PUT en DELETE mag, met dit token.
 pub(crate) struct Open(pub u64);
 impl<B, S> replica_core::maintenance::Fence<B, S> for Open {
@@ -239,6 +240,19 @@ pub(crate) struct Fs {
     /// Milliseconden bovenop de vaste klok; gedeeld, zodat een toets de tijd
     /// kan verzetten terwijl een SQLite-engine de opslag leent.
     pub clock: std::rc::Rc<std::cell::Cell<i64>>,
+    /// A disk as Linux has it since 4.13: a sync that fails says so once and
+    /// marks what it could not write clean. Reads keep showing it, a later
+    /// sync succeeds without writing it, and a power cut loses it. Only
+    /// writes and syncs through [`Storage`] count then.
+    pub lossy: bool,
+    /// What `lossy` still has to write, per file.
+    pub pending: BTreeMap<String, Vec<Pending>>,
+}
+/// A write (offset, bytes) or a truncate (size) that no sync wrote yet.
+#[derive(Clone)]
+pub(crate) enum Pending {
+    Write(usize, Vec<u8>),
+    Truncate(usize),
 }
 #[derive(Clone)]
 pub(crate) struct Entry {
@@ -271,6 +285,16 @@ impl Fs {
             Ok(i)
         }
     }
+    fn later(&mut self, name: &str, what: impl FnOnce() -> Pending) {
+        if self.lossy {
+            self.pending.entry(name.into()).or_default().push(what());
+        }
+    }
+    /// A sync of this file failed: what it had to write is lost.
+    pub(crate) fn lose(&mut self, file: FileId) {
+        let name = &self.files[file.0 as usize].name;
+        self.pending.remove(name);
+    }
     pub(crate) fn data(&self, name: &str) -> Option<&[u8]> {
         self.files
             .iter()
@@ -289,6 +313,7 @@ impl Fs {
                 })
                 .collect(),
             stable: self.stable.clone(),
+            lossy: self.lossy,
             ..Self::default()
         }
     }
@@ -340,6 +365,7 @@ impl Storage for Fs {
         let data = &mut self.files[i].data;
         data.resize(data.len().max(end), 0);
         data[off..end].copy_from_slice(src);
+        self.later(&name, || Pending::Write(off, src.to_vec()));
         Self::finish(fail)
     }
     fn truncate(&mut self, file: FileId, size: u64) -> Result {
@@ -350,13 +376,31 @@ impl Storage for Fs {
             return Err(Error::FULL);
         }
         self.files[i].data.resize(size as usize, 0);
+        self.later(&name, || Pending::Truncate(size as usize));
         Self::finish(fail)
     }
     fn sync(&mut self, file: FileId, _: i32) -> Result {
         let i = self.index(file)?;
         let name = self.files[i].name.clone();
-        let fail = self.begin(&name, "sync")?;
-        self.stable.insert(name, self.files[i].data.clone());
+        let begun = self.begin(&name, "sync");
+        if begun.is_err() {
+            self.lose(file);
+        }
+        let fail = begun?;
+        if self.lossy {
+            let stable = self.stable.entry(name.clone()).or_default();
+            for what in self.pending.remove(&name).unwrap_or_default() {
+                match what {
+                    Pending::Write(at, bytes) => {
+                        stable.resize(stable.len().max(at + bytes.len()), 0);
+                        stable[at..at + bytes.len()].copy_from_slice(&bytes);
+                    }
+                    Pending::Truncate(size) => stable.resize(size, 0),
+                }
+            }
+        } else {
+            self.stable.insert(name, self.files[i].data.clone());
+        }
         Self::finish(fail)
     }
     fn size(&mut self, file: FileId) -> Result<u64> {
@@ -373,6 +417,7 @@ impl Storage for Fs {
             e.name.clear();
             e.data.clear();
         }
+        self.pending.remove(name);
         if dir {
             self.stable.remove(name);
         }
@@ -401,6 +446,10 @@ impl Storage for Fs {
             Some(synced) => self.stable.insert(to.into(), synced),
             None => self.stable.remove(to),
         };
+        self.pending.remove(to);
+        if let Some(pending) = self.pending.remove(from) {
+            self.pending.insert(to.into(), pending);
+        }
         Self::finish(fail)
     }
     fn exists(&mut self, name: &CStr) -> Result<bool> {
