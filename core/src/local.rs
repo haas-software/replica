@@ -93,6 +93,16 @@ impl<'a, B: Storage> File<'a, B> {
         }
         Ok(())
     }
+    /// Eén pagina die al gecomprimeerd is ([`Storage::write_stored`]); `false`:
+    /// niet geschreven, dan moet [`File::write`] het doen.
+    pub fn write_stored(&mut self, offset: u64, page_size: u32, stored: &[u8]) -> Result<bool> {
+        let id = self.id()?;
+        let taken = self.storage.write_stored(id, offset, page_size, stored)?;
+        if taken {
+            self.storage.cooperate()?;
+        }
+        Ok(taken)
+    }
     /// Nieuw zichtbare bytes zijn nul; krimp verwijdert oude pagina's.
     pub fn truncate(&mut self, size: u64) -> Result {
         let id = self.id()?;

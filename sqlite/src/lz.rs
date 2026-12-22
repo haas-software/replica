@@ -312,6 +312,44 @@ pub fn decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, Corrupt> {
     }
 }
 
+/// Hoeveel bytes [`decompress`] van `src` maakt, zonder ze te maken: hetzelfde
+/// oordeel, met alleen de tokens gelezen. Is dit `Ok(n)` voor `cap` bytes, dan
+/// geeft [`decompress`] in een buffer van `cap` bytes ook `Ok(n)`.
+pub fn decoded_len(src: &[u8], cap: usize) -> Result<usize, Corrupt> {
+    let mut s = 0usize;
+    let mut d = 0usize;
+    loop {
+        let token = *src.get(s).ok_or(Corrupt)?;
+        s += 1;
+        let mut lit = usize::from(token >> 4);
+        if lit == 15 {
+            lit += length(src, &mut s, cap)?;
+        }
+        s = s.checked_add(lit).ok_or(Corrupt)?;
+        d = d.checked_add(lit).ok_or(Corrupt)?;
+        if d > cap || s > src.len() {
+            return Err(Corrupt);
+        }
+        if s == src.len() {
+            return if token & 15 == 0 { Ok(d) } else { Err(Corrupt) };
+        }
+        let o = src.get(s..s + 2).ok_or(Corrupt)?;
+        let offset = usize::from(u16::from_le_bytes([o[0], o[1]]));
+        s += 2;
+        let mut len = usize::from(token & 15);
+        if len == 15 {
+            len += length(src, &mut s, cap)?;
+        }
+        if offset == 0 || offset > d {
+            return Err(Corrupt);
+        }
+        d = d.checked_add(len + MIN_MATCH).ok_or(Corrupt)?;
+        if d > cap {
+            return Err(Corrupt);
+        }
+    }
+}
+
 /// Kopieert `len` bytes van `d - offset` naar `d`; overlap herhaalt het patroon.
 ///
 /// De aanroeper bewees `0 < offset <= d` en `d + len <= dst.len()`.

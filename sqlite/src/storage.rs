@@ -120,6 +120,22 @@ pub trait Storage {
     fn read(&mut self, file: FileId, offset: u64, dst: &mut [u8]) -> Result<usize>;
     /// Schrijft de volledige buffer of geeft een fout.
     fn write(&mut self, file: FileId, offset: u64, src: &[u8]) -> Result;
+    /// Schrijft één pagina van `page_size` bytes op `offset` die al
+    /// gecomprimeerd is (`stored`, een blok van [`crate::lz`]), zonder haar uit
+    /// en weer in te pakken. `false`: dat kan hier niet, er is niets veranderd;
+    /// de aanroeper pakt haar uit en geeft haar aan [`Storage::write`].
+    /// Alleen snelheid; standaard nee. Een omhulsel om een
+    /// [`Compressed`](crate::compress::Compressed) geeft de vraag door.
+    fn write_stored(
+        &mut self,
+        file: FileId,
+        offset: u64,
+        page_size: u32,
+        stored: &[u8],
+    ) -> Result<bool> {
+        let _ = (file, offset, page_size, stored);
+        Ok(false)
+    }
     /// Wijzigt de grootte; nieuw zichtbare bytes zijn nul.
     fn truncate(&mut self, file: FileId, size: u64) -> Result;
     /// Voltooit de opslagbarrière; een fout wordt SQLite's commitfout.

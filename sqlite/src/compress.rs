@@ -2014,17 +2014,28 @@ impl<S: Storage> Compressed<S> {
         // lengtecode past; anders onsamendrukbaar, rauw.
         let limit = (page_size as usize - 1).min(RAW as usize - 1);
         let enc = self.work.enc.as_mut().ok_or(Error::MEMORY)?;
-        let stored = self.work.stored.get_mut(..limit).ok_or(Error::IO)?;
-        let len = match enc.compress(data, stored) {
-            Some(n) => n as u32,
-            None => page_size,
+        let mut buf = core::mem::take(&mut self.work.stored);
+        let out = match buf.get_mut(..limit).map(|b| enc.compress(data, b)) {
+            Some(Some(n)) => self.put_slot(si, id, page, page_size, buf.get(..n).unwrap_or(&[])),
+            Some(None) => self.put_slot(si, id, page, page_size, data),
+            None => Err(Error::IO),
         };
+        self.work.stored = buf;
+        out
+    }
+
+    /// Schrijft de slotbytes van één pagina in vrije ruimte en zet haar ingang:
+    /// `page_size` bytes is rauw, korter een blok van [`lz`].
+    fn put_slot(
+        &mut self,
+        si: usize,
+        id: FileId,
+        page: u32,
+        page_size: u32,
+        bytes: &[u8],
+    ) -> Result {
+        let len = u32::try_from(bytes.len()).map_err(|_| Error::IO)?;
         let off = self.with(si, |k, _| alloc(&mut k.c, len))??;
-        let bytes = if len == page_size {
-            data
-        } else {
-            self.work.stored.get(..len as usize).ok_or(Error::IO)?
-        };
         self.inner.write(id, off, bytes)?;
         let sum = check(bytes);
         self.with(si, |k, _| {
@@ -2098,15 +2109,55 @@ impl<S: Storage> Compressed<S> {
             }
             pos += n;
         }
+        self.wrote(si, end)
+    }
+
+    /// Er is tot `end` geschreven: het bestand groeit daarheen.
+    fn wrote(&self, si: usize, end: u64) -> Result {
         self.with(si, |k, _| {
             let c = &mut k.c;
             if end > c.size {
                 c.size = end;
-                grow(&mut c.map, pages_of(end, page_size) as usize)?;
+                grow(&mut c.map, pages_of(end, c.page_size) as usize)?;
             }
             c.pending = true;
             Ok(())
         })?
+    }
+
+    /// [`Storage::write_stored`] op een container: alleen als `stored` precies is
+    /// wat [`Compressed::store`] zelf zou kunnen schrijven. Een leeg bestand
+    /// leert zijn paginamaat uit de kop van pagina 1, dus niet zo.
+    fn write_stored_container(
+        &mut self,
+        si: usize,
+        id: FileId,
+        offset: u64,
+        page_size: u32,
+        stored: &[u8],
+    ) -> Result<bool> {
+        self.fresh(si, id)?;
+        let own = self.with(si, |k, me| k.check(me).map(|()| k.c.page_size))??;
+        let p = u64::from(page_size);
+        let end = offset.checked_add(p).ok_or(Error::FULL)?;
+        if own == 0
+            || own != page_size
+            || !offset.is_multiple_of(p)
+            || pages_of(end, page_size) >= MAX_PAGES
+            || stored.len() >= page_size as usize
+            || stored.len() >= RAW as usize
+            || lz::decoded_len(stored, page_size as usize) != Ok(page_size as usize)
+        {
+            return Ok(false);
+        }
+        let shared = self.is_shared();
+        self.with(si, |k, me| k.begin(me, shared))??;
+        self.with(si, |k, _| build_writer(&mut k.c))??;
+        self.work.cached = None;
+        let page = u32::try_from(offset / p).map_err(|_| Error::FULL)?;
+        self.put_slot(si, id, page, page_size, stored)?;
+        self.wrote(si, end)?;
+        Ok(true)
     }
 
     /// Schrijft `piece` op logische offset `at`, binnen één pagina
@@ -2877,6 +2928,19 @@ impl<S: Storage> Storage for Compressed<S> {
                 Ok(())
             }
             Some(si) => self.write_container(si, h.inner, offset, src),
+        }
+    }
+    fn write_stored(
+        &mut self,
+        file: FileId,
+        offset: u64,
+        page_size: u32,
+        stored: &[u8],
+    ) -> Result<bool> {
+        let h = self.handle(file)?;
+        match h.container {
+            None => Ok(false),
+            Some(si) => self.write_stored_container(si, h.inner, offset, page_size, stored),
         }
     }
     fn truncate(&mut self, file: FileId, size: u64) -> Result {

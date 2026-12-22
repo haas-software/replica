@@ -60,6 +60,9 @@ struct Lived {
     cuts: usize,
     moves: usize,
     faults: usize,
+    /// Pagina's die een herstel ingepakt en uitgepakt schreef.
+    straight: u64,
+    repacked: u64,
 }
 
 fn live(seed: u64, lived: &mut Lived) {
@@ -158,7 +161,10 @@ fn live(seed: u64, lived: &mut Lived) {
                 node.count().arm(fault(&mut rng, 400));
                 store.count.arm(fault(&mut rng, 12));
                 let streams = 1 + rng.below(4);
-                fetch(&node, &mut store, &config(), at(now), streams, |_| ()).unwrap();
+                let (_, got) =
+                    fetch(&node, &mut store, &config(), at(now), streams, |_| ()).unwrap();
+                lived.straight += got.straight;
+                lived.repacked += got.repacked;
                 assert!(node.read("db").unwrap() == image.bytes, "restored");
                 token += 1;
                 r = reopen(&node, &support::writer_with(token), config, now);
@@ -198,6 +204,7 @@ fn random_lives_never_lose_or_mix_a_page() {
                     eprintln!("one of {threads} threads: {lived:?}");
                 }
                 let whole = seeds < SEEDS || lived.moves > 5 && lived.cuts > 5;
+                assert!(seeds < SEEDS || lived.straight > 100 && lived.repacked > 100);
                 assert!(whole && (seeds < SEEDS || lived.faults > 5), "{lived:?}");
             });
         }

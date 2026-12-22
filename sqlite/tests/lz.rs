@@ -152,6 +152,7 @@ fn damaged_blocks_are_errors_not_panics() {
             // Elke uitvoermaat: kleiner, gelijk, groter. Nooit een paniek.
             for cap in [len / 2, len, len + 100] {
                 let mut out = vec![0u8; cap];
+                assert_eq!(lz::decoded_len(&bad, cap), lz::decompress(&bad, &mut out));
                 total += 1;
                 match lz::decompress(&bad, &mut out) {
                     Ok(n) => assert!(n <= cap),
@@ -165,6 +166,10 @@ fn damaged_blocks_are_errors_not_panics() {
         let n = rng.below(2000) as usize;
         let junk: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
         let mut out = vec![0u8; 16384];
+        assert_eq!(
+            lz::decoded_len(&junk, 16384),
+            lz::decompress(&junk, &mut out)
+        );
         total += 1;
         if lz::decompress(&junk, &mut out).is_err() {
             errors += 1;

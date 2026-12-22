@@ -169,8 +169,15 @@ gelijk aan de paginamaat is rauw, nul een nulpagina; de rest van het segment
 `owner::Config::compress` kiest het formaat van nieuwe segmenten (standaard
 uit, zodat ook een lezer zonder `SPINSEG2` ze kan lezen); lezen kan altijd
 beide. Een compactie
-schrijft `SPINSEG2` zodra één invoersegment het is. Een restore decodeert per
-pagina; de scratch en de herstelde database worden containers als de `Policy`
+schrijft `SPINSEG2` zodra één invoersegment het is. Een restore schrijft een
+gecomprimeerde pagina zo de container in, zonder haar uit en weer in te pakken
+(`Storage::write_stored`): dezelfde codec, en inpakken was 80% van de rekentijd
+van een herstel. De container neemt alleen aan wat hij zelf zo had kunnen
+schrijven: zijn eigen paginamaat, korter dan de pagina, en een blok waarvan de
+tokens kloppen en precies één pagina opleveren (`lz::decoded_len`, zonder
+uitvoer; de hash van het deel is dan al getoetst). Pagina 1, rauwe en lege
+pagina's, een gewoon bestand, een andere paginamaat en een `Storage`-omhulsel
+dat de vraag niet doorgeeft, gaan uitgepakt. De scratch en de herstelde database worden containers als de `Policy`
 van de opslag dat zegt (anders gewone bestanden: het formaat in S3 staat los
 van het lokale).
 
@@ -210,6 +217,7 @@ piekgeheugen van 44 MB.
 | `power_cut_at_every_write_and_sync_of_a_commit` | vijf soorten commits (eerste, log, checkpoint, schoonmaken, krimp) met een knip na elke write/sync/truncate, drie seeds voor wat landde (weg, heel, half per sector): heropenen, `integrity_check`, oud of nieuw, daarna bruikbaar |
 | `plain_files_stay_plain_and_both_formats_mix`, `two_owners_see_each_others_commits`, `vacuum_into_converts_to_compressed_16k`, `damaged_containers_give_errors_not_panics` | gemengde formaten (ATTACH), `Policy::plain`, twee eigenaren (ook met `synchronous=OFF` en `journal_mode=TRUNCATE`: de ander ziet elke afgeronde transactie), omzetten, 300 beschadigde containers |
 | `owners_on_one_maps_share_one_map_and_give_it_back`, `readers_see_the_committed_state_while_one_writes`, `a_writer_gone_mid_transaction_leaves_readers_the_file`, `a_restore_leaves_a_tight_map` | vier eigenaren op één `Maps`: één kaart, commits meteen zichtbaar (ook via SQLite), heap leeg na het laatste handvat; tijdens een transactie (overschrijven, groeien, deelwrite, krimp) ziet een lezer de gecommitte staat, een tweede schrijver `SQLITE_BUSY`, een late opener deelt de kaart; een schrijver weg zonder commit: de lezer leest het bestand opnieuw; een herstel van 40.000 pagina's laat een kaart van precies 8 B per pagina |
+| `sqlite/tests/write_stored.rs` | een ingepakte pagina de container in: daarna een slot als elk ander (deelreads, overschrijven, schoonmaker, krimp, een nieuwe eigenaar, een stroomuitval op elke write); geweigerd zonder iets te veranderen bij een leeg of gewoon bestand, een andere paginamaat of plaats, rauw, en elk blok dat `decompress` weigert |
 | `sqlite/tests/kept_map.rs` | een vastgehouden kaart: blijft tussen eigenaren en gaat met zijn `Kept`, een `rename` of een `remove`; nooit gebruikt na een andere schrijver (log of checkpoint), een ander, leeg, gewoon, verdwenen of op elke sector afgekapt bestand, een oudere kopie van hetzelfde bestand, of een mislukte beurt |
 | `core/tests/restore_map.rs` | een herstel met per ronde een nieuwe opslag: een ronde leest hoogstens 1 KiB terug bij 3.000 en bij 60.000 pagina's (de schoonmaker soms een segment), samen < 5% van wat er geschreven wordt; een fout op elke write, sync, truncate, remove en rename: geen verkeerde of achtergebleven kaart, en opnieuw beginnen (ook na een stroomuitval) geeft de hele database; na een fout van de schijf blijft het herstel bij die fout, ook op een schijf die na een mislukte `sync` vergeet, na een fout van de store en op een plan met krimp, groei en overlap; een mislukte GET houdt de voortgang en schrijft niets; de container krijgt de paginamaat van de database |
 | `core/tests/faults.rs` | een heel leven van een eigenaar (capture, publicatie, bevestiging, compactie, retentie) en een ophaling van begin tot installatie, met een fout op elke operatie van de schijf en van de store, en verder met hetzelfde object: de goede database of een fout, nooit een stil verschil |

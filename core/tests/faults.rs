@@ -292,9 +292,11 @@ fn fetches(policy: Policy) {
                 assert_eq!(complete, there == image.bytes, "{what}");
             }
         };
-        let errors = fetch(&node, &mut store, &config(), at(40), 2, failed)
+        let (errors, progress) = fetch(&node, &mut store, &config(), at(40), 2, failed)
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let ops = (node.count().ops, store.count.ops);
+        // De pagina's gaan gecomprimeerd de container in, bijna allemaal.
+        assert_eq!(progress.straight > 100, policy.create, "{what}");
         node.count().fault = None;
         store.count.fault = None;
         assert_eq!(node.maps.heap(), Heap::default(), "{what}: a map left");

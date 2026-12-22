@@ -17,18 +17,24 @@ use replica_core::{
 };
 use replica_sqlite::compress::{Heap, Policy, SEGMENT};
 use replica_sqlite::{OpenFlags, Storage};
-use support::node::{self, Count, Fault, Image, Node, POLICY, Remote, at, fetch};
+use support::node::{self, Count, Fault, Image, Node, NotStored, POLICY, Remote, at, fetch};
 use support::{Bucket, Fs};
 
 const PREFIX: &str = "replica/test/gen/";
 const PAGE: usize = 512;
 const LIMIT: u32 = 1 << 20;
 
-/// Pagina `n` met merk `mark`: een kwart ruis, de rest samendrukbaar.
+/// Pagina `n` met merk `mark`: een kwart ruis, de rest samendrukbaar; soms
+/// helemaal ruis (staat rauw in een segment) of helemaal nul.
 fn page(n: u32, mark: u8) -> [u8; PAGE] {
     let mut out = [mark; PAGE];
+    let noise = match n % 17 {
+        5 => PAGE,
+        6 => return [0; PAGE],
+        _ => PAGE / 4,
+    };
     let mut x = u64::from(n) << 8 | u64::from(mark) | 1 << 40;
-    for b in &mut out[..PAGE / 4] {
+    for b in &mut out[..noise] {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
@@ -70,7 +76,9 @@ fn manifest_of(
             image[(*n as usize - 1) * PAGE..][..PAGE].copy_from_slice(bytes);
         }
         let data: Vec<_> = data.iter().map(|(n, b)| (*n, &b[..])).collect();
-        let bytes = segment::encode(PAGE as u32, size, &data).unwrap();
+        // De meeste delen gecomprimeerd, een derde niet.
+        let packed = !(seq + i as u64).is_multiple_of(3);
+        let bytes = segment::encode_with(PAGE as u32, size, &data, packed).unwrap();
         let key = format!("{PREFIX}data/{seq}-{i}");
         parts.push(Part {
             key: key.clone(),
@@ -336,6 +344,8 @@ fn a_disk_error_ends_the_restore_and_a_new_one_gives_the_right_database() {
                 assert_eq!(drive(&node, &mut bucket, &layout, &mut again), None);
                 let total = again.progress().total;
                 assert_eq!(again.progress().bytes, total, "{what}");
+                assert_eq!(again.progress().straight > 0, policy.create, "{what}");
+                assert!(again.progress().repacked > 0, "{what}");
                 let result = again
                     .finish(&mut node.dir())
                     .unwrap()
@@ -587,4 +597,117 @@ fn a_restored_container_has_the_page_size_of_its_database() {
             assert_eq!(restored(policy), own, "database {page}, policy {policy}");
         }
     }
+}
+
+/// Herstelt `layout` op een lege node, met de pagina's zo de container in of
+/// (`unpacked`) uitgepakt en weer ingepakt: de fout, of het beeld en het verloop.
+fn either_way(
+    bucket: &Bucket,
+    layout: &Layout,
+    policy: Policy,
+    unpacked: bool,
+) -> replica_core::Result<(Vec<u8>, restore::Progress)> {
+    let (mut bucket, node) = (bucket.clone(), Node::with(Fs::default(), policy));
+    let dest = Name::new("db").unwrap();
+    fn run<B: Storage>(
+        b: &mut B,
+        bucket: &mut Bucket,
+        layout: &Layout,
+        dest: Name,
+    ) -> replica_core::Result<restore::Progress> {
+        let mut restore = Restore::begin(b, layout, None, dest, LIMIT)?;
+        while restore.step(b, bucket, layout, 1)? {}
+        let progress = restore.progress();
+        restore.finish(b)?;
+        Ok(progress)
+    }
+    let progress = if unpacked {
+        run(&mut NotStored(node.dir()), &mut bucket, layout, dest)?
+    } else {
+        run(&mut node.dir(), &mut bucket, layout, dest)?
+    };
+    Ok((node.cut().read("db.replica-restore-data")?, progress))
+}
+
+/// Gecomprimeerde pagina's zo de container in geeft dezelfde database als
+/// uitpakken en weer inpakken, met rauwe, lege en gecomprimeerde pagina's in
+/// gemengde segmenten, overlappende manifesten, krimp en groei. Een gewoon
+/// bestand, een andere paginamaat en een omhulsel dat de vraag niet doorgeeft,
+/// nemen de oude weg.
+#[test]
+fn stored_pages_give_the_same_database_as_unpacked_ones() {
+    for (bucket, layout, image) in [tangled(), remote(3_000, 100)] {
+        let (straight, a) = either_way(&bucket, &layout, POLICY, false).unwrap();
+        let (unpacked, b) = either_way(&bucket, &layout, POLICY, true).unwrap();
+        assert!(straight == image && unpacked == image);
+        assert!(a.straight > a.repacked, "{a:?}");
+        assert_eq!((b.straight, b.repacked), (0, a.straight + a.repacked));
+        let other = Policy {
+            create: true,
+            page_size: 1024,
+        };
+        for policy in [Policy::plain(), other] {
+            let (got, c) = either_way(&bucket, &layout, policy, false).unwrap();
+            assert!(got == image);
+            assert_eq!((c.straight, c.repacked), (0, b.repacked), "{policy:?}");
+        }
+    }
+}
+
+/// Pagina 1 gaat altijd uitgepakt, ook als de container er al is.
+#[test]
+fn page_one_is_always_unpacked() {
+    let (mut bucket, mut image) = (Bucket::default(), Vec::new());
+    let snapshot = manifest(&mut bucket, &mut image, 1, 3, 3, &[1, 2, 3]);
+    let commit = manifest(&mut bucket, &mut image, 2, 3, 3, &[1, 2]);
+    let layout = Layout::new(snapshot, vec![commit], PREFIX).unwrap();
+    let (got, progress) = either_way(&bucket, &layout, POLICY, false).unwrap();
+    assert!(got == image);
+    assert_eq!((progress.straight, progress.repacked), (3, 2));
+}
+
+/// Een kapot blok in een deel waarvan elke hash klopt (een kapotte schrijver):
+/// op elke byte van een gecomprimeerde pagina. Het herstel oordeelt er precies
+/// zo over als wanneer het de pagina uitpakt: een fout, of dezelfde bytes.
+#[test]
+fn a_malformed_stored_page_is_an_error_and_never_a_slot() {
+    let first = page(1, 1);
+    let last = page(2, 1);
+    let good = [(1, &first[..]), (2, &last[..])];
+    let good = segment::encode_with(PAGE as u32, 2 * PAGE as u64, &good, true).unwrap();
+    // De kop, pagina 1 met haar kop, en de kop van pagina 2.
+    let length = |at: usize| u32::from_be_bytes(good[at..at + 4].try_into().unwrap()) as usize;
+    let from = 24 + 8 + length(28) + 8;
+    let to = good.len() - 32;
+    assert!((100..PAGE).contains(&(to - from)));
+    let (mut refused, mut taken) = (0, 0);
+    for at in from..to {
+        for flip in [0x01, 0x10, 0xFF] {
+            let mut bytes = good[..to].to_vec();
+            bytes[at] ^= flip;
+            bytes.extend(replica_core::hash(&bytes));
+            let mut bucket = Bucket::default();
+            let (mut image, pages) = (Vec::new(), [vec![1, 2]]);
+            let mut snapshot = manifest_of(&mut bucket, &mut image, 1, (2, 2), &pages);
+            let part = &mut snapshot.parts[0];
+            (part.size, part.hash) = (bytes.len() as u64, replica_core::hash(&bytes));
+            bucket.data.insert(part.key.clone(), bytes);
+            let layout = Layout::new(snapshot, vec![], PREFIX).unwrap();
+            let straight = either_way(&bucket, &layout, POLICY, false);
+            let unpacked = either_way(&bucket, &layout, POLICY, true);
+            match (straight, unpacked) {
+                (Ok((straight, progress)), Ok((unpacked, _))) => {
+                    assert!(straight == unpacked, "byte {at}, {flip:#x}");
+                    assert_eq!(progress.straight, 1);
+                    taken += 1;
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!((a, b), (Error::Corrupt, Error::Corrupt));
+                    refused += 1;
+                }
+                (a, b) => panic!("byte {at}, {flip:#x}: {:?} {:?}", a.err(), b.err()),
+            }
+        }
+    }
+    assert!(refused > 10 && taken > 100, "{refused} {taken}");
 }

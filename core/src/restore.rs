@@ -88,6 +88,12 @@ pub struct Progress {
     pub parts: u64,
     /// Rondes van GETs.
     pub rounds: u64,
+    /// Pagina's die gecomprimeerd uit het segment zo het bestand in gingen, en
+    /// pagina's die uitgepakt geschreven zijn; ook die van een ronde die later
+    /// mislukte.
+    pub straight: u64,
+    /// Zie [`Progress::straight`].
+    pub repacked: u64,
     /// Milliseconden gewacht op de store (monotone klok van de opslag).
     pub waited_ms: u64,
 }
@@ -280,8 +286,18 @@ impl Restore {
             page.resize(size as usize, 0);
         }
         for (number, stored) in seg.pages() {
-            stored.read(page)?;
-            file.write(u64::from(number - 1) * u64::from(size), page)?;
+            let offset = u64::from(number - 1) * u64::from(size);
+            // Een gecomprimeerde pagina gaat zo de container in als die dezelfde
+            // paginamaat heeft (hij toetst het blok). Pagina 1 niet: daaruit
+            // leert een leeg bestand zijn paginamaat.
+            let packed = seg.is_compressed() && number != 1;
+            if packed && file.write_stored(offset, size, stored.stored())? {
+                self.progress.straight += 1;
+            } else {
+                stored.read(page)?;
+                file.write(offset, page)?;
+                self.progress.repacked += 1;
+            }
             self.shipped.add(number)?;
         }
         file.truncate(seg.database_size())?;

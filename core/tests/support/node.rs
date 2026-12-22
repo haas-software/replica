@@ -9,10 +9,11 @@ use replica_core::{
     object::{Batch, Object, Parallel, Replies, Store, StoreError},
     owner::{Config, Replica},
     prepare::{self, Restoring},
+    restore::Progress,
     time::Time,
     writer::Right,
 };
-use replica_sqlite::compress::{Compressed, Maps, Policy};
+use replica_sqlite::compress::{Compressed, Kept, Maps, Policy};
 use replica_sqlite::{FileId, OpenFlags, Result, Storage};
 use std::{
     cell::{RefCell, RefMut},
@@ -304,6 +305,54 @@ thread_local! {
 pub(crate) fn entropy(seed: u64) {
     ENTROPY.set(Rng::new(seed));
 }
+/// Een omhulsel dat [`Storage::write_stored`] niet doorgeeft: elke pagina wordt
+/// uitgepakt geschreven.
+pub(crate) struct NotStored<S>(pub S);
+impl<S: Storage> Storage for NotStored<S> {
+    fn keep(&mut self, file: FileId) -> Option<Kept> {
+        self.0.keep(file)
+    }
+    fn open(&mut self, name: &CStr, flags: OpenFlags) -> Result<FileId> {
+        self.0.open(name, flags)
+    }
+    fn close(&mut self, file: FileId) -> Result {
+        self.0.close(file)
+    }
+    fn read(&mut self, file: FileId, at: u64, dst: &mut [u8]) -> Result<usize> {
+        self.0.read(file, at, dst)
+    }
+    fn write(&mut self, file: FileId, at: u64, src: &[u8]) -> Result {
+        self.0.write(file, at, src)
+    }
+    fn truncate(&mut self, file: FileId, size: u64) -> Result {
+        self.0.truncate(file, size)
+    }
+    fn sync(&mut self, file: FileId, flags: i32) -> Result {
+        self.0.sync(file, flags)
+    }
+    fn size(&mut self, file: FileId) -> Result<u64> {
+        self.0.size(file)
+    }
+    fn remove(&mut self, name: &CStr, dir: bool) -> Result {
+        self.0.remove(name, dir)
+    }
+    fn rename(&mut self, from: &CStr, to: &CStr) -> Result {
+        self.0.rename(from, to)
+    }
+    fn exists(&mut self, name: &CStr) -> Result<bool> {
+        self.0.exists(name)
+    }
+    fn random(&mut self, dst: &mut [u8]) -> Result {
+        self.0.random(dst)
+    }
+    fn unix_millis(&mut self) -> Result<i64> {
+        self.0.unix_millis()
+    }
+    fn monotonic_millis(&mut self) -> Result<u64> {
+        self.0.monotonic_millis()
+    }
+}
+
 /// Een vaste reeks getallen bij een zaad.
 #[derive(Clone)]
 pub(crate) struct Rng(u64);
@@ -398,7 +447,8 @@ pub(crate) fn write(r: &Replica, node: &Node, image: &Image, pages: &[usize]) ->
 /// Haalt `db` uit de store zoals een host met een job-rij: het herstel in
 /// stappen, na een fout verder met hetzelfde herstel (na vijf een nieuw),
 /// dan de installatie, ook opnieuw na een fout. `failed` ziet de node na elke
-/// fout. De laatste fout als het niet lukte; `Ok(n)`: na `n` fouten.
+/// fout. De laatste fout als het niet lukte; anders hoeveel fouten het waren en
+/// hoe ver het laatste herstel was.
 pub(crate) fn fetch<S: Store>(
     node: &Node,
     store: &mut S,
@@ -406,11 +456,12 @@ pub(crate) fn fetch<S: Store>(
     now: Time,
     streams: usize,
     mut failed: impl FnMut(&Node),
-) -> replica_core::Result<usize> {
+) -> replica_core::Result<(usize, Progress)> {
     let options = Replica::options(config, now);
     let (mut errors, mut seen) = (0, 0);
     let mut under: Option<Restoring> = None;
     let mut sealed = false;
+    let mut progress = Progress::default();
     loop {
         // Eén stap: `true` als het bestand er staat.
         let stepped = (|| {
@@ -425,6 +476,7 @@ pub(crate) fn fetch<S: Store>(
                 None => Restoring::begin(&mut dir, store, &options)?.ok_or(Error::State)?,
             };
             let stepped = restoring.step(&mut dir, store, streams);
+            progress = restoring.progress();
             if stepped != Ok(false) {
                 under = Some(restoring);
                 return stepped.map(|_| false);
@@ -435,7 +487,7 @@ pub(crate) fn fetch<S: Store>(
             Ok(false)
         })();
         match stepped {
-            Ok(true) => return Ok(errors),
+            Ok(true) => return Ok((errors, progress)),
             Ok(false) => {}
             Err(e) if errors >= 20 => return Err(e),
             Err(_) => errors += 1,
