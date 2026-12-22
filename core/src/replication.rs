@@ -270,12 +270,7 @@ impl Intent {
         if self.snapshot {
             check(b)?;
             let current = object::key(&self.namespace, "/current")?;
-            if let Err(original) = store.put(&current, self.generation.as_bytes()) {
-                match store.get(&current, 255) {
-                    Ok(found) if found == self.generation.as_bytes() => {}
-                    _ => return Err(original.into()),
-                }
-            }
+            store.put(&current, self.generation.as_bytes())?;
         }
         Ok(())
     }
@@ -347,20 +342,13 @@ impl Intent {
 /// snapshot krijgt een verse generatie): [`Error::LeaseLost`]. Er wordt nooit
 /// over een bestaand manifest heen geschreven.
 fn put_manifest<S: Store>(store: &mut S, key: &str, bytes: &[u8]) -> Result {
-    let original = match store.put_new(key, bytes) {
-        Ok(()) => return Ok(()),
-        Err(StoreError::Exists) => {
-            return match store.get(key, crate::manifest::MAX_MANIFEST_BYTES) {
-                Ok(found) if found == bytes => Ok(()),
-                Ok(_) => Err(Error::LeaseLost),
-                Err(e) => Err(e.into()),
-            };
-        }
-        Err(e) => e,
-    };
-    match store.get(key, bytes.len()) {
-        Ok(found) if found == bytes => Ok(()),
-        _ => Err(original.into()),
+    match store.put_new(key, bytes) {
+        Err(StoreError::Exists) => match store.get(key, crate::manifest::MAX_MANIFEST_BYTES) {
+            Ok(found) if found == bytes => Ok(()),
+            Ok(_) => Err(Error::LeaseLost),
+            Err(e) => Err(e.into()),
+        },
+        put => Ok(put?),
     }
 }
 /// De raw-sleutel van een commit; tijden vóór de Unix-epoch of voorbij een

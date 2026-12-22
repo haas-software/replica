@@ -105,9 +105,13 @@ fn a_failed_manifest_put_is_retried_with_the_same_key_and_bytes() {
     assert_eq!(store.puts.len(), parts);
     assert_eq!(replica.try_marker().unwrap().uncertain, 2);
 
-    // The reply of the next attempt is lost, but the PUT landed: the bytes in
-    // the store are ours, so the publication is confirmed.
+    // The reply of the next attempt is lost, but the PUT landed: the attempt
+    // after it finds its own bytes in the store and is confirmed.
     store.fail_before_put = false;
+    let retry = replica.capture(&mut fs, at(50)).unwrap().unwrap();
+    let sent = retry.send(&mut fs, &mut store);
+    assert!(replica.acknowledge(&mut fs, retry, sent, at(51)).is_err());
+    store.fail_put_match = None;
     let retry = replica.capture(&mut fs, at(60)).unwrap().unwrap();
     assert_eq!(retry.key(), key);
     let sent = retry.send(&mut fs, &mut store);
@@ -117,7 +121,6 @@ fn a_failed_manifest_put_is_retried_with_the_same_key_and_bytes() {
             .unwrap()
             .published
     );
-    store.fail_put_match = None;
     assert_eq!(store.puts[parts..], *std::slice::from_ref(&key));
     assert_eq!(manifests(&store), *std::slice::from_ref(&key));
     let landed = store.data[&key].clone();

@@ -196,7 +196,6 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
             }
             store.fail_put_match = Some("snapshot".into());
             store.fail_before_put = !accepted;
-            store.get_error = Some(replica_core::object::StoreError::Transport);
             assert!(support::sync(&mut r, &mut fs, &mut store, at(3701)).is_err());
             assert_eq!(r.try_marker().unwrap().uncertain, 1);
             // The last confirmed publication stays as the base (v4 fix): a
@@ -212,7 +211,6 @@ fn an_unknown_repair_snapshot_commit_can_retry_while_current_still_points_to_our
             assert_eq!(store.data[&format!("{NS}/current")], old.as_bytes());
             store.fail_put_match = None;
             store.fail_before_put = false;
-            store.get_error = None;
             support::sync(&mut r, &mut fs, &mut store, at(3702)).unwrap();
             assert!(r.try_marker().unwrap().complete && r.try_marker().unwrap().clean);
             assert_eq!(r.try_marker().unwrap().uncertain, 0);

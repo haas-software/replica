@@ -5,7 +5,7 @@ use replica_core::{
     Error, Result,
     local::Name,
     maintenance::Schedule,
-    object::{self, StoreError},
+    object,
     owner::{Config, Replica},
     replication, restore,
     time::Time,
@@ -161,7 +161,6 @@ fn sql_and_upload_failures_never_lose_commits_across_restart_and_compaction() {
                         }
                         .into(),
                     );
-                    store.get_error = Some(StoreError::Transport);
                 }
                 _ => {}
             }
@@ -169,7 +168,6 @@ fn sql_and_upload_failures_never_lose_commits_across_restart_and_compaction() {
             let _ = r.acknowledge(&mut fs, pending, sent, at(now + 2));
             store.fail_put_match = None;
             store.fail_before_put = false;
-            store.get_error = None;
             let committed = fs.cold().data("db").unwrap().to_vec();
             if cycle % 3 != 0 {
                 // The same volume starts again and nobody else held the

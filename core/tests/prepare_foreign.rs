@@ -285,13 +285,10 @@ fn the_store_wins_over_an_old_volume_and_our_own_volume_continues() {
         sql(&ra, &mut fa, heap, c"INSERT INTO item(value) VALUES('a3')");
         bucket.fail_put_match = Some("/L0/".into());
         fa.clock.set(3_000);
-        // The check GET after the PUT fails too: the outcome stays unknown.
-        bucket.get_error = Some(StoreError::Transport);
         assert_eq!(
             support::sync(&mut ra, &mut fa, &mut bucket, at(3_000)).err(),
             Some(Error::Object(StoreError::Transport))
         );
-        bucket.get_error = None;
         bucket.fail_put_match = None;
         drop(ra);
         let mut fa = fa.cold();

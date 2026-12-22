@@ -639,15 +639,13 @@ fn rule_3_the_tip_is_our_pending_manifest(heap: &mut [u64]) {
     let mut lease = MemBackend::new();
     let (mut ra, mut fa) = start(heap, &mut bucket, &mut lease);
     insert(&ra, &mut fa, heap, "a3");
-    // The object lands, the reply is lost, and so is the check GET after it.
+    // The object lands, the reply is lost.
     bucket.fail_put_match = Some("/L0/".into());
-    bucket.get_error = Some(StoreError::Transport);
     assert_eq!(
         sync_at(&mut ra, &mut fa, &mut bucket, 3_000).err(),
         Some(Error::Object(StoreError::Transport))
     );
     bucket.fail_put_match = None;
-    bucket.get_error = None;
     drop(ra);
     let mut fa = fa.cold();
     let pending = marker(&fa).value;

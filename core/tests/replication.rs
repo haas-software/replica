@@ -6,7 +6,7 @@ use replica_core::{
     local::Name,
     manifest::{Manifest, Part},
     marker::{self, LocalMarker, Marker},
-    object::{self, StoreError},
+    object,
     owner::{Config, Replica},
     prepare, replication, restore, segment,
     time::Time,
@@ -232,7 +232,6 @@ fn native_sqlite_replication_pipeline_with_concurrent_changes_and_unknown_commit
         let at = now(5 + seq as i64);
         store.fail_put_match = Some("/L0/".into());
         store.fail_before_put = before;
-        store.get_error = Some(StoreError::Transport);
         // The intent is durable before the store sees anything; a failed
         // send leaves it, and the same intent (same key, same bytes) goes
         // again: there is no second manifest on this sequence, whether the
@@ -248,7 +247,6 @@ fn native_sqlite_replication_pipeline_with_concurrent_changes_and_unknown_commit
         }
         assert_eq!(store.data.contains_key(&key), !before);
         store.fail_put_match = None;
-        store.get_error = None;
         store.fail_before_put = false;
         let publication = r.capture(&mut fs, at).unwrap().unwrap();
         assert_eq!(publication.key(), key, "the same intent goes again");
@@ -385,11 +383,9 @@ fn bounded_snapshot_segments_and_counter_failure_never_partially_advance_marker(
     .unwrap();
     write(&r, &mut fs, 0, &source);
     store.fail_put_match = Some("/current".into());
-    store.get_error = Some(StoreError::Transport);
     assert!(support::publish(&mut r, &mut fs, &mut store, now(2)).is_err());
     assert_eq!(r.try_marker().unwrap().uncertain, 1);
     store.fail_put_match = None;
-    store.get_error = None;
     // `current` landed although the client saw an error. At the next open
     // without continuity the snapshot is the tip and carries our token (rule
     // 3): no restore, the store untouched. A first snapshot has no dirty log
