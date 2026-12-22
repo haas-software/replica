@@ -358,15 +358,9 @@ fn the_lease_task_sleeps_on_its_timer_and_renews_until_the_right_is_gone() {
     assert_eq!(calls(), (9, 1));
     // The task kept trying, and once the store answers the right is back.
     assert_eq!(asked.borrow().len(), 11);
-    // A renewal the store did not confirm is tried again after a second, not
-    // after the next tick, then after two, for as long as the write window
-    // is open; past the deadline a store that does not answer costs the
-    // ordinary tick. The host hears of it once per outage.
-    let retry = Duration::from_millis(1_000);
-    assert_eq!(
-        slept.borrow()[slept.borrow().len() - 3..],
-        [retry, 2 * retry, every]
-    );
+    // A renewal the store did not confirm is tried again on the next tick.
+    // The host hears of it once per outage.
+    assert!(slept.borrow().iter().all(|d| *d == every));
     assert_eq!(*failures.borrow(), ["tenant/lease"]);
     down.set(false);
     clock.set(Some(confirmed + 26_000));

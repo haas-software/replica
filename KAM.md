@@ -51,8 +51,7 @@ v3 and v4 on one tenant. A v3 writer can delete the lease and reset its token.
   conditionally on the last handle. On 412 it reads once. The same owner
   and generation recover the handle. Another owner or generation means
   `Lost`, permanently. A renewal the store did not confirm is tried again
-  after a second, then after twice as long, while the write window is open,
-  and on the ordinary tick after it. One call on the lease takes at most
+  on the next tick. One call on the lease takes at most
   10 s (`writer::CALL_MS`), whatever the term. Log one line per outage.
 - Everybody else reads the `Right`. The write deadline uses monotonic time.
   Wall time determines lease expiry in the store. A missed deadline means
@@ -263,9 +262,8 @@ This loss is accepted. Combining writes from separate histories is forbidden.
 | Number | Value | Reason |
 |---|---|---|
 | Lease TTL | 5 min (minimum 15 s) | 72 lease calls an hour per domain instead of 720 (Derek, 13 Dec 2026). It bounds the takeover delay when expiry is needed: another node, and the same node after a stop that could not expire the lease (a crash, or work still on the data lane), wait out the term, up to 5 min. That wait is accepted and there is no reclaim (Derek, 13 Dec 2026). The minimum allows a renewal and a slow read |
-| Renew interval | TTL/6 = 50 s | three chances inside the write window before writes stop |
-| Lease call budget | 10 s (`writer::CALL_MS`), not a share of the term | a call that hangs costs one retry, never the lease. A term of minutes must not make a hanging call wait minutes |
-| Retry after a failed renewal | 1 s, doubling, at most the renew interval, while the write window is open. Then the renew interval | a quick retry can still save the writes. Doubling keeps an outage at about 8 extra calls. After the deadline a dead store costs no more than a live one |
+| Renew interval | TTL/6 = 50 s, also after a failed renewal | three chances inside the write window before writes stop: at 50, 100 and 150 s when the store refuses at once, at 50, 110 and 170 s when every call hangs its full 10 s. The quick retries (1 s, doubling) only moved that last chance to 163 and 173 s, and went (22 Dec 2026, Derek) |
+| Lease call budget | 10 s (`writer::CALL_MS`), not a share of the term | a call that hangs costs one of the three chances, never the lease. A term of minutes must not make a hanging call wait minutes |
 | Write window | 2/3 TTL = 200 s after the last confirmed renewal | the last third absorbs clock skew and a slow store before another node may claim |
 | Data call budget | under TTL/3 (100 s) minus clock skew | leaves time for a PUT to land before takeover |
 | Publish interval | 60 s per database | target cadence (Derek, 13 Dec 2026: a quarter of the calls), with no bound on lost writes during an outage |
@@ -278,7 +276,7 @@ This loss is accepted. Combining writes from separate histories is forbidden.
 | New generation after an invalidation | at the earliest 15 min after the start of the one it replaces (`owner::SNAPSHOT_S`, `Config::snapshot_wait` 0 to 86,400 s). Not for a flush | a fault that invalidates every publication wrote a full snapshot every half minute: over 2,500 generations a day on 10 to 12 Dec 2026. Now at most 96. A clean stop inside the wait would lose what 4.0.2 published |
 | Manifests in memory | at most 4,096 per database (`maintenance::KNOWN`) | 68 h of publications. Above it the owner forgets and lists again |
 | Data calls per hour, per database | steady (a publication every 60 s): at most 400. Idle: at most 3 (16 in the first hour of a life). Store failing every call: at most 150. Draining a backlog: at most 7,680 | steady is 5 per publication of one part (part and manifest PUT, one GET to merge, two DELETEs) plus the windows: 321 measured. At 15 s it was 1,277, against 6,478 in v4.0.2. Idle is the audit: 240 in v4.0.2. Failing is 2 calls per attempt every 60 s: 15 measured in 10 min. A maintenance step that keeps failing: 201 an hour and flat; v4.0.2 went from 12,658 to 42,058 in the third hour. A backlog is 128 a minute. `core/tests/group.rs` and `core/tests/maintenance.rs` count them |
-| Lease calls per hour, per domain | 72, also against a dead store (about 8 more per outage) | one renewal per interval on the lease lane |
+| Lease calls per hour, per domain | 72, also against a dead store | one renewal per interval on the lease lane |
 | Retention | 15 min for 2 h, 1 h for 24 h, 24 h for 7 d, generations 28 d | the default schedule |
 | Generation | 7 d generation age at capture | the snapshot is read in steps over rest moments (`owner::STEP_MS` = 25 ms before the next 4 MiB segment starts). On 12 Dec 2026 a 3 GiB snapshot on an M4 Pro took 42 ms per step on average and 62 ms at most. A single capture blocked the owner for 19.6 s |
 | Manifest | 16 MiB, at most 32,768 parts | bounds what a restore reads per manifest |

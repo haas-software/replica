@@ -319,8 +319,8 @@ impl Lease {
     /// ingetrokken recht) geen store-call meer.
     ///
     /// Bevestigde de store niet (het recht is niet `Lost` en
-    /// [`Lease::confirmed`] bleef staan), dan probeert de leasetaak het na
-    /// [`RETRY_MS`] opnieuw in plaats van na een hele tik.
+    /// [`Lease::confirmed`] bleef staan), dan probeert de leasetaak het op de
+    /// volgende tik opnieuw.
     pub fn renew<L: Backend + ?Sized>(&mut self, lease: &mut L, now: Time, mono: u64) -> Phase {
         if self.right.is_lost() {
             return Phase::Lost;
@@ -392,10 +392,6 @@ impl Lease {
         lease.write(&prev, &state).is_ok()
     }
 }
-/// Hoe lang de leasetaak wacht na de eerste vernieuwing die de store niet
-/// bevestigde (ms), in plaats van de volgende tik van [`Lease::every_ms`];
-/// elke volgende het dubbele, hoogstens die tik.
-pub const RETRY_MS: u64 = 1_000;
 /// Hoe lang één call op de lease (lezen, vernieuwen, laten verlopen) van de
 /// host hoogstens mag duren, verbinding en TLS inbegrepen (ms). Vast, los van
 /// de termijn: een call die hangt, kost dan één herkansing en nooit de

@@ -37,7 +37,7 @@ use core::{
 use hopsync::{Either, select};
 use replica_core::group::time_at;
 use replica_core::lanes::{Job, Lane, LaneSide, Offload};
-use replica_core::writer::{Lease, RETRY_MS};
+use replica_core::writer::Lease;
 /// Eén baan: zijn rij, één job tegelijk op zijn stack.
 struct Queue {
     jobs: RefCell<VecDeque<Job>>,
@@ -203,12 +203,9 @@ impl Lanes {
     /// De leasetaak, op de stack van de leasebaan: wacht op een lease
     /// ([`Lanes::keep`]) en vernieuwt hem elke zesde termijn met de lease van
     /// `side`, tot zijn recht weg is. Een vernieuwing die de store niet
-    /// bevestigde, gaat na [`RETRY_MS`] opnieuw zolang het schrijfrecht nog
-    /// geldt (daar redt een snelle herkansing de writes), elke keer na het
-    /// dubbele en hoogstens na een tik; is de deadline voorbij, dan op de
-    /// gewone tik: een store die niet antwoordt, kost dan niet meer calls
-    /// dan een die het doet (`failed` krijgt de sleutel,
-    /// voor de ene logregel per storing van de host). Is het recht weg, dan
+    /// bevestigde, gaat op de volgende tik opnieuw: er passen er drie in het
+    /// schrijfvenster, ook als elke call zijn 10 s volmaakt (`failed` krijgt de
+    /// sleutel, voor de ene logregel per storing van de host). Is het recht weg, dan
     /// vertrekt de lease: zodra elke job die er bij de intrekking op de
     /// databaan stond gelopen heeft, schrijft zij hem nog één keer, verlopen
     /// ([`Lease::expire`]), en meldt dat aan `left` (sleutel, of de store hem
@@ -232,10 +229,8 @@ impl Lanes {
         // intrekking had gekregen, en de monotone klok van toen.
         let mut leaving: Vec<(String, Lease, u64, u64)> = Vec::new();
         let mut wait = 0;
-        // De store bevestigde de vorige vernieuwing niet: de storing is
-        // gemeld, en zo lang wacht de volgende herkansing.
+        // De store bevestigde de vorige vernieuwing niet, en dat is gemeld.
         let mut failing = false;
-        let mut retry = RETRY_MS;
         loop {
             let now = || {
                 let (wall, mono) = clock();
@@ -254,7 +249,6 @@ impl Lanes {
                 kept = Some(next);
                 wait = 0;
                 failing = false;
-                retry = RETRY_MS;
             }
             self.leave(&mut kept, &mut leaving, clock().1);
             // Wiens jobs gelopen hebben: geen PUT van die schrijver is nog
@@ -315,7 +309,6 @@ impl Lanes {
             });
             if lease.right().is_lost() || lease.confirmed() != was {
                 failing = false;
-                retry = RETRY_MS;
                 continue;
             }
             // Eén regel per storing, niet per poging.
@@ -323,10 +316,6 @@ impl Lanes {
                 failed(key);
             }
             failing = true;
-            if lease.right().allows(mono) {
-                wait = retry.min(wait);
-                retry = retry.saturating_mul(2);
-            }
         }
     }
     /// Een gehouden lease zonder recht gaat naar `leaving`, met het aantal
@@ -447,7 +436,7 @@ fn app_clock() -> (Option<i64>, u64) {
 }
 /// De ene logregel van een vernieuwing die de store niet bevestigde.
 fn renewal_failed(key: &str) {
-    applib::log!("REPLICA_LEASE_RENEWAL_FAILED key={key} retry_ms={RETRY_MS}");
+    applib::log!("REPLICA_LEASE_RENEWAL_FAILED key={key}");
 }
 /// De ene logregel van een lease die vertrok ([`Lanes::revoked`]).
 fn lease_left(key: &str, expired: bool, ms: u64) {
