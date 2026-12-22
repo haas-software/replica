@@ -299,11 +299,6 @@ fn native_sqlite_replication_pipeline_with_concurrent_changes_and_unknown_commit
         assert!(q.step().unwrap());
         assert_eq!(q.column(0).unwrap(), Value::Integer(5));
     }
-    // Onzichtbare externe write aan de laatste gecommitteerde pagina wordt geweigerd.
-    let id = fs.open(c"db", OpenFlags(2)).unwrap();
-    fs.write(id, 4096 + 100, &[0xee]).unwrap();
-    fs.close(id).unwrap();
-    assert_eq!(r.capture(&mut fs, now(20)).err(), Some(Error::ForeignWrite));
 }
 /// Derde review van 4.0.3 (13-12-2026): de wachttijd van een verse snapshot
 /// telt vanaf het begin van de generatie die zij vervangt. Een generatie

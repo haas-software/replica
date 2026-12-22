@@ -157,7 +157,6 @@ pub struct Tracking {
     clean: bool,
     unknown: bool,
     pub(crate) source_counter: Option<u32>,
-    pub(crate) witness: Option<(u32, [u8; 32])>,
 }
 impl Tracking {
     /// Alleen na een bewezen clean marker of volledige restore: alle lokale writes
@@ -195,7 +194,6 @@ impl Tracking {
             clean: true,
             unknown: false,
             source_counter: None,
-            witness: None,
         })
     }
     /// Laatst uit een SQLite-header geleerde paginamaten, nul zolang onbekend.
@@ -209,10 +207,6 @@ impl Tracking {
     /// De huidige nummers kopiëren zonder ze vóór remote commit weg te nemen.
     pub fn pending(&self) -> Result<Vec<u32>> {
         self.dirty.numbers()
-    }
-    /// Is deze pagina sinds de vorige publicatie opnieuw geschreven?
-    pub fn is_dirty(&self, page: u32) -> bool {
-        self.dirty.contains(page)
     }
     /// Het expliciete maximumbudget van de database.
     pub const fn page_limit(&self) -> u32 {

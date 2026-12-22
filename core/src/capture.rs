@@ -52,7 +52,6 @@ pub struct Capture {
     /// Een volledig snapshot in plaats van een increment.
     pub snapshot: bool,
     pub(crate) counter: u32,
-    pub(crate) witness: Option<(u32, [u8; 32])>,
     /// De meegenomen pagina's van een increment, oplopend; leeg bij een snapshot
     /// (dat neemt alles mee). De bevestiging laat alleen díe pagina's los.
     pub(crate) pages: Vec<u32>,
@@ -206,7 +205,6 @@ pub struct Plan {
     /// Pagina's die na hun lezing opnieuw geschreven zijn en nog eens moeten.
     again: Vec<u32>,
     offset: u64,
-    witness: Option<(u32, [u8; 32])>,
     chunks: Vec<Chunk>,
     stats: Stats,
     /// De paginakaart van de database tussen twee keer openen: heeft niemand
@@ -249,26 +247,11 @@ impl Plan {
         if !snapshot && tracking.page_size() != 0 && tracking.page_size() != page_size {
             return Err(Error::State);
         }
-        if !snapshot {
-            if tracking.source_counter.is_some_and(|old| old != counter)
-                && tracking.pending()?.is_empty()
-            {
-                return Err(Error::ForeignWrite);
-            }
-            if let Some((page, expected)) = tracking.witness
-                && !tracking.is_dirty(page)
-                && u64::from(page) <= count
-            {
-                let mut bytes = Vec::new();
-                reserve(&mut bytes, page_size as usize)?;
-                bytes.resize(page_size as usize, 0);
-                let mut source = File::open(b, &path, false)?;
-                source.read(u64::from(page - 1) * u64::from(page_size), &mut bytes)?;
-                source.close()?;
-                if hash(&bytes) != expected {
-                    return Err(Error::ForeignWrite);
-                }
-            }
+        if !snapshot
+            && tracking.source_counter.is_some_and(|old| old != counter)
+            && tracking.pending()?.is_empty()
+        {
+            return Err(Error::ForeignWrite);
         }
         // Een snapshot is een bereik, geen paginanummervector ter grootte van de DB.
         let mut pages = if snapshot {
@@ -323,7 +306,6 @@ impl Plan {
             next: 0,
             again: Vec::new(),
             offset: 0,
-            witness: None,
             chunks: Vec::new(),
             stats: Stats::default(),
             map,
@@ -443,9 +425,6 @@ impl Plan {
         }
         source.close()?;
         let t1 = millis(b);
-        if let Some(&last) = numbers.last() {
-            self.witness = Some((last, hash(&data[data.len() - page_size as usize..])));
-        }
         if self.snapshot {
             for &page in &numbers {
                 self.read.add(page)?;
@@ -503,7 +482,6 @@ impl Plan {
             revision: self.revision,
             snapshot: self.snapshot,
             counter: self.counter,
-            witness: self.witness,
             pages: self.pages,
             stats: self.stats,
         })

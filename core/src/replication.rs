@@ -254,9 +254,6 @@ impl Intent {
         local.save(b)?;
         let capture = &self.capture;
         tracking.source_counter = Some(capture.counter);
-        if capture.witness.is_some() {
-            tracking.witness = capture.witness;
-        }
         local.value.clean = tracking.acknowledge_capture(b, &self.generation, seq, capture)?;
         local.save(b)?;
         Ok(Published {
