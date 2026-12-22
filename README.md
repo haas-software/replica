@@ -405,10 +405,9 @@ owner rereads any pages changed in the meantime. An increment takes one
 rest moment. Restore and compaction fetch segments in concurrent rounds within `Store::parallel`
 (count and bytes). `S3::new` takes a function that opens one connection and
 the app's `Gate` (`replica_hopos::s3::GATE`): one gate for the streams and
-bytes of all stores' rounds together. A store opens up to 16 connections,
-only when a round needs them and as many as the gate allows; at roughly
-10 MB/s per stream that gave 40 to 69 MB/s. `S3::streams` sets another limit
-per store. The extra connections are dropped at the first call that is not a
+bytes of all stores' rounds together, and the only limit. A store opens
+extra connections only when a round needs them and as many as the gate
+allows, at roughly 10 MB/s per stream. The extra connections are dropped at the first call that is not a
 round (PUT, GET, LIST, DELETE) or at `S3::rest`, not on a timer; the lease
 bypasses the gate. Uploads of one capture are sequential. An acknowledgement
 keeps pages rewritten since capture dirty.

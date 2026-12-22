@@ -666,7 +666,7 @@ fn open(
         group.create(file, dir)?;
         return Ok(false);
     };
-    while restoring.step(&mut dir, &mut bucket, usize::MAX)? {}
+    while restoring.step(&mut dir, &mut bucket)? {}
     restoring.seal(&mut dir, &options)?;
     if !prepare::install(&mut dir, &options, |b, name| verify(b, name))? {
         return Err(Error::State);

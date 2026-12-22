@@ -146,8 +146,8 @@ impl Restore {
     pub fn progress(&self) -> Progress {
         self.progress
     }
-    /// Eén ronde: hoogstens `streams` delen tegelijk ophalen (binnen
-    /// [`Store::parallel`]), ze allemaal toetsen, en dan pas hun pagina's op
+    /// Eén ronde: zoveel delen tegelijk ophalen als de store toestaat
+    /// ([`Store::parallel`]), ze allemaal toetsen, en dan pas hun pagina's op
     /// planvolgorde in het doel schrijven. `false`: elk deel is toegepast; dan
     /// volgt [`Restore::finish`]. Na een fout van de store telt geen enkel deel
     /// van deze ronde: dezelfde call doet haar opnieuw en wat eerdere rondes
@@ -158,14 +158,13 @@ impl Restore {
         b: &mut B,
         store: &mut S,
         layout: &Layout,
-        streams: usize,
     ) -> Result<bool> {
         if let Some(e) = self.failed {
             return Err(e);
         }
         let plan = layout.plan(self.at)?;
         let parallel = store.parallel();
-        let width = streams.min(parallel.requests).max(1);
+        let width = parallel.requests.max(1);
         let mut parts: Vec<&Part> = Vec::new();
         let mut keys = Vec::new();
         let mut bytes = 0_u64;
@@ -373,7 +372,7 @@ pub fn stage<B: Storage, S: Store>(
 ) -> Result<Staged> {
     let staged = (|| {
         let mut restore = Restore::begin(b, layout, at, destination, page_limit)?;
-        while restore.step(b, store, layout, usize::MAX)? {}
+        while restore.step(b, store, layout)? {}
         restore.finish(b)
     })();
     store.rest();

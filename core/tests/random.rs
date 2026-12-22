@@ -160,9 +160,8 @@ fn live(seed: u64, lived: &mut Lived) {
                 node = node_on(Fs::default(), &mut rng);
                 node.count().arm(fault(&mut rng, 400));
                 store.count.arm(fault(&mut rng, 12));
-                let streams = 1 + rng.below(4);
-                let (_, got) =
-                    fetch(&node, &mut store, &config(), at(now), streams, |_| ()).unwrap();
+                store.bucket.parallel.as_mut().unwrap().requests = 1 + rng.below(4);
+                let (_, got) = fetch(&node, &mut store, &config(), at(now), |_| ()).unwrap();
                 lived.straight += got.straight;
                 lived.repacked += got.repacked;
                 assert!(node.read("db").unwrap() == image.bytes, "restored");

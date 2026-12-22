@@ -292,7 +292,7 @@ fn fetches(policy: Policy) {
                 assert_eq!(complete, there == image.bytes, "{what}");
             }
         };
-        let (errors, progress) = fetch(&node, &mut store, &config(), at(40), 2, failed)
+        let (errors, progress) = fetch(&node, &mut store, &config(), at(40), failed)
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let ops = (node.count().ops, store.count.ops);
         // De pagina's gaan gecomprimeerd de container in, bijna allemaal.

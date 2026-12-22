@@ -197,7 +197,7 @@ Na een bevestiging blijven alleen latere wijzigingen dirty. Uploads gaan achter 
 Meet doorvoer en SQL-latency op een representatieve database voordat een
 host overgaat. Een HopOS-app draait Replica in productie-achtige tests tegen
 een echte S3-bucket, onder QEMU en op ijzer (Apple M4); de metingen staan bij
-`replica_s3::STREAMS` en `APP_STREAMS` en in [group.md](group.md). Een
+`replica_s3::APP_STREAMS` en in [group.md](group.md). Een
 O6N-NVMe-run is niet gedaan.
 
 De objectstore op HopOS heeft sinds v3.0.1 een transport voor een app-slot:

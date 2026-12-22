@@ -522,16 +522,11 @@ impl Restoring {
     pub fn progress(&self) -> restore::Progress {
         self.restore.progress()
     }
-    /// Eén ronde van hoogstens `streams` gelijktijdige GETs en hun pagina's
+    /// Eén ronde gelijktijdige GETs en hun pagina's
     /// ([`restore::Restore::step`]). `false`: elk deel is er; dan volgt
     /// [`Restoring::seal`].
-    pub fn step<B: Storage, S: Store>(
-        &mut self,
-        b: &mut B,
-        store: &mut S,
-        streams: usize,
-    ) -> Result<bool> {
-        self.restore.step(b, store, &self.tip.layout, streams)
+    pub fn step<B: Storage, S: Store>(&mut self, b: &mut B, store: &mut S) -> Result<bool> {
+        self.restore.step(b, store, &self.tip.layout)
     }
     /// Elk deel is er: elke pagina aanwezig, het scratchbestand duurzaam, en
     /// de marker van een voltooid herstel ernaast (het zegel). De bestemming
@@ -614,7 +609,7 @@ pub fn reconcile<B: Storage, S: Store>(
         (Settled::Restore { .. }, tip) => {
             let mut restoring = Restoring::from(b, &options, tip.ok_or(Error::State)?)?;
             let fetched = (|| -> Result {
-                while restoring.step(b, store, usize::MAX)? {}
+                while restoring.step(b, store)? {}
                 Ok(())
             })();
             // De extra verbindingen van de rondes vallen nu, ook na een fout.

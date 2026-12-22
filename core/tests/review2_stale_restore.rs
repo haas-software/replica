@@ -162,7 +162,7 @@ fn a_restore_sealed_under_an_earlier_lease_is_not_installed_under_a_later_one() 
     let mut restoring = Restoring::begin(&mut fx, &mut bucket, &options)
         .unwrap()
         .unwrap();
-    while restoring.step(&mut fx, &mut bucket, 4).unwrap() {}
+    while restoring.step(&mut fx, &mut bucket).unwrap() {}
     restoring.seal(&mut fx, &options).unwrap();
     leave(&mut lease, x2, 5_000);
     // 3. A goes on where it was (its file is the tip): a3 and a4.

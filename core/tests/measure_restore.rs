@@ -147,7 +147,7 @@ fn restore<B: Storage>(
 ) -> (f64, Progress) {
     let began = Instant::now();
     let mut restore = Restore::begin(b, layout, None, name, 1 << 22).unwrap();
-    while restore.step(b, bucket, layout, 1).unwrap() {}
+    while restore.step(b, bucket, layout).unwrap() {}
     let progress = restore.progress();
     restore.finish(b).unwrap();
     (began.elapsed().as_secs_f64() * 1e3, progress)

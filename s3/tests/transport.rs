@@ -568,7 +568,7 @@ fn segment_gets_overlap_across_transports_and_keep_their_order() {
         ..World::default()
     }));
     let opened = Rc::new(std::cell::Cell::new(0));
-    let s = replica_s3::S3::new(
+    let mut s = replica_s3::S3::new(
         client(),
         {
             let (w, opened) = (world.clone(), opened.clone());
@@ -581,9 +581,7 @@ fn segment_gets_overlap_across_transports_and_keep_their_order() {
         gate(),
     )
     .unwrap();
-    assert_eq!(s.parallel().requests, replica_s3::STREAMS);
-    let mut s = s.streams(3, 1 << 20);
-    assert_eq!(s.parallel().requests, 3);
+    assert_eq!(s.parallel().requests, 64, "what the gate has");
     // Eén verbinding bij het maken; de andere twee pas voor de ronde.
     assert_eq!(opened.get(), 1);
     reply(&world, 200, vec![1; 10], Some(10));
@@ -605,9 +603,6 @@ fn segment_gets_overlap_across_transports_and_keep_their_order() {
         calls[3..].iter().all(|c| c.starts_with("done ")),
         "{calls:?}"
     );
-    // Meer sleutels dan transports is een fout van de aanroeper.
-    let four = [("g/a", 1), ("g/b", 1), ("g/c", 1), ("g/d", 1)];
-    assert!(matches!(s.get_all(&four), Err(StoreError::Limit)));
 }
 #[test]
 fn cancelled_parallel_round_poisons_the_store() {
@@ -624,8 +619,7 @@ fn cancelled_parallel_round_poisons_the_store() {
         Wait { cancel: true },
         gate(),
     )
-    .unwrap()
-    .streams(2, 1 << 20);
+    .unwrap();
     assert!(matches!(
         s.get_all(&[("g/a", 10), ("g/b", 10)]),
         Err(StoreError::Cancelled)
@@ -725,9 +719,8 @@ fn one_gate_bounds_the_streams_of_every_store_and_a_plain_call_drops_the_extras(
     a.put("g/manifest", b"m").unwrap();
     assert_eq!(count.open.get(), 2);
     assert_eq!(gate.free(), (4, 1 << 20));
-    // Nu krijgt B ze, tot zijn eigen grens.
-    let mut b = b.streams(3, 1 << 20);
-    assert_eq!(b.parallel().requests, 3);
+    // Nu krijgt B ze.
+    assert_eq!(b.parallel().requests, 4);
     segments(&wb, 3);
     b.get_all(&keys[..3]).unwrap();
     assert_eq!(count.open.get(), 4);
@@ -839,8 +832,7 @@ fn the_lease_passes_while_the_gate_is_full_and_keeps_the_round() {
 fn a_round_wider_than_the_gate_goes_in_pieces_within_the_byte_budget() {
     let gate: &'static _ = Box::leak(Box::new(replica_s3::Gate::new(2, 100)));
     let count = Rc::new(Count::default());
-    let (w, s) = counted(gate, &count);
-    let mut s = s.streams(3, 1 << 20);
+    let (w, mut s) = counted(gate, &count);
     // De poort begrenst wat de store plant: twee stromen, 100 bytes.
     assert_eq!(s.parallel().requests, 2);
     assert_eq!(s.parallel().bytes, 100);

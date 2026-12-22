@@ -454,7 +454,6 @@ pub(crate) fn fetch<S: Store>(
     store: &mut S,
     config: &Config,
     now: Time,
-    streams: usize,
     mut failed: impl FnMut(&Node),
 ) -> replica_core::Result<(usize, Progress)> {
     let options = Replica::options(config, now);
@@ -475,7 +474,7 @@ pub(crate) fn fetch<S: Store>(
                 }
                 None => Restoring::begin(&mut dir, store, &options)?.ok_or(Error::State)?,
             };
-            let stepped = restoring.step(&mut dir, store, streams);
+            let stepped = restoring.step(&mut dir, store);
             progress = restoring.progress();
             if stepped != Ok(false) {
                 under = Some(restoring);
@@ -510,7 +509,6 @@ pub(crate) fn elsewhere(bucket: &Bucket, config: &Config) -> Vec<u8> {
         &mut bucket.clone(),
         config,
         at(1_000_000_000),
-        4,
         |_| (),
     )
     .unwrap();

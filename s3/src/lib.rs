@@ -16,17 +16,11 @@ use replica_core::writer::{
     discovery::{self, wire},
 };
 use replica_sqlite::asynchronous::{Cancelled, Suspend};
-/// Gelijktijdige segment-GETs van een herstel of compactie, per store. Bunny
-/// Storage haalt ongeveer 10 MB/s per stroom; gemeten 05-10 vanaf het LAN met
-/// delen van 4 MiB: 1 stroom 10,6, 8 stromen 53 en 16 stromen 69 MB/s,
-/// daarboven niet sneller. Wat de hele app tegelijk mag, zegt de [`Gate`].
-pub const STREAMS: usize = 16;
-/// Segmentbytes die één ronde van één store hoogstens vasthoudt: 16 delen van
-/// 4 MiB.
-pub const STREAM_BYTES: u64 = 64 << 20;
 /// De bytes van één stroom in een ronde: één deel van 4 MiB.
 pub const PART_BYTES: u64 = 4 << 20;
-/// Stromen van de hele app samen, over alle stores ([`Gate`]). Gemeten 21-11
+/// Gelijktijdige segment-GETs van de hele app samen, over alle stores
+/// ([`Gate`]): de ene grens van elk herstel en elke compactie. Bunny Storage
+/// haalt ongeveer 10 MB/s per stroom. Gemeten 21-11
 /// (een host-app op QEMU, een herstel van 304 MiB met 40
 /// pollers): 4, 8 en 16 stromen elk 41 tot 43 s; met een draad van 10 ms 272,
 /// 264 en 301 s; nergens een mislukte leasevernieuwing. Het kleinste aantal
@@ -43,7 +37,7 @@ const BYTE_BITS: u32 = 48;
 const BYTE_MASK: u64 = (1 << BYTE_BITS) - 1;
 /// De poort van een app: hoeveel stromen de rondes van al zijn stores samen
 /// hebben, en hoeveel bytes ze samen vasthouden. Elke `S3` van de app krijgt
-/// dezelfde mee ([`S3::new`]); per store blijft [`S3::streams`] de grens.
+/// dezelfde mee ([`S3::new`]).
 ///
 /// Wat telt: de verbindingen van een ronde (de vaste plus de extra) en de
 /// bytes van die ronde, vanaf de ronde tot de store ze teruggeeft (de eerste
@@ -153,9 +147,9 @@ impl<T: Transport> Transport for Counted<T> {
     }
 }
 /// Eén client en wachtbrug met hun eigen verbindingen; annulering maakt deze
-/// eigenaar onbruikbaar. Een herstel of compactie haalt tot [`STREAMS`]
-/// segmenten tegelijk op, ieder over een eigen verbinding, binnen de
-/// [`Gate`] van de app.
+/// eigenaar onbruikbaar. Een herstel of compactie haalt zoveel segmenten
+/// tegelijk op als de [`Gate`] van de app geeft, ieder over een eigen
+/// verbinding.
 pub struct S3<T, W> {
     client: Client,
     transport: Counted<T>,
@@ -165,8 +159,6 @@ pub struct S3<T, W> {
     open: Box<dyn FnMut() -> T>,
     /// Elk verzoek dat een verbinding van deze store verstuurde.
     sent: Rc<Cell<u64>>,
-    streams: usize,
-    budget: u64,
     permit: Permit,
     wait: W,
     poisoned: bool,
@@ -179,8 +171,8 @@ impl<T: Transport, W: Suspend> S3<T, W> {
     /// `open` maakt één verbinding, bijvoorbeeld `leans3http::Http` over
     /// Lean's `WebDial`; TLS, DNS en termijnen zijn van dat transport. De
     /// eerste gaat meteen open, de rest pas als een herstel of compactie
-    /// tegelijk ophaalt: [`STREAMS`] stromen, samen [`STREAM_BYTES`], en
-    /// alleen zoveel als `gate` (de poort van de hele app) vrij heeft.
+    /// tegelijk ophaalt: zoveel als `gate` (de poort van de hele app) vrij
+    /// heeft.
     pub fn new(
         client: Client,
         mut open: impl FnMut() -> T + 'static,
@@ -197,8 +189,6 @@ impl<T: Transport, W: Suspend> S3<T, W> {
             extra: Vec::new(),
             open: Box::new(open),
             sent,
-            streams: STREAMS,
-            budget: STREAM_BYTES,
             permit: Permit {
                 gate,
                 streams: 0,
@@ -211,14 +201,6 @@ impl<T: Transport, W: Suspend> S3<T, W> {
         };
         out.ready()?;
         Ok(out)
-    }
-    /// Een andere grens dan [`STREAMS`] en [`STREAM_BYTES`] voor deze store;
-    /// één stroom haalt na elkaar op. De [`Gate`] blijft erboven gelden.
-    #[must_use]
-    pub fn streams(mut self, streams: usize, bytes: u64) -> Self {
-        self.streams = streams.max(1);
-        self.budget = bytes;
-        self
     }
     /// Het einde van de rondes: de extra verbindingen vallen (dicht) en wat
     /// de store van de [`Gate`] had, gaat terug. Elke call die geen
@@ -762,18 +744,15 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
             }
         }
     }
-    /// Deze store's grens, en niet meer dan de [`Gate`] nu geeft: wat de
-    /// store al heeft plus wat vrij is (één stroom altijd). De aanroeper
+    /// Wat de [`Gate`] nu geeft: wat de store al heeft plus wat vrij is (één
+    /// stroom altijd). De aanroeper
     /// (core's prefetch) vraagt dit vlak vóór zijn `get_all`, zonder wachten
     /// ertussen, dus wat hij plant is dan nog vrij.
     fn parallel(&self) -> Parallel {
         let (streams, bytes) = self.permit.gate.free();
         Parallel {
-            requests: self
-                .streams
-                .min(self.permit.streams.saturating_add(streams))
-                .max(1),
-            bytes: self.budget.min(self.permit.bytes.saturating_add(bytes)),
+            requests: self.permit.streams.saturating_add(streams).max(1),
+            bytes: self.permit.bytes.saturating_add(bytes),
         }
     }
     /// Eén GET per verbinding, samen in één wachtbeurt (`leans3`'s
@@ -786,10 +765,9 @@ impl<T: Transport, W: Suspend> Store for S3<T, W> {
     fn get_all(&mut self, keys: &[(&str, usize)]) -> Result<Replies, StoreError> {
         self.why = None;
         self.ready()?;
-        if keys.len() > self.streams
-            || keys
-                .iter()
-                .any(|&(_, limit)| limit > replica_core::segment::MAX_BYTES)
+        if keys
+            .iter()
+            .any(|&(_, limit)| limit > replica_core::segment::MAX_BYTES)
         {
             return Err(StoreError::Limit);
         }

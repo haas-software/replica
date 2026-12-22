@@ -800,7 +800,7 @@ fn a_restore_in_steps_without_a_local_file_makes_the_file_at_the_install() {
     );
     // Eén deel per ronde (de toetsstore haalt er één tegelijk).
     let mut rounds = 0;
-    while restoring.step(&mut fs, &mut bucket, 4).unwrap() {
+    while restoring.step(&mut fs, &mut bucket).unwrap() {
         rounds += 1;
     }
     let progress = restoring.progress();
@@ -880,7 +880,7 @@ fn a_restore_in_steps_never_destroys_a_complete_local_file_before_the_copy_is_ch
         .unwrap()
         .unwrap();
     bucket.get_error = Some(StoreError::Denied);
-    assert!(restoring.step(&mut fs, &mut bucket, 4).is_err());
+    assert!(restoring.step(&mut fs, &mut bucket).is_err());
     bucket.get_error = None;
     assert!(kept(&fs));
     drop(restoring);
@@ -888,7 +888,7 @@ fn a_restore_in_steps_never_destroys_a_complete_local_file_before_the_copy_is_ch
     let mut restoring = prepare::Restoring::begin(&mut fs, &mut bucket, &options(&dest, false))
         .unwrap()
         .unwrap();
-    while restoring.step(&mut fs, &mut bucket, 4).unwrap() {}
+    while restoring.step(&mut fs, &mut bucket).unwrap() {}
     restoring.seal(&mut fs, &options(&dest, false)).unwrap();
     assert!(kept(&fs));
     let mut checked = Vec::new();
@@ -943,7 +943,7 @@ fn the_install_is_one_rename_and_every_fault_leaves_the_old_or_the_new_database(
                 prepare::Restoring::begin(&mut fs, &mut bucket, &options(&dest, false))
                     .unwrap()
                     .unwrap();
-            while restoring.step(&mut fs, &mut bucket, 4).unwrap() {}
+            while restoring.step(&mut fs, &mut bucket).unwrap() {}
             restoring.seal(&mut fs, &options(&dest, false)).unwrap();
             let new = fs.data("db.replica-restore-data").unwrap().to_vec();
             assert_ne!(old, new);
@@ -1040,7 +1040,7 @@ fn a_local_file_that_goes_on_drops_the_scratch_of_an_earlier_restore() {
     let mut restoring = prepare::Restoring::begin(&mut fs, &mut bucket, &options(&dest, false))
         .unwrap()
         .unwrap();
-    while restoring.step(&mut fs, &mut bucket, 4).unwrap() {}
+    while restoring.step(&mut fs, &mut bucket).unwrap() {}
     restoring.seal(&mut fs, &options(&dest, false)).unwrap();
     assert!(fs.data("db.replica-restore-data.replica").is_some());
     let opened = prepare::open_local(&mut fs, options(&dest, false))

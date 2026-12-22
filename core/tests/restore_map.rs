@@ -158,9 +158,7 @@ fn measured(total: u32) -> (u64, u64, Count, u64) {
     let mut rounds = Vec::new();
     loop {
         let before = node.count().read;
-        let more = restore
-            .step(&mut node.dir(), &mut bucket, &layout, 1)
-            .unwrap();
+        let more = restore.step(&mut node.dir(), &mut bucket, &layout).unwrap();
         if restore.progress().rounds > 1 {
             rounds.push(node.count().read - before);
         }
@@ -216,7 +214,7 @@ fn every_fault_leaves_no_wrong_map_and_a_new_restore_completes() {
     let whole = |node: &Node| -> replica_core::Result<()> {
         let mut bucket = bucket.clone();
         let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT)?;
-        while restore.step(&mut node.dir(), &mut bucket, &layout, 1)? {
+        while restore.step(&mut node.dir(), &mut bucket, &layout)? {
             assert_eq!(node.maps.heap().files, 1);
         }
         let staged = restore.finish(&mut node.dir())?;
@@ -272,13 +270,13 @@ fn drive(
 ) -> Option<Error> {
     for _ in 0..99 {
         let before = restore.progress();
-        match restore.step(&mut node.dir(), bucket, layout, 3) {
+        match restore.step(&mut node.dir(), bucket, layout) {
             Ok(true) => {}
             Ok(false) => return None,
             Err(e @ Error::Storage(_)) => {
                 let (ops, calls) = (node.fs().ops, bucket.calls);
                 for _ in 0..3 {
-                    let again = restore.step(&mut node.dir(), bucket, layout, 3);
+                    let again = restore.step(&mut node.dir(), bucket, layout);
                     assert_eq!(again, Err(e));
                 }
                 assert_eq!((node.fs().ops, bucket.calls), (ops, calls), "more work");
@@ -441,18 +439,14 @@ fn a_failed_get_keeps_the_progress_and_writes_nothing() {
         let node = Node::new(Fs::default());
         let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
         for _ in 0..2 {
-            assert!(
-                restore
-                    .step(&mut node.dir(), &mut bucket, &layout, 2)
-                    .unwrap()
-            );
+            assert!(restore.step(&mut node.dir(), &mut bucket, &layout).unwrap());
         }
         let before = restore.progress();
         assert_eq!(before.parts, 4);
         hurt(&mut bucket, &key);
         let ops = node.fs().ops;
         for _ in 0..4 {
-            let failed = restore.step(&mut node.dir(), &mut bucket, &layout, 2);
+            let failed = restore.step(&mut node.dir(), &mut bucket, &layout);
             assert_eq!(failed, Err(error));
             let now = restore.progress();
             assert_eq!((now.bytes, now.parts), (before.bytes, before.parts));
@@ -488,7 +482,7 @@ fn a_restore_starts_over_whatever_lies_at_the_scratch_name() {
     let left = Node::new(Fs::default());
     let mut restore = Restore::begin(&mut left.dir(), &layout, None, dest, LIMIT).unwrap();
     restore
-        .step(&mut left.dir(), &mut bucket.clone(), &layout, 1)
+        .step(&mut left.dir(), &mut bucket.clone(), &layout)
         .unwrap();
     let first = left.fs().data("db.replica-restore-data").unwrap().to_vec();
     assert!(first.len() > 8192, "a whole first commit");
@@ -537,26 +531,19 @@ fn a_scratch_file_changed_between_two_rounds_is_read_again() {
     let scratch = c"db.replica-restore-data";
     let node = Node::new(Fs::default());
     let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
-    assert!(
-        restore
-            .step(&mut node.dir(), &mut bucket, &layout, 1)
-            .unwrap()
-    );
+    assert!(restore.step(&mut node.dir(), &mut bucket, &layout).unwrap());
     assert_eq!(node.maps.heap().files, 1);
     // Weg: de volgende ronde is een fout, en er blijft geen kaart.
     node.dir().remove(scratch, true).unwrap();
     assert_eq!(node.maps.heap(), Heap::default());
     assert!(matches!(
-        restore.step(&mut node.dir(), &mut bucket, &layout, 1),
+        restore.step(&mut node.dir(), &mut bucket, &layout),
         Err(Error::Storage(_))
     ));
     // Een ander herstel van hetzelfde bestand begon intussen opnieuw.
     let mut again = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
     drop(restore);
-    while again
-        .step(&mut node.dir(), &mut bucket, &layout, 1)
-        .unwrap()
-    {}
+    while again.step(&mut node.dir(), &mut bucket, &layout).unwrap() {}
     let staged: restore::Staged = again.finish(&mut node.dir()).unwrap();
     assert_eq!(staged.result().sequence, 3);
     assert_eq!(node.maps.heap(), Heap::default());
@@ -583,7 +570,7 @@ fn a_restored_container_has_the_page_size_of_its_database() {
                 page_size,
             };
             let node = Node::with(Fs::default(), policy);
-            fetch(&node, &mut store.clone(), &config(), at(20), 2, |_| ()).unwrap();
+            fetch(&node, &mut store.clone(), &config(), at(20), |_| ()).unwrap();
             assert!(node.read("db").unwrap() == image.bytes);
             let count = *node.count();
             let mut dir = node.dir();
@@ -616,7 +603,7 @@ fn either_way(
         dest: Name,
     ) -> replica_core::Result<restore::Progress> {
         let mut restore = Restore::begin(b, layout, None, dest, LIMIT)?;
-        while restore.step(b, bucket, layout, 1)? {}
+        while restore.step(b, bucket, layout)? {}
         let progress = restore.progress();
         restore.finish(b)?;
         Ok(progress)
