@@ -180,6 +180,13 @@ dat de vraag niet doorgeeft, gaan uitgepakt. De scratch en de herstelde database
 van de opslag dat zegt (anders gewone bestanden: het formaat in S3 staat los
 van het lokale).
 
+**Een capture** neemt een pagina net zo uit de container: het slot gaat zoals het
+is het segment in (`Storage::read_stored`), als de paginamaten gelijk zijn en
+de capture gecomprimeerd schrijft. Uit- en weer inpakken was vrijwel al haar
+rekenwerk: 17,6 ms per segment van 4 MiB tegen 1,5 ms nu (M4 Pro,
+`core/tests/measure_restore.rs`), op een CM5 100 ms waarin de core niets anders
+deed. Een omhulsel dat `read_stored` niet doorgeeft, kost weer dat.
+
 ## Omzetten
 
 Een bestaand bestand wordt een container met `PRAGMA page_size = 16384;
@@ -216,7 +223,7 @@ piekgeheugen van 44 MB.
 | `power_cut_at_every_write_and_sync_of_a_commit` | vijf soorten commits (eerste, log, checkpoint, schoonmaken, krimp) met een knip na elke write/sync/truncate, drie seeds voor wat landde (weg, heel, half per sector): heropenen, `integrity_check`, oud of nieuw, daarna bruikbaar |
 | `plain_files_stay_plain_and_both_formats_mix`, `two_owners_see_each_others_commits`, `vacuum_into_converts_to_compressed_16k`, `damaged_containers_give_errors_not_panics` | gemengde formaten (ATTACH), `Policy::plain`, twee eigenaren (ook met `synchronous=OFF` en `journal_mode=TRUNCATE`: de ander ziet elke afgeronde transactie), omzetten, 300 beschadigde containers |
 | `owners_on_one_maps_share_one_map_and_give_it_back`, `readers_see_the_committed_state_while_one_writes`, `a_writer_gone_mid_transaction_leaves_readers_the_file`, `a_restore_leaves_a_tight_map` | vier eigenaren op één `Maps`: één kaart, commits meteen zichtbaar (ook via SQLite), heap leeg na het laatste handvat; tijdens een transactie (overschrijven, groeien, deelwrite, krimp) ziet een lezer de gecommitte staat, een tweede schrijver `SQLITE_BUSY`, een late opener deelt de kaart; een schrijver weg zonder commit: de lezer leest het bestand opnieuw; een herstel van 40.000 pagina's laat een kaart van precies 8 B per pagina |
-| `sqlite/tests/write_stored.rs` | een ingepakte pagina de container in: daarna een slot als elk ander (deelreads, overschrijven, schoonmaker, krimp, een nieuwe eigenaar, een stroomuitval op elke write); geweigerd zonder iets te veranderen bij een leeg of gewoon bestand, een andere paginamaat of plaats, rauw, en elk blok dat `decompress` weigert |
+| `sqlite/tests/write_stored.rs` | een ingepakte pagina de container in: daarna een slot als elk ander (deelreads, overschrijven, schoonmaker, krimp, een nieuwe eigenaar, een stroomuitval op elke write); geweigerd zonder iets te veranderen bij een leeg of gewoon bestand, een andere paginamaat of plaats, rauw, en elk blok dat `decompress` weigert; de opgeslagen vorm van een pagina terug (`read_stored`), en geen vorm die niet klopt |
 | `sqlite/tests/kept_map.rs` | een vastgehouden kaart: blijft tussen eigenaren en gaat met zijn `Kept`, een `rename` of een `remove`; nooit gebruikt na een andere schrijver (log of checkpoint), een ander, leeg, gewoon of verdwenen bestand, of een mislukte beurt |
 | `core/tests/restore_map.rs` | een herstel met per ronde een nieuwe opslag: een ronde leest hoogstens 1 KiB terug bij 3.000 en bij 60.000 pagina's (de schoonmaker soms een segment), samen < 5% van wat er geschreven wordt; een fout op elke write, sync, truncate, remove en rename: geen verkeerde of achtergebleven kaart, en opnieuw beginnen (ook na een stroomuitval) geeft de hele database; na een fout van de schijf blijft het herstel bij die fout, ook op een schijf die na een mislukte `sync` vergeet, na een fout van de store en op een plan met krimp, groei en overlap; een mislukte GET houdt de voortgang en schrijft niets; de container krijgt de paginamaat van de database |
 | `core/tests/faults.rs` | een heel leven van een eigenaar (capture, publicatie, bevestiging, compactie, retentie) en een ophaling van begin tot installatie, met een fout op elke operatie van de schijf en van de store, en verder met hetzelfde object: de goede database of een fout, nooit een stil verschil |

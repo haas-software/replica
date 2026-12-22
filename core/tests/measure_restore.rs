@@ -7,14 +7,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod support;
 use replica_core::{
+    capture::Plan,
     local::{self, Name},
     manifest::{Layout, Part},
     object,
     owner::{Config, Replica},
     replication,
     restore::{Progress, Restore},
-    segment::Segment,
+    segment::{Segment, Segments},
     time::Time,
+    tracking::Tracking,
 };
 use replica_sqlite::compress::{Compressed, Maps, Policy};
 use replica_sqlite::{Engine, Storage, host::Dir, lz};
@@ -136,7 +138,31 @@ fn measure_a_restore_of_json_pages() {
         local::read(&mut dir(sub), &scratch, 1 << 30).unwrap()
     };
     assert!(read("old") == read("new"), "page for page the same");
+    // A snapshot of the container, a segment of 4 MiB per step as the owner
+    // takes it in a quiet moment.
+    println!(
+        "MEASURE snapshot, unpacked and packed again: {}",
+        snapshot(&mut NotStored(dir("new")))
+    );
+    println!("MEASURE snapshot, as stored: {}", snapshot(&mut dir("new")));
     std::fs::remove_dir_all(&root).unwrap();
+}
+fn snapshot<B: Storage>(b: &mut B) -> String {
+    let path = Name::new("main.db.replica-restore-data").unwrap();
+    let tracking = Tracking::new(path, 1 << 22).unwrap();
+    let segments = Segments {
+        bytes: 4 << 20,
+        compress: true,
+    };
+    let mut plan = Plan::new(b, path, &tracking, true, 0, segments)
+        .unwrap()
+        .unwrap();
+    let (mut steps, began) = (1, Instant::now());
+    while plan.step(b).unwrap() {
+        steps += 1;
+    }
+    let ms = began.elapsed().as_secs_f64() * 1e3 / f64::from(steps);
+    format!("{ms:.1} ms per step, {:?}", plan.finish(b).unwrap().stats)
 }
 /// A whole restore to its scratch file, one part per round: milliseconds.
 fn restore<B: Storage>(

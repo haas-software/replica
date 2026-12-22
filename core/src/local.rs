@@ -103,6 +103,19 @@ impl<'a, B: Storage> File<'a, B> {
         }
         Ok(taken)
     }
+    /// Eén pagina zoals zij opgeslagen is ([`Storage::read_stored`]); `None`: dan
+    /// moet [`File::read`] het doen.
+    pub fn read_stored(
+        &mut self,
+        offset: u64,
+        page_size: u32,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>> {
+        let id = self.id()?;
+        let len = self.storage.read_stored(id, offset, page_size, dst)?;
+        self.storage.cooperate()?;
+        Ok(len)
+    }
     /// Nieuw zichtbare bytes zijn nul; krimp verwijdert oude pagina's.
     pub fn truncate(&mut self, size: u64) -> Result {
         let id = self.id()?;

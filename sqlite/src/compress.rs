@@ -2219,6 +2219,44 @@ impl<S: Storage> Compressed<S> {
         Ok(total)
     }
 
+    /// [`Storage::read_stored`] op een container: het slot van de pagina, met
+    /// hetzelfde oordeel erover als wanneer zij uitgepakt werd.
+    fn read_stored_container(
+        &mut self,
+        si: usize,
+        id: FileId,
+        offset: u64,
+        page_size: u32,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>> {
+        self.fresh(si, id)?;
+        let p = u64::from(page_size);
+        let end = offset.checked_add(p).ok_or(Error::IO)?;
+        let entry = self.with(si, |k, me| {
+            k.check(me)?;
+            if k.page_size(me) != page_size || !offset.is_multiple_of(p) || end > k.size(me) {
+                return Ok(None);
+            }
+            let page = u32::try_from(offset / p).map_err(|_| Error::IO)?;
+            k.entry(me, page).map(Some)
+        })??;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let Some(slot) = slot_of(entry, page_size) else {
+            return Ok(Some(0));
+        };
+        let len = slot.len as usize;
+        let buf = dst.get_mut(..len).ok_or(CORRUPT)?;
+        read_exact(&mut self.inner, id, slot.off, buf)?;
+        if slot.len != page_size
+            && lz::decoded_len(buf, page_size as usize) != Ok(page_size as usize)
+        {
+            return Err(CORRUPT);
+        }
+        Ok(Some(len))
+    }
+
     fn truncate_container(&mut self, si: usize, id: FileId, size: u64) -> Result {
         self.fresh(si, id)?;
         let page_size = self.with(si, |k, me| k.check(me).map(|()| k.c.page_size))??;
@@ -2905,6 +2943,19 @@ impl<S: Storage> Storage for Compressed<S> {
         match h.container {
             None => Ok(false),
             Some(si) => self.write_stored_container(si, h.inner, offset, page_size, stored),
+        }
+    }
+    fn read_stored(
+        &mut self,
+        file: FileId,
+        offset: u64,
+        page_size: u32,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>> {
+        let h = self.handle(file)?;
+        match h.container {
+            None => Ok(None),
+            Some(si) => self.read_stored_container(si, h.inner, offset, page_size, dst),
         }
     }
     fn truncate(&mut self, file: FileId, size: u64) -> Result {

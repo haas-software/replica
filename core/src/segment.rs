@@ -211,6 +211,24 @@ pub fn encode_with(
     pages: &[(u32, &[u8])],
     compress: bool,
 ) -> Result<Vec<u8>> {
+    build(page_size, database_size, pages, compress, false)
+}
+/// `SPINSEG2` van pagina's die al in hun opgeslagen vorm zijn ([`Page::stored`]:
+/// leeg, een LZ-blok of rauw).
+pub fn encode_stored(
+    page_size: u32,
+    database_size: u64,
+    pages: &[(u32, &[u8])],
+) -> Result<Vec<u8>> {
+    build(page_size, database_size, pages, true, true)
+}
+fn build(
+    page_size: u32,
+    database_size: u64,
+    pages: &[(u32, &[u8])],
+    compress: bool,
+    stored: bool,
+) -> Result<Vec<u8>> {
     if !valid_page_size(page_size)
         || database_size > i64::MAX as u64
         || !database_size.is_multiple_of(u64::from(page_size))
@@ -231,22 +249,26 @@ pub fn encode_with(
     out.extend_from_slice(&page_size.to_be_bytes());
     out.extend_from_slice(&database_size.to_be_bytes());
     out.extend_from_slice(&(pages.len() as u32).to_be_bytes());
-    let mut enc = if compress {
+    let mut enc = if compress && !stored {
         Some(lz::Encoder::new().ok_or(Error::Memory)?)
     } else {
         None
     };
     let mut scratch = Vec::new();
-    if compress {
+    if enc.is_some() {
         reserve(&mut scratch, page_size as usize)?;
         scratch.resize(page_size as usize - 1, 0);
     }
     for &(number, data) in pages {
-        if data.len() != page_size as usize {
+        if data.len() > page_size as usize || (!stored && data.len() != page_size as usize) {
             return Err(Error::Corrupt);
         }
         out.extend_from_slice(&number.to_be_bytes());
         match enc.as_mut() {
+            None if stored => {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(data);
+            }
             None => out.extend_from_slice(data),
             Some(_) if data.iter().all(|&b| b == 0) => out.extend_from_slice(&0u32.to_be_bytes()),
             Some(e) => match e.compress(data, &mut scratch) {

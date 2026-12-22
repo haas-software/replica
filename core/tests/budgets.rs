@@ -38,6 +38,16 @@ struct Cost {
     down: u64,
     calls: usize,
 }
+/// Eén publicatie, en hoeveel pagina's haar beeld zelf inpakte: het rekenwerk
+/// dat met het beeld meegroeit en dat de schijf en de store niet laten zien.
+fn publish(r: &mut Replica, node: &Node, store: &mut Remote, now: i64) -> u64 {
+    let publication = r.capture(&mut node.dir(), at(now)).unwrap().unwrap();
+    let packed = publication.stats().packed;
+    let sent = publication.send(&mut node.dir(), store);
+    r.acknowledge(&mut node.dir(), publication, sent, at(now))
+        .unwrap();
+    packed
+}
 /// Meet `f`.
 fn cost(node: &Node, store: &mut Remote, f: impl FnOnce(&mut Remote)) -> Cost {
     *node.count() = Count::default();
@@ -77,10 +87,11 @@ fn measured(policy: Policy, pages: usize) -> Costs {
     write(&r, &node, &image, &(0..pages).collect::<Vec<_>>()).unwrap();
     let mut connection = node.dir();
     let open = connection.open(c"db", OpenFlags(0x102)).unwrap();
+    // Een container geeft haar pagina's zoals zij opgeslagen zijn: geen enkele
+    // wordt uitgepakt en weer ingepakt, ook niet van een hele snapshot.
     let send = |r: &mut Replica, store: &mut Remote, now: i64| {
-        support::publish(r, &mut node.dir(), store, at(now))
-            .unwrap()
-            .unwrap();
+        let packed = publish(r, &node, store, now);
+        assert_eq!(packed != 0, !policy.create, "{packed} pages packed");
     };
     let snapshot = cost(&node, &mut store, |store| send(&mut r, store, 10));
     // Acht pagina's verspreid over het bestand, in vier vensters.
@@ -104,6 +115,8 @@ fn measured(policy: Policy, pages: usize) -> Costs {
             .unwrap()
     };
     let (transaction, publish) = (most(&|c| c.0), most(&|c| c.1));
+    // In rust vraagt een groep niet eens om een beeld.
+    assert!(!r.has_changes());
     let quiet = cost(&node, &mut store, |_| {
         assert!(r.capture(&mut node.dir(), at(5000)).unwrap().is_none());
     });

@@ -305,8 +305,8 @@ thread_local! {
 pub(crate) fn entropy(seed: u64) {
     ENTROPY.set(Rng::new(seed));
 }
-/// Een omhulsel dat [`Storage::write_stored`] niet doorgeeft: elke pagina wordt
-/// uitgepakt geschreven.
+/// Een omhulsel dat [`Storage::write_stored`] en [`Storage::read_stored`] niet
+/// doorgeeft: elke pagina wordt uitgepakt geschreven en gelezen.
 pub(crate) struct NotStored<S>(pub S);
 impl<S: Storage> Storage for NotStored<S> {
     fn keep(&mut self, file: FileId) -> Option<Kept> {

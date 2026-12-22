@@ -108,6 +108,69 @@ fn a_stored_page_is_a_slot_like_any_other() {
     assert!(seen(&d) == want.concat());
 }
 
+/// [`Storage::read_stored`]: de opgeslagen vorm van elke pagina levert precies
+/// de pagina die `read` geeft, ook midden in een transactie.
+#[test]
+fn a_page_reads_as_it_is_stored() {
+    let d = disk(87);
+    let (mut c, id) = open(&d);
+    let mut noise = page(3, 7);
+    let half = page(4, 9)[..PAGE / 2].to_vec();
+    noise[PAGE / 2..].copy_from_slice(&half);
+    let want = [page(0, 1), page(1, 1), vec![0; PAGE], noise, page(4, 1)];
+    c.write(id, 0, &want.concat()).unwrap();
+    let read = |c: &mut Compressed<Vol>, n: usize, size: usize| {
+        let mut dst = vec![0xAA; size];
+        let len = c.read_stored(id, (n * size) as u64, size as u32, &mut dst);
+        len.map(|len| len.map(|len| dst[..len].to_vec()))
+    };
+    let mut raw = 0;
+    for synced in [false, true] {
+        for (n, want) in want.iter().enumerate() {
+            let stored = read(&mut c, n, PAGE).unwrap().unwrap();
+            let mut out = vec![0; PAGE];
+            match stored.len() {
+                0 => {}
+                PAGE => {
+                    raw += 1;
+                    out.copy_from_slice(&stored);
+                }
+                _ => assert_eq!(lz::decompress(&stored, &mut out), Ok(PAGE)),
+            }
+            assert!(out == *want, "page {n}, synced {synced}");
+        }
+        c.sync(id, 3).unwrap();
+    }
+    assert_eq!(raw, 2, "the page of noise");
+    // Voorbij het einde, een andere paginamaat, niet op een pagina.
+    assert_eq!(read(&mut c, 5, PAGE), Ok(None));
+    assert_eq!(read(&mut c, 1, PAGE / 2), Ok(None));
+    let mut dst = vec![0; PAGE];
+    assert_eq!(c.read_stored(id, 512, PAGE as u32, &mut dst), Ok(None));
+    c.close(id).unwrap();
+    // Een slot dat geen blok meer is: dezelfde fout als van `read`.
+    let bytes = d.borrow().bytes("t.db").unwrap();
+    let at = bytes
+        .windows(64)
+        .position(|w| w == &packed(&want[1])[..64])
+        .unwrap();
+    let mut bad = bytes;
+    bad[at] = 0;
+    d.borrow_mut().put("t.db", bad);
+    let (mut c, id) = open(&d);
+    let error = c.read(id, PAGE as u64, &mut dst).unwrap_err();
+    let stored = c.read_stored(id, PAGE as u64, PAGE as u32, &mut dst);
+    assert_eq!(stored, Err(error));
+    c.close(id).unwrap();
+    // Een gewoon bestand heeft geen andere vorm.
+    let mut plain = Compressed::new(Vol::new(&d), Policy::plain());
+    let id = plain.open(c"plain.db", OpenFlags(6)).unwrap();
+    plain.write(id, 0, &page(0, 1)).unwrap();
+    let stored = plain.read_stored(id, 0, PAGE as u32, &mut dst);
+    assert_eq!(stored, Ok(None));
+    plain.close(id).unwrap();
+}
+
 #[test]
 fn what_the_container_would_not_write_itself_is_refused_and_changes_nothing() {
     let d = disk(83);

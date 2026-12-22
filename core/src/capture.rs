@@ -29,6 +29,9 @@ pub struct Stats {
     pub write_ms: u64,
     /// Geschreven segmentbytes.
     pub bytes: u64,
+    /// Pagina's die deze capture zelf inpakte. Uit een container met dezelfde
+    /// paginamaat is dat er geen: die gaan zoals zij opgeslagen zijn.
+    pub packed: u64,
 }
 fn millis<B: replica_sqlite::Storage>(b: &mut B) -> u64 {
     b.monotonic_millis().unwrap_or(0)
@@ -411,7 +414,26 @@ impl Plan {
         data.resize(numbers.len() * page_size as usize, 0);
         let t0 = millis(b);
         let mut source = File::open(b, &self.path, false)?;
-        let mut start = 0;
+        // Een gecomprimeerde database geeft haar pagina's zoals zij opgeslagen
+        // zijn: uitpakken en weer inpakken was vrijwel al het rekenwerk van een
+        // capture (22-12-2026, CM5: 100 ms per segment van 4 MiB, en zolang
+        // stond de core stil).
+        let mut lens = Vec::new();
+        if self.compress {
+            reserve(&mut lens, numbers.len())?;
+            for (&page, dst) in numbers
+                .iter()
+                .zip(data.chunks_exact_mut(page_size as usize))
+            {
+                let offset = u64::from(page - 1) * u64::from(page_size);
+                let Some(len) = source.read_stored(offset, page_size, dst)? else {
+                    break;
+                };
+                lens.push(len);
+            }
+        }
+        let stored = self.compress && lens.len() == numbers.len();
+        let mut start = if stored { numbers.len() } else { 0 };
         while start < numbers.len() {
             let mut end = start + 1;
             while end < numbers.len() && numbers[end] == numbers[end - 1] + 1 {
@@ -432,10 +454,18 @@ impl Plan {
         }
         let mut records = Vec::new();
         reserve(&mut records, numbers.len())?;
-        for (&page, bytes) in numbers.iter().zip(data.chunks_exact(page_size as usize)) {
-            records.push((page, bytes));
+        for (i, (&page, bytes)) in numbers
+            .iter()
+            .zip(data.chunks_exact(page_size as usize))
+            .enumerate()
+        {
+            records.push((page, &bytes[..lens.get(i).copied().unwrap_or(bytes.len())]));
         }
-        let encoded = segment::encode_with(page_size, size, &records, self.compress)?;
+        let encoded = if stored {
+            segment::encode_stored(page_size, size, &records)?
+        } else {
+            segment::encode_with(page_size, size, &records, self.compress)?
+        };
         let checksum = hash(&encoded);
         let len = encoded.len();
         let t2 = millis(b);
@@ -450,6 +480,9 @@ impl Plan {
         self.stats.hash_ms = self.stats.hash_ms.saturating_add(t2.saturating_sub(t1));
         self.stats.write_ms = self.stats.write_ms.saturating_add(t3.saturating_sub(t2));
         self.stats.bytes = self.stats.bytes.saturating_add(len as u64);
+        if self.compress && !stored {
+            self.stats.packed += numbers.len() as u64;
+        }
         reserve(&mut self.chunks, 1)?;
         self.chunks.push(Chunk {
             len,

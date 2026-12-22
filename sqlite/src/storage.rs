@@ -136,6 +136,22 @@ pub trait Storage {
         let _ = (file, offset, page_size, stored);
         Ok(false)
     }
+    /// Leest de pagina van `page_size` bytes op `offset` zoals zij opgeslagen
+    /// is, zonder haar uit te pakken: hoeveel bytes van `dst` (een pagina
+    /// groot) haar dragen. Nul is een nulpagina, `page_size` een rauwe, ertussen
+    /// een blok van [`crate::lz`]. `None`: dat kan hier niet; de aanroeper neemt
+    /// [`Storage::read`]. Alleen snelheid; standaard nee, en een omhulsel geeft
+    /// de vraag door, als bij [`Storage::write_stored`].
+    fn read_stored(
+        &mut self,
+        file: FileId,
+        offset: u64,
+        page_size: u32,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>> {
+        let _ = (file, offset, page_size, dst);
+        Ok(None)
+    }
     /// Wijzigt de grootte; nieuw zichtbare bytes zijn nul.
     fn truncate(&mut self, file: FileId, size: u64) -> Result;
     /// Voltooit de opslagbarrière; een fout wordt SQLite's commitfout.
