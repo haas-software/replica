@@ -58,7 +58,7 @@ use crate::{
     marker::{LocalMarker, Marker},
     object::{Store, StoreError},
     prepare::{self, Reason},
-    replication::{self, Batch, Intent},
+    replication::{self, Intent},
     string,
     time::Time,
     tracking::{Tracked, Tracking, sqlite_error},
@@ -835,7 +835,7 @@ impl Replica {
     ///   en de volgende [`Replica::capture`] geeft haar terug, ongewijzigd.
     ///   De fout is die van deze beurt.
     /// - Een lokale fout (de spool weg of beschadigd; dat kan alleen vóór het
-    ///   manifest de deur uit ging, zie [`Intent::abandon`]): de intentie
+    ///   manifest de deur uit ging): de intentie
     ///   vervalt, de pagina's blijven dirty en de volgende capture maakt een
     ///   nieuw beeld.
     pub fn acknowledge<B: Storage>(
@@ -1067,13 +1067,9 @@ impl Replica {
                 return Err(e);
             }
         };
-        let batch = Batch::new(
-            capture,
-            &st.marker.value.generation,
-            st.marker.value.sequence,
-        )?;
-        let intent = batch.intend(
+        let intent = Intent::new(
             b,
+            capture,
             &self.config.namespace,
             &mut st.marker,
             now,
@@ -1150,10 +1146,7 @@ impl Replica {
         }
         self.held = None;
         if st.marker.value.uncertain != 0 {
-            // Een intentie die niet meer te versturen is (haar record of
-            // spool ging verloren): de sequence komt vrij. Landde haar
-            // manifest toch, dan wint ons volgende op dezelfde sequence: een
-            // later `at`, en na een herstart een hoger token.
+            // Een intentie die niet op schijf kwam: de sequence komt vrij.
             st.marker.value.uncertain = 0;
             st.marker.value.uncertain_lease = 0;
             st.marker.value.clean = false;

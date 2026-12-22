@@ -1,6 +1,6 @@
 //! Publicatie van één capture: één pad, de intentie duurzaam vóór de eerste PUT.
 //!
-//! 1. [`Batch::intend`] (lokaal, bij de capture): het manifest ligt vast
+//! 1. [`Intent::new`] (lokaal, bij de capture): het manifest ligt vast
 //!    (sleutel en bytes: de delen hebben hun sleutel, grootte en hash al), en
 //!    de marker staat duurzaam onzeker op zijn sequence.
 //! 2. [`Intent::send`] (alleen spool en store, op welke stack ook): de delen,
@@ -20,7 +20,6 @@
 use crate::{
     Error, Result,
     capture::Capture,
-    local::Name,
     manifest::Manifest,
     marker::{self, LocalMarker, Marker},
     object::{self, Store, StoreError},
@@ -32,12 +31,6 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 use replica_sqlite::Storage;
-/// Een capture blijft aan precies één generatie en voorganger gekoppeld.
-pub struct Batch {
-    capture: Capture,
-    generation: String,
-    previous_sequence: u64,
-}
 /// Prefix van een generatie: `prefix/domain/generations/id/`.
 pub fn generation_prefix(namespace: &str, generation: &str) -> Result<String> {
     if namespace.is_empty() || namespace.ends_with('/') || namespace.contains("..") {
@@ -70,60 +63,66 @@ pub fn renew<B: Storage>(b: &mut B, local: &mut LocalMarker, now: Time) -> Resul
     local.value = next;
     local.save(b)
 }
-impl Batch {
-    /// Hoeveel pagina's deze batch meeneemt.
-    pub fn page_count(&self) -> u64 {
-        self.capture.page_count()
-    }
-    /// Waar de tijd van de capture heen ging.
-    pub fn stats(&self) -> crate::capture::Stats {
-        self.capture.stats
-    }
-    /// Een batch om een gelezen beeld heen, gekoppeld aan zijn generatie en
-    /// voorganger.
-    pub fn new(capture: Capture, generation: &str, previous_sequence: u64) -> Result<Self> {
-        Ok(Self {
-            capture,
-            generation: string(generation)?,
-            previous_sequence,
-        })
-    }
-    /// De paginagrootte van het beeld, voor een marker die er nog geen heeft.
-    pub fn page_size(&self) -> u32 {
-        self.capture.page_size
-    }
-    fn check(&self, local: &LocalMarker) -> Result {
-        if local.value.generation != self.generation
-            || local.value.sequence != self.previous_sequence
-            || local.value.uncertain != 0
-        {
-            return Err(Error::State);
-        }
-        Ok(())
-    }
+/// De publicatie van één capture onderweg: het manifest ligt vast en de
+/// marker staat duurzaam onzeker op zijn sequence (zie de moduledocs).
+///
+/// # Invariants
+///
+/// `key` en `encoded` veranderen na [`Intent::new`] niet meer: elke poging
+/// stuurt dezelfde sleutel en dezelfde bytes.
+pub struct Intent {
+    /// Het beeld: de spool met de delen, aaneengesloten in de volgorde van het
+    /// manifest, en wat er van de tracking bevestigd wordt.
+    capture: Capture,
+    generation: String,
+    namespace: String,
+    prefix: String,
+    key: String,
+    manifest: Manifest,
+    /// De bytes van het manifest zoals ze de store in gaan.
+    encoded: Vec<u8>,
+    /// De bytes van de generatie met deze delen erbij.
+    bytes: u64,
+    /// Hoeveel delen de store in dit leven bevestigde.
+    sent: core::cell::Cell<usize>,
+}
+/// Een gelande publicatie ([`Intent::land`]): het manifest zoals het in de
+/// store staat.
+pub struct Published {
+    /// Een snapshot: het begin van een generatie.
+    pub snapshot: bool,
+    /// De prefix van de generatie.
+    pub prefix: String,
+    /// De sleutel van het manifest.
+    pub key: String,
+    /// Het manifest.
+    pub manifest: Manifest,
+}
+impl Intent {
     /// Stap 1, lokaal: de intentie van deze capture. Kiest een verse
     /// pogingprefix voor de delen, legt het manifest vast (sleutel en bytes),
     /// en zet de marker duurzaam onzeker op zijn sequence vóór er iets naar de
-    /// store gaat: een crash na serveracceptatie mag de sequence nooit
-    /// vrijgeven. `lease` is het fencing-token van de schrijver
+    /// store gaat: na een crash herkent regel 3 van het openen zo ons eigen
+    /// manifest. `lease` is het fencing-token van de schrijver
     /// (`writer::Right::token`), zie [`Manifest::lease`]; nul is onbekend.
-    pub fn intend<B: Storage>(
-        self,
+    pub fn new<B: Storage>(
         b: &mut B,
+        capture: Capture,
         namespace: &str,
         local: &mut LocalMarker,
         now: Time,
         lease: u64,
-    ) -> Result<Intent> {
-        self.check(local)?;
-        let prefix = generation_prefix(namespace, &self.generation)?;
+    ) -> Result<Self> {
+        let generation = string(&local.value.generation)?;
+        let prefix = generation_prefix(namespace, &generation)?;
         let attempt = marker::new_generation(b, now)?;
         let data_prefix = object::key(
             &object::key(&prefix, "data/")?,
             &object::key(&attempt, "/")?,
         )?;
-        let seq = self
-            .previous_sequence
+        let seq = local
+            .value
+            .sequence
             .checked_add(1)
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or(Error::Limit)?;
@@ -131,17 +130,17 @@ impl Batch {
             .max(local.value.at.next()?)
             .max(local.value.sealed_at.next()?);
         let manifest = Manifest {
-            min_size: self.capture.min_size,
+            min_size: capture.min_size,
             first: seq,
             sequence: seq,
             at,
             level: 0,
             start: Time::ZERO,
             end: Time::ZERO,
-            parts: self.capture.parts(&data_prefix)?,
+            parts: capture.parts(&data_prefix)?,
             lease,
         };
-        let key = if self.capture.snapshot {
+        let key = if capture.snapshot {
             object::key(&prefix, "snapshot")?
         } else {
             raw_key(&prefix, seq, at)?
@@ -158,21 +157,16 @@ impl Batch {
             .checked_add(added)
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or(Error::Limit)?;
-        let intent = Intent {
+        let intent = Self {
             bytes,
-            spool: *self.capture.spool(),
-            snapshot: self.capture.snapshot,
-            size: self.capture.size,
-            page_size: self.capture.page_size,
-            generation: string(&self.generation)?,
+            generation,
             namespace: string(namespace)?,
             prefix,
             key,
             manifest,
             encoded,
             sent: core::cell::Cell::new(0),
-            tried: core::cell::Cell::new(false),
-            batch: self,
+            capture,
         };
         // Met het token: alleen een manifest met dit token is na een herstart
         // het onze.
@@ -182,50 +176,6 @@ impl Batch {
         local.save(b)?;
         Ok(intent)
     }
-}
-/// De publicatie van één capture onderweg: het manifest ligt vast en de
-/// marker staat duurzaam onzeker op zijn sequence (zie de moduledocs).
-///
-/// # Invariants
-///
-/// `key` en `encoded` veranderen na [`Batch::intend`] niet meer: elke poging
-/// stuurt dezelfde sleutel en dezelfde bytes.
-pub struct Intent {
-    /// De spool met de delen, aaneengesloten in de volgorde van het manifest.
-    spool: Name,
-    snapshot: bool,
-    /// Databasegrootte en paginamaat van het beeld.
-    size: u64,
-    page_size: u32,
-    generation: String,
-    namespace: String,
-    prefix: String,
-    key: String,
-    manifest: Manifest,
-    /// De bytes van het manifest zoals ze de store in gaan.
-    encoded: Vec<u8>,
-    /// De bytes van de generatie met deze delen erbij.
-    bytes: u64,
-    /// Hoeveel delen de store in dit leven bevestigde.
-    sent: core::cell::Cell<usize>,
-    /// Het manifest is (misschien) de deur uit: vanaf nu kan het landen.
-    tried: core::cell::Cell<bool>,
-    /// Het beeld zelf, voor de bevestiging van de tracking.
-    batch: Batch,
-}
-/// Een gelande publicatie ([`Intent::land`]): het manifest zoals het in de
-/// store staat.
-pub struct Published {
-    /// Een snapshot: het begin van een generatie.
-    pub snapshot: bool,
-    /// De prefix van de generatie.
-    pub prefix: String,
-    /// De sleutel van het manifest.
-    pub key: String,
-    /// Het manifest.
-    pub manifest: Manifest,
-}
-impl Intent {
     /// De sequence die dit manifest publiceert.
     pub fn sequence(&self) -> u64 {
         self.manifest.sequence
@@ -236,15 +186,15 @@ impl Intent {
     }
     /// Publiceert dit een volledig snapshot?
     pub fn is_snapshot(&self) -> bool {
-        self.snapshot
+        self.capture.snapshot
     }
     /// Hoeveel pagina's het beeld meeneemt.
     pub fn page_count(&self) -> u64 {
-        self.batch.page_count()
+        self.capture.page_count()
     }
     /// Waar de tijd van de capture heen ging.
     pub fn stats(&self) -> crate::capture::Stats {
-        self.batch.stats()
+        self.capture.stats
     }
     /// Stap 2: de delen, dan het manifest, bij een snapshot `current`. Raakt
     /// alleen de spool en de store, nooit SQLite, marker of tracking, dus dit
@@ -259,15 +209,14 @@ impl Intent {
         crate::capture::send_parts(
             b,
             store,
-            &self.spool,
+            self.capture.spool(),
             &self.manifest.parts,
             &self.sent,
             &mut check,
         )?;
         check(b)?;
-        self.tried.set(true);
         put_manifest(store, &self.key, &self.encoded)?;
-        if self.snapshot {
+        if self.capture.snapshot {
             check(b)?;
             let current = object::key(&self.namespace, "/current")?;
             store.put(&current, self.generation.as_bytes())?;
@@ -293,8 +242,8 @@ impl Intent {
         }
         local.value.sequence = seq;
         local.value.at = self.manifest.at;
-        local.value.size = self.size;
-        local.value.page_size = self.page_size;
+        local.value.size = self.capture.size;
+        local.value.page_size = self.capture.page_size;
         local.value.bytes = self.bytes;
         local.value.complete = true;
         local.value.uncertain = 0;
@@ -303,7 +252,7 @@ impl Intent {
         local.value.previous.clear();
         local.value.clean = false;
         local.save(b)?;
-        let capture = &self.batch.capture;
+        let capture = &self.capture;
         tracking.source_counter = Some(capture.counter);
         if capture.witness.is_some() {
             tracking.witness = capture.witness;
@@ -311,7 +260,7 @@ impl Intent {
         local.value.clean = tracking.acknowledge_capture(b, &self.generation, seq, capture)?;
         local.save(b)?;
         Ok(Published {
-            snapshot: self.snapshot,
+            snapshot: self.capture.snapshot,
             prefix: self.prefix,
             key: self.key,
             manifest: self.manifest,
@@ -321,14 +270,9 @@ impl Intent {
     /// de spool is weg of beschadigd): de sequence komt vrij en de pagina's
     /// blijven dirty voor de volgende capture.
     ///
-    /// Dat mag alleen als er daarna nooit een tweede manifest met hetzelfde
-    /// token op deze sequence kan landen: het manifest ging nog niet de deur
-    /// uit. Anders [`Error::State`]; dat pad bestaat niet, want een manifest gaat pas uit
-    /// als alle delen er staan, en daarna leest niets de spool nog.
+    /// Het manifest ging nog niet de deur uit: dat gaat pas als alle delen er
+    /// staan, en daarna leest niets de spool nog.
     pub fn abandon<B: Storage>(self, b: &mut B, local: &mut LocalMarker) -> Result {
-        if self.tried.get() || local.value.uncertain != self.manifest.sequence {
-            return Err(Error::State);
-        }
         local.value.uncertain = 0;
         local.value.uncertain_lease = 0;
         local.value.clean = false;
