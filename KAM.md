@@ -134,8 +134,8 @@ on HopFS (kernel 3.3.1 or later). Test interruption at every local change.
   that start across a restart). The previous generation stays the
   restore point. The first snapshot and the renewal by age do not wait.
   Neither does the capture of a flush: a clean close publishes what it has.
-  Proven damage in the store (`Corrupt`, `Gap`) skips the wait once; a
-  repeat inside the wait does wait. A held snapshot is not a synced turn.
+  Proven damage in the store (`Corrupt`, `Gap`) waits too (22 Dec 2026,
+  Derek). A held snapshot is not a synced turn.
 - At rest `Replica::acknowledge` advances the marker. Pages rewritten
   since capture stay dirty.
 - For duplicate raw sequences choose the highest lease token, then the
@@ -275,7 +275,7 @@ This loss is accepted. Combining writes from separate histories is forbidden.
 | Maintenance backoff | 1 min doubling, at most 15 min, per database | a step that keeps failing costs four rounds an hour. 15 min is the finest window |
 | Audit | every hour, and 2 min after the first of a life: `current`, the snapshot, the tip (3 GETs) | bounds how long a store that fell back goes unnoticed under a running owner. A late PUT of the previous writer has landed after 2 min |
 | Generation cleanup | starts once a day per database, then every round until done, inside the round budget; a transport error costs one round (backoff), any other failure a day. About 23 calls for an expired generation of 22 objects. At most 64 snapshot checks a day, continuing after the last proven one | generations live 28 d. 17,861 generations (easybase, 13 Dec 2026) are about 410,000 calls, 53 h of rounds: one 5xx must not stop that for a day |
-| New generation after an invalidation | at the earliest 15 min after the start of the one it replaces (`owner::SNAPSHOT_S`, `Config::snapshot_wait` 0 to 86,400 s). Not for a flush; proven damage once | a fault that invalidates every publication wrote a full snapshot every half minute: over 2,500 generations a day on 10 to 12 Dec 2026. Now at most 96. A clean stop inside the wait would lose what 4.0.2 published |
+| New generation after an invalidation | at the earliest 15 min after the start of the one it replaces (`owner::SNAPSHOT_S`, `Config::snapshot_wait` 0 to 86,400 s). Not for a flush | a fault that invalidates every publication wrote a full snapshot every half minute: over 2,500 generations a day on 10 to 12 Dec 2026. Now at most 96. A clean stop inside the wait would lose what 4.0.2 published |
 | Manifests in memory | at most 4,096 per database (`maintenance::KNOWN`) | 68 h of publications. Above it the owner forgets and lists again |
 | Data calls per hour, per database | steady (a publication every 60 s): at most 400. Idle: at most 3 (16 in the first hour of a life). Store failing every call: at most 150. Draining a backlog: at most 7,680 | steady is 5 per publication of one part (part and manifest PUT, one GET to merge, two DELETEs) plus the windows: 321 measured. At 15 s it was 1,277, against 6,478 in v4.0.2. Idle is the audit: 240 in v4.0.2. Failing is 2 calls per attempt every 60 s: 15 measured in 10 min. A maintenance step that keeps failing: 201 an hour and flat; v4.0.2 went from 12,658 to 42,058 in the third hour. A backlog is 128 a minute. `core/tests/group.rs` and `core/tests/maintenance.rs` count them |
 | Lease calls per hour, per domain | 72, also against a dead store (about 8 more per outage) | one renewal per interval on the lease lane |

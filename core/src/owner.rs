@@ -203,10 +203,6 @@ pub struct Replica {
     /// Een verse snapshot wacht ([`SNAPSHOT_S`]): de seconden die de host
     /// nog te horen krijgt, nul als hij ze al hoorde.
     held: Option<i64>,
-    /// De laatste invalidatie was bewezen schade in de store: die wacht één
-    /// keer niet. `skipped`: wanneer dat het laatst gebruikt is.
-    repair: bool,
-    skipped: Option<Time>,
     /// Deze capture is die van een flush: zij wacht niet.
     closing: bool,
     /// Waar de opruiming van de generaties van deze database is, tussen twee
@@ -612,8 +608,6 @@ impl Replica {
             maintenance_at: None,
             failures: 0,
             held: None,
-            repair: false,
-            skipped: None,
             closing: false,
             sweep: Sweep::default(),
             known: None,
@@ -975,7 +969,6 @@ impl Replica {
     /// zolang de tip van de store die nog is, blijft de lokale database bij
     /// een volgend openen de waarheid.
     fn invalidate<B: Storage>(&mut self, st: &mut State, b: &mut B, damaged: bool) -> Result {
-        self.repair = damaged;
         let mut local = LocalMarker::new(self.config.path, st.marker.value.restart()?)?;
         // Eerst duurzaam besluiten; pas dan de onbetrouwbare trackingstaat loslaten.
         let tracking = Tracking::new(self.config.path, self.config.pages)?;
@@ -1091,18 +1084,9 @@ impl Replica {
         let age = now.seconds().saturating_sub(replaced.seconds());
         let fresh = m.generation.is_empty() && replaced != Time::ZERO && !self.closing;
         if fresh && (0..wait).contains(&age) {
-            // Bewezen schade in de store wacht één keer niet: tot de nieuwe
-            // snapshot staat, is er geen heel herstelpunt. Een herhaling
-            // binnen de wachttijd wacht wel.
-            let since = self.skipped.map(|at| now.seconds() - at.seconds());
-            let free = self.repair && since.is_none_or(|since| since >= wait);
-            self.repair = false;
-            if !free {
-                // Nul: de host hoorde het al.
-                self.held = Some(if self.held == Some(0) { 0 } else { wait - age });
-                return Ok(None);
-            }
-            self.skipped = Some(now);
+            // Nul: de host hoorde het al.
+            self.held = Some(if self.held == Some(0) { 0 } else { wait - age });
+            return Ok(None);
         }
         self.held = None;
         if st.marker.value.uncertain != 0 {

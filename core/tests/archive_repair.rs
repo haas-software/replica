@@ -353,11 +353,10 @@ fn a_held_snapshot_is_not_a_synced_turn_and_a_flush_does_not_wait() {
     );
     assert_eq!(refused.err(), Some(Error::State));
 }
-/// Bewezen schade in de store wacht één keer niet (zonder nieuwe snapshot is
-/// er geen heel herstelpunt); een herhaling binnen de wachttijd wacht wel,
-/// gerekend vanaf het begin van de generatie die zij vervangt.
+/// Ook na bewezen schade in de store wacht de nieuwe snapshot, gerekend vanaf
+/// het begin van de generatie die zij vervangt.
 #[test]
-fn proven_damage_skips_the_wait_once() {
+fn proven_damage_waits_like_any_invalidation() {
     let mut fs = Fs::default();
     let mut store = Bucket::default();
     let mut r = Replica::prepare(
@@ -375,36 +374,20 @@ fn proven_damage_skips_the_wait_once() {
     write(&mut r, &mut fs, 0, &header);
     support::sync(&mut r, &mut fs, &mut store, at(1)).unwrap();
     let first = r.try_marker().unwrap().generation.clone();
-    let damage = |store: &mut Bucket, generation: &str| {
-        let prefix = replication::generation_prefix(NS, generation).unwrap();
-        store
-            .data
-            .insert(format!("{prefix}snapshot"), b"broken".to_vec());
-    };
+    let prefix = replication::generation_prefix(NS, &first).unwrap();
     // The audit two minutes into this life finds the snapshot broken.
-    damage(&mut store, &first);
+    store
+        .data
+        .insert(format!("{prefix}snapshot"), b"broken".to_vec());
     assert_eq!(
         support::sync(&mut r, &mut fs, &mut store, at(130)).err(),
         Some(Error::Corrupt)
     );
-    support::sync(&mut r, &mut fs, &mut store, at(131)).unwrap();
-    let second = r.try_marker().unwrap().generation.clone();
-    assert!(
-        second != first && r.try_marker().unwrap().complete,
-        "at once"
-    );
-    // The new generation breaks too, two minutes later (the round after a
-    // failed one waits that long): this one waits, until a quarter after
-    // the start of the second.
-    damage(&mut store, &second);
-    assert_eq!(
-        support::sync(&mut r, &mut fs, &mut store, at(260)).err(),
-        Some(Error::Corrupt)
-    );
-    for t in [261, 600, 1000] {
+    for t in [131, 600, 899] {
         support::sync(&mut r, &mut fs, &mut store, at(t)).unwrap();
         assert!(r.try_marker().unwrap().generation.is_empty(), "held at {t}");
     }
-    support::sync(&mut r, &mut fs, &mut store, at(131 + 900)).unwrap();
-    assert!(r.try_marker().unwrap().complete);
+    support::sync(&mut r, &mut fs, &mut store, at(900)).unwrap();
+    let second = r.try_marker().unwrap();
+    assert!(second.complete && second.generation != first);
 }
