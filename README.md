@@ -12,7 +12,7 @@ The vendored SQLite sources are public domain.
 
 ## Status
 
-**Version 4.1.1** backs up a local SQLite database to S3. The local file
+**Version 4.2.0** backs up a local SQLite database to S3. The local file
 is primary. A takeover may lose recent writes. Replica guarantees **one
 active writer** and **a complete restore point from a single history**,
 even when a request lands after the writer has lost its lease.
