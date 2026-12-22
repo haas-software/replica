@@ -93,10 +93,6 @@ impl<'a, B: Storage> File<'a, B> {
         }
         Ok(())
     }
-    /// Geeft de eigenaar ruimte ([`Storage::cooperate`]), tussen lang rekenwerk.
-    pub fn cooperate(&mut self) -> Result {
-        Ok(self.storage.cooperate()?)
-    }
     /// Nieuw zichtbare bytes zijn nul; krimp verwijdert oude pagina's.
     pub fn truncate(&mut self, size: u64) -> Result {
         let id = self.id()?;

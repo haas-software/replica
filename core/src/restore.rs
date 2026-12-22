@@ -8,6 +8,12 @@
 //! staan, en een bestand dat er niet was, bestaat tot dan niet. Er is één
 //! weg, geen tweede voor "er stond toch niets".
 //!
+//! Een ronde telt pas als haar commit terugkwam: tot dan blijft het herstel
+//! staan waar het stond, en na een fout past de volgende call dezelfde ronde
+//! nog eens toe. Dat mag altijd, ook als een deel van haar writes (of alles)
+//! toch landde: elke pagina die zij raakt, schrijft zij opnieuw, in dezelfde
+//! volgorde, en van eerdere rondes raakt zij niets kwijt.
+//!
 //! De installatie is een rename onder de intentie (`.replica-restoring`):
 //! [`Storage::rename`] vervangt de bestemming in één stap door het
 //! scratchbestand, ook over een stroomuitval heen. Een herstel wordt lokaal
@@ -20,9 +26,10 @@ use crate::{
     Error, Result,
     coverage::Pages,
     local::{self, File, Name},
-    manifest::{Layout, Manifest},
+    manifest::{Layout, Manifest, Part},
     object::{self, Store},
     reserve,
+    segment::Segment,
     time::Time,
 };
 use alloc::vec::Vec;
@@ -96,9 +103,7 @@ impl Restore {
             .flat_map(|m| m.parts.iter())
             .try_fold(0_u64, |n, p| n.checked_add(p.size).ok_or(Error::Limit))?;
         let target = destination.suffix(SCRATCH)?;
-        let mut file = File::open(b, &target, true)?;
-        file.truncate(0)?;
-        file.close()?;
+        fresh(b, &target)?.close()?;
         Ok(Self {
             destination,
             target,
@@ -125,10 +130,11 @@ impl Restore {
         self.progress
     }
     /// Eén ronde: hoogstens `streams` delen tegelijk ophalen (binnen
-    /// [`Store::parallel`]) en hun pagina's op planvolgorde in het doel
-    /// schrijven. `false`: elk deel is toegepast; dan volgt
-    /// [`Restore::finish`]. Na een fout gaat dezelfde call verder bij het
-    /// eerste deel dat nog niet toegepast is.
+    /// [`Store::parallel`]), ze allemaal toetsen, en dan pas hun pagina's op
+    /// planvolgorde in het doel schrijven. `false`: elk deel is toegepast; dan
+    /// volgt [`Restore::finish`]. Na een fout, van de store of van de opslag,
+    /// telt geen enkel deel van deze ronde: dezelfde call doet haar opnieuw en
+    /// wat eerdere rondes toepasten, blijft.
     pub fn step<B: Storage, S: Store>(
         &mut self,
         b: &mut B,
@@ -139,6 +145,7 @@ impl Restore {
         let plan = layout.plan(self.at)?;
         let parallel = store.parallel();
         let width = streams.min(parallel.requests).max(1);
+        let mut parts: Vec<&Part> = Vec::new();
         let mut keys = Vec::new();
         let mut bytes = 0_u64;
         let (mut m, mut p) = self.next;
@@ -152,38 +159,73 @@ impl Restore {
                 break;
             }
             bytes = bytes.saturating_add(part.size);
+            reserve(&mut parts, 1)?;
             reserve(&mut keys, 1)?;
+            parts.push(part);
             keys.push((
                 part.key.as_str(),
                 usize::try_from(part.size).map_err(|_| Error::Limit)?,
             ));
             p += 1;
         }
-        if keys.is_empty() {
-            let mut file = File::open(b, &self.target, false)?;
-            self.enter(&mut file, &plan)?;
-            file.close()?;
-            return Ok(false);
+        let mut bodies = Vec::new();
+        if !keys.is_empty() {
+            let began = b.monotonic_millis()?;
+            let replies = store.get_all(&keys)?;
+            let waited = b.monotonic_millis()?.saturating_sub(began);
+            self.progress.waited_ms = self.progress.waited_ms.saturating_add(waited);
+            self.progress.rounds += 1;
+            if replies.len() != keys.len() {
+                return Err(Error::State);
+            }
+            reserve(&mut bodies, replies.len())?;
+            for (&(key, limit), reply) in keys.iter().zip(replies) {
+                bodies.push(object::settle(store, key, limit, reply)?);
+            }
         }
-        let began = b.monotonic_millis()?;
-        let replies = store.get_all(&keys)?;
-        let waited = b.monotonic_millis()?.saturating_sub(began);
-        self.progress.waited_ms = self.progress.waited_ms.saturating_add(waited);
-        self.progress.rounds += 1;
-        if replies.len() != keys.len() {
-            return Err(Error::State);
+        // Elk deel getoetst vóór de eerste write: een fout van de store valt
+        // nooit midden in een ronde.
+        let mut segments = Vec::new();
+        reserve(&mut segments, parts.len())?;
+        for (part, body) in parts.iter().zip(&bodies) {
+            // Twee hashes over het hele deel (4 MiB): de core tussendoor terug.
+            segments.push(part.read_with(body, &mut || Ok(b.cooperate()?))?);
         }
-        let mut file = File::open(b, &self.target, false)?;
+        let before = (self.next, self.result, self.progress);
+        if let Err(e) = self.write(b, &plan, &segments) {
+            (self.next, self.result, self.progress) = before;
+            return Err(e);
+        }
+        Ok(plan.get(self.next.0).is_some())
+    }
+    /// Schrijft de delen vanaf `next` in het doel, in één commit. Na een fout
+    /// zet [`Restore::step`] terug wat hier al vooruit ging.
+    fn write<B: Storage>(
+        &mut self,
+        b: &mut B,
+        plan: &[&Manifest],
+        segments: &[Segment<'_>],
+    ) -> Result {
+        // Nog niets toegepast: wat een mislukte eerste ronde achterliet, hoeft
+        // zelfs geen leesbaar bestand te zijn.
+        let mut file = if self.next == (0, 0) {
+            fresh(b, &self.target)?
+        } else {
+            File::open(b, &self.target, false)?
+        };
         self._map = file.keep();
-        self.enter(&mut file, &plan)?;
+        self.enter(&mut file, plan)?;
         let mut page = Vec::new();
-        for (&(key, limit), reply) in keys.iter().zip(replies) {
-            let bytes = object::settle(store, key, limit, reply)?;
-            self.apply(&mut file, &plan, &bytes, &mut page)?;
-            self.enter(&mut file, &plan)?;
+        for segment in segments {
+            self.apply(&mut file, plan, segment, &mut page)?;
+            self.enter(&mut file, plan)?;
         }
         file.close()?;
-        Ok(plan.get(self.next.0).is_some())
+        // Pas nu staan ze in het bestand.
+        for (number, _) in segments.iter().flat_map(Segment::pages) {
+            self.shipped.add(number)?;
+        }
+        Ok(())
     }
     /// Aan het begin van een manifest: krimp/groei mag oude baselinepagina's
     /// niet doen herleven. Voorbij een manifest zonder (verdere) delen: zijn
@@ -210,13 +252,11 @@ impl Restore {
         &mut self,
         file: &mut File<'_, B>,
         plan: &[&Manifest],
-        bytes: &[u8],
+        seg: &Segment<'_>,
         page: &mut Vec<u8>,
     ) -> Result {
         let m = plan.get(self.next.0).ok_or(Error::State)?;
         let part = m.parts.get(self.next.1).ok_or(Error::State)?;
-        // Twee hashes over het hele deel (4 MiB): de core tussendoor terug.
-        let seg = part.read_with(bytes, &mut || file.cooperate())?;
         let size = seg.page_size();
         if seg.database_size() / u64::from(size) > u64::from(self.page_limit) {
             return Err(Error::Limit);
@@ -236,7 +276,6 @@ impl Restore {
         for (number, stored) in seg.pages() {
             stored.read(page)?;
             file.write(u64::from(number - 1) * u64::from(size), page)?;
-            self.shipped.add(number)?;
         }
         file.truncate(seg.database_size())?;
         self.result.page_size = size;
@@ -269,6 +308,15 @@ impl Restore {
             result: self.result,
         })
     }
+}
+/// Een nieuw, leeg scratchbestand. Wat er onder die naam lag, gaat weg zonder
+/// het te openen: een stroomuitval midden in de eerste commit laat een bestand
+/// achter dat geen enkele `open` nog leest.
+fn fresh<'a, B: Storage>(b: &'a mut B, target: &Name) -> Result<File<'a, B>> {
+    if b.exists(target.cstr()?)? {
+        b.remove(target.cstr()?, true)?;
+    }
+    File::open(b, target, true)
 }
 /// Wat van een vorige kopie op `destination` niet naast de nieuwe pagina's
 /// mag liggen: de marker (een crash vindt dan een database zonder marker, nooit
