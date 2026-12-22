@@ -286,16 +286,10 @@ impl<'h, D: Storage, S: Bucket> Group<'h, D, S> {
         let slot: Slot<Landed> = Rc::new(RefCell::new(None));
         let back = slot.clone();
         let domain = self.config.domain.clone();
-        let (key, ttl) = (self.config.lease_key(), self.config.ttl_ms);
         self.offload.push(Job::of(move |side: &mut dyn LaneSide| {
             let mut out = Err(Error::State);
             let opened = side.files(&domain, &mut |b, s| {
-                // Vóór het weggooien bevestigt het onderhoud de lease in de store.
-                out = round.run(
-                    &mut DynStorage(b),
-                    &mut DynStore(s),
-                    |s: &mut DynStore<'_>| s.0.read_lease(&key, ttl),
-                );
+                out = round.run(&mut DynStorage(b), &mut DynStore(s));
             });
             if opened.is_err() {
                 out = Err(Error::Object(StoreError::Transport));

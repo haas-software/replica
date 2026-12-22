@@ -9,7 +9,7 @@ use replica_core::{
     object::{self, Store},
     time::Time,
 };
-use support::{Bucket, Fs, Open};
+use support::{Bucket, Fs};
 const MAN: &[u8] = include_bytes!("fixtures/manifest.json");
 const PREFIX: &str = "replica/test/gen/";
 fn manifest(lease: u64, seconds: i64) -> Manifest {
@@ -83,7 +83,12 @@ fn current_set_late_by_an_older_writer_is_put_back() {
         };
         Known::new(KEEP)
             .unwrap()
-            .round(&mut Fs::default(), bucket, &task, &mut Open(token))
+            .round(
+                &mut Fs::default(),
+                bucket,
+                &task,
+                &support::writer_with(token),
+            )
             .map(|_| ())
     };
     // Zelfde of lager token: niet bewezen, niets aangeraakt.

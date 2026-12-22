@@ -13,8 +13,8 @@ use core::{
     time::Duration,
 };
 use replica_core::{
-    lanes::{Job, Lane, LaneSide, LaneStore, Offload},
-    object::StoreError,
+    lanes::{Job, Lane, LaneSide, Offload},
+    object::{Store, StoreError},
     time::Time,
     writer::{Backend, Lease, LeaseState, MemBackend, Phase, Right, Role, claim, discovery},
 };
@@ -39,7 +39,7 @@ impl LaneSide for Side<'_> {
     fn files(
         &mut self,
         domain: &str,
-        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
+        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn Store),
     ) -> replica_core::Result {
         if domain == "stuck" {
             let _ = self.sus.wait(poll_fn(|cx| {
@@ -185,7 +185,7 @@ impl LaneSide for LeaseSide<'_> {
     fn files(
         &mut self,
         domain: &str,
-        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
+        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn Store),
     ) -> replica_core::Result {
         panic!("the lease task never touches files ({domain})");
     }
@@ -807,7 +807,7 @@ impl LaneSide for Gated<'_> {
     fn files(
         &mut self,
         domain: &str,
-        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
+        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn Store),
     ) -> replica_core::Result {
         let rig = self.rig;
         if domain.starts_with("fail") {
@@ -842,7 +842,7 @@ impl LaneSide for Stores<'_> {
     fn files(
         &mut self,
         domain: &str,
-        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
+        _f: &mut dyn FnMut(&mut dyn Storage, &mut dyn Store),
     ) -> replica_core::Result {
         panic!("the lease task never touches files ({domain})");
     }

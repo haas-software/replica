@@ -113,8 +113,7 @@ fn measured(policy: Policy, pages: usize) -> Costs {
             let Some(mut job) = r.maintenance_begin(&mut node.dir(), at(now)).unwrap() else {
                 return;
             };
-            let lease = support::lease_of(r);
-            let ran = job.run(&mut node.dir(), store, lease);
+            let ran = job.run(&mut node.dir(), store);
             let ran = r.maintenance_finish(&mut node.dir(), job, ran).unwrap();
             done = (ran.maintenance.merged, ran.maintenance.pruned);
         });

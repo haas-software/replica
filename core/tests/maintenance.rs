@@ -10,7 +10,7 @@ use replica_core::{
     object, replication, restore, segment,
     time::Time,
 };
-use support::{Bucket, Fs, Open};
+use support::{Bucket, Fs};
 const NS: &str = "replica/test";
 const GEN: &str = "20260930T120000Z-abcdef";
 fn at(n: i64) -> Time {
@@ -154,12 +154,12 @@ fn kept(schedule: &Schedule, sequence: u64, now: Time, retention: u64) -> Task<'
 /// De ronde langs de generaties van een eigenaar die verder niets te doen
 /// heeft: zijn generatie `keep` is alleen haar snapshot. Geeft het aantal
 /// verwijderde objecten.
-fn generations<F: maintenance::Fence<Fs, Bucket>>(
+fn generations(
     bucket: &mut Bucket,
     keep: &str,
     now: Time,
     retention: u64,
-    fence: &mut F,
+    right: &replica_core::writer::Right,
 ) -> Result<usize, Error> {
     if keep == GEN {
         manifest(bucket, 1, at(0), 512, &[(1, &[1; 512])]);
@@ -170,7 +170,7 @@ fn generations<F: maintenance::Fence<Fs, Bucket>>(
             &mut Fs::default(),
             bucket,
             &kept(&schedule, 1, now, retention),
-            fence,
+            right,
         )
         .map(|(_, expired)| expired)
 }
@@ -214,7 +214,7 @@ fn multilevel_retention_and_every_failed_delete_preserve_restore() {
                 &mut fs,
                 &mut bucket,
                 &task(&schedule, 5, at(600)),
-                &mut Open(0),
+                &support::writer(),
             );
             if fail == 0 {
                 assert_eq!(
@@ -238,7 +238,7 @@ fn multilevel_retention_and_every_failed_delete_preserve_restore() {
                     &mut fs,
                     &mut bucket,
                     &task(&schedule, 5, at(600)),
-                    &mut Open(0),
+                    &support::writer(),
                 )
                 .unwrap();
             assert_restore(&mut bucket);
@@ -265,7 +265,7 @@ fn multilevel_retention_and_every_failed_delete_preserve_restore() {
                         &mut fs,
                         &mut bucket,
                         &task(&schedule, 5, at(660)),
-                        &mut Open(0)
+                        &support::writer()
                     )
                     .unwrap(),
                 (Report::default(), 0)
@@ -331,7 +331,7 @@ fn drains(n: u64, lives: usize, check: usize) -> (usize, usize) {
                 &mut fs,
                 &mut bucket,
                 &task(&schedule, sequence, now),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap_or_else(|e| panic!("round {rounds}: {e:?} at {}", known.stage()));
         assert!(bucket.calls - before <= ROUND_CALLS, "round {rounds}");
@@ -395,14 +395,14 @@ fn generation_gc_never_deletes_dependencies_after_failed_metadata_delete() {
         let keep = old_objects(&mut bucket, GEN, true);
         let old = old_objects(&mut bucket, "20260801T000000Z-old", true);
         bucket.fail_delete = Some(fail);
-        assert!(generations(&mut bucket, GEN, at(0), 86400, &mut Open(0)).is_err());
+        assert!(generations(&mut bucket, GEN, at(0), 86400, &support::writer()).is_err());
         assert!(keep.iter().all(|k| bucket.data.contains_key(k)));
         for key in old.iter().skip(fail - 1) {
             assert!(bucket.data.contains_key(key));
         }
         assert_eq!(bucket.deleted, old[..fail]);
         bucket.fail_delete = None;
-        generations(&mut bucket, GEN, at(0), 86400, &mut Open(0)).unwrap();
+        generations(&mut bucket, GEN, at(0), 86400, &support::writer()).unwrap();
         assert!(old.iter().all(|k| !bucket.data.contains_key(k)));
     }
 }
@@ -424,7 +424,7 @@ fn gc_preserves_current_unknown_recent_and_complete_within_retention() {
     keep.push(unknown);
     let abandoned = old_objects(&mut bucket, "20260928T000000Z-abandoned", false);
     assert_eq!(
-        generations(&mut bucket, GEN, at(0), 30 * 86400, &mut Open(0)).unwrap(),
+        generations(&mut bucket, GEN, at(0), 30 * 86400, &support::writer()).unwrap(),
         2
     );
     assert!(abandoned.iter().all(|k| !bucket.data.contains_key(k)));
@@ -436,7 +436,7 @@ fn gc_preserves_current_unknown_recent_and_complete_within_retention() {
             "20260928T000000Z-complete",
             at(0),
             1,
-            &mut Open(0)
+            &support::writer()
         ),
         Err(Error::State)
     ));
@@ -468,7 +468,7 @@ fn interrupted_generation_batches_finish_metadata_before_deleting_data() {
             let mut failed = false;
             let mut done = false;
             for _ in 0..16 {
-                let result = generations(&mut bucket, GEN, at(0), 86400, &mut Open(0));
+                let result = generations(&mut bucket, GEN, at(0), 86400, &support::writer());
                 assert!(keep.iter().all(|key| bucket.data.contains_key(key)));
                 if bucket
                     .data
@@ -518,7 +518,7 @@ fn a_late_put_after_the_first_round_enters_no_window() {
             &mut fs,
             &mut bucket,
             &task(&schedule, 5, at(125)),
-            &mut Open(0),
+            &support::writer(),
         )
         .unwrap();
     assert_eq!(report.merged, 3);
@@ -531,7 +531,7 @@ fn a_late_put_after_the_first_round_enters_no_window() {
                 &mut fs,
                 &mut bucket,
                 &task(&schedule, 5, at(now)),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap();
     }
@@ -549,7 +549,7 @@ fn a_late_put_after_the_first_round_enters_no_window() {
             &mut fs,
             &mut bucket,
             &task(&schedule, 5, at(4360)),
-            &mut Open(0)
+            &support::writer()
         ),
         Err(Error::Gap)
     );
@@ -614,7 +614,7 @@ fn a_generation_listing_that_fails_holds_nothing_up() {
             &mut fs,
             &mut store,
             &task(&schedule, 5, at(600)),
-            &mut Open(0)
+            &support::writer()
         ),
         Err(Error::Object(object::StoreError::Limit))
     );
@@ -639,7 +639,7 @@ fn a_generation_listing_that_fails_holds_nothing_up() {
                 &mut fs,
                 &mut store,
                 &task(&schedule, 5, at(now)),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap();
     }
@@ -651,7 +651,7 @@ fn a_generation_listing_that_fails_holds_nothing_up() {
                 &mut fs,
                 &mut store,
                 &task(&schedule, 5, at(600 + 86_400)),
-                &mut Open(0)
+                &support::writer()
             )
             .is_err()
     );
@@ -675,7 +675,7 @@ fn a_late_put_during_a_backlog_enters_no_window() {
             &mut fs,
             &mut bucket,
             &task(&schedule, sequence, now),
-            &mut Open(0),
+            &support::writer(),
         )
         .unwrap();
     // The previous holder's PUT lands after the first listing.
@@ -696,7 +696,7 @@ fn a_late_put_during_a_backlog_enters_no_window() {
                 &mut fs,
                 &mut bucket,
                 &task(&schedule, sequence, now),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap_or_else(|e| panic!("round {rounds}: {e:?} at {}", known.failed()));
         rounds += 1;
@@ -794,7 +794,7 @@ fn a_sweep_that_fails_past_a_generation_is_retried_the_next_day() {
             &mut fs,
             &mut store,
             &task(&schedule, 5, at(600)),
-            &mut Open(0)
+            &support::writer()
         ),
         Err(Error::Object(object::StoreError::Limit))
     );
@@ -805,7 +805,12 @@ fn a_sweep_that_fails_past_a_generation_is_retried_the_next_day() {
     for minute in 1..=30 {
         let now = at(600 + 60 * minute);
         known
-            .round(&mut fs, &mut store, &task(&schedule, 5, now), &mut Open(0))
+            .round(
+                &mut fs,
+                &mut store,
+                &task(&schedule, 5, now),
+                &support::writer(),
+            )
             .unwrap_or_else(|e| panic!("minute {minute}: {e:?} at {}", known.failed()));
     }
     assert!(!known.wants(&schedule, at(600 + 86_000)).unwrap() || known.failed() == "maintain");
@@ -815,7 +820,7 @@ fn a_sweep_that_fails_past_a_generation_is_retried_the_next_day() {
                 &mut fs,
                 &mut store,
                 &task(&schedule, 5, at(600 + 86_400)),
-                &mut Open(0)
+                &support::writer()
             )
             .is_err()
     );
@@ -868,7 +873,7 @@ fn a_twin_that_outlives_its_winner_becomes_no_window() {
                 &mut fs,
                 &mut bucket,
                 &task(&schedule, 5, at(600)),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap();
         assert_restore(&mut bucket);
@@ -886,7 +891,7 @@ fn a_twin_that_outlives_its_winner_becomes_no_window() {
                     &mut fs,
                     &mut bucket,
                     &task(&schedule, 5, at(now)),
-                    &mut Open(0),
+                    &support::writer(),
                 )
                 .unwrap_or_else(|e| panic!("{text} at {now}: {e:?} {}", known.failed()));
             assert_eq!(windows(&bucket), before, "{text} at {now}");
@@ -914,7 +919,7 @@ fn an_unproven_current_holds_no_merge_or_prune_up() {
             &mut fs,
             &mut bucket,
             &task(&schedule, 5, at(600)),
-            &mut Open(9)
+            &support::writer_with(9)
         ),
         Err(Error::State)
     );
@@ -931,7 +936,7 @@ fn an_unproven_current_holds_no_merge_or_prune_up() {
             &mut fs,
             &mut bucket,
             &task(&schedule, 5, at(4200)),
-            &mut Open(9)
+            &support::writer_with(9)
         ),
         Err(Error::State)
     );
@@ -1006,7 +1011,7 @@ fn a_first_listing_that_is_retried_asks_no_more_keys() {
                 &mut fs,
                 &mut store,
                 &task(&schedule, 1501, now),
-                &mut Open(0)
+                &support::writer()
             ),
             Err(Error::Object(object::StoreError::Transport))
         );
@@ -1016,7 +1021,7 @@ fn a_first_listing_that_is_retried_asks_no_more_keys() {
             &mut fs,
             &mut store,
             &task(&schedule, 1501, now),
-            &mut Open(0),
+            &support::writer(),
         )
         .unwrap();
     assert_eq!(store.most, 1000, "a page of keys");
@@ -1041,7 +1046,7 @@ fn short_pages_are_never_taken_for_everything() {
                 &mut fs,
                 &mut bucket,
                 &task(&schedule, 301, now),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap_or_else(|e| panic!("round {round}: {e:?} at {}", known.failed()));
         assert_eq!(restored(&mut bucket), want, "round {round}");
@@ -1066,7 +1071,7 @@ fn a_window_never_replaces_one_with_other_sequences() {
             &mut fs,
             &mut bucket,
             &task(&schedule, 5, at(70)),
-            &mut Open(0),
+            &support::writer(),
         )
         .unwrap();
     let window = bucket
@@ -1094,7 +1099,7 @@ fn a_window_never_replaces_one_with_other_sequences() {
             segment_bytes: 65536,
         },
         &[&m],
-        0,
+        1,
         &mut |_| Ok(()),
     );
     assert_eq!(merged.err(), Some(Error::State));
@@ -1116,7 +1121,7 @@ fn the_tip_at_the_end_of_its_block_is_found() {
                 &mut fs,
                 &mut bucket,
                 &task(&schedule, 1999, now),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap_or_else(|e| panic!("{e:?} at {}", known.failed()));
     }
@@ -1137,7 +1142,7 @@ fn a_raw_commit_under_the_newest_window_is_no_input() {
                 &mut fs,
                 &mut bucket,
                 &task(&schedule, 5, at(now)),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap_or_else(|e| panic!("at {now}: {e:?}"));
         assert_restore(&mut bucket);
@@ -1213,7 +1218,7 @@ fn the_budget_counts_the_requests_a_store_really_sent() {
                 &mut fs,
                 &mut store,
                 &task(&schedule, 2501, now),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap();
         most = most.max(store.1 - before);
@@ -1270,7 +1275,12 @@ fn five_thousand_expired_generations_drain_round_after_round() {
     loop {
         let before = bucket.calls;
         let (_, expired) = known
-            .round(&mut fs, &mut bucket, &task(&schedule, 1, now), &mut Open(0))
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, 1, now),
+                &support::writer(),
+            )
             .unwrap_or_else(|e| panic!("round {rounds}: {e:?} at {}", known.failed()));
         assert!(bucket.calls - before <= ROUND_CALLS, "round {rounds}");
         removed += expired;
@@ -1300,7 +1310,12 @@ fn five_thousand_expired_generations_drain_round_after_round() {
     let before = bucket.calls;
     for _ in 0..60 {
         known
-            .round(&mut fs, &mut bucket, &task(&schedule, 1, now), &mut Open(0))
+            .round(
+                &mut fs,
+                &mut bucket,
+                &task(&schedule, 1, now),
+                &support::writer(),
+            )
             .unwrap();
         now = Time::unix(now.seconds() + 60, 0).unwrap();
     }
@@ -1318,25 +1333,10 @@ fn five_thousand_expired_generations_drain_round_after_round() {
             .unwrap()
     );
 }
-/// De lease in de store, elke keer dat een ronde hem bevestigt.
-struct Checks(usize, u64);
-impl replica_core::maintenance::Fence<Fs, Bucket> for Checks {
-    fn token(&self) -> u64 {
-        self.1
-    }
-    fn write(&mut self, _: &mut Fs) -> replica_core::Result {
-        Ok(())
-    }
-    fn deletes(&mut self, _: &mut Fs, _: &mut Bucket) -> replica_core::Result {
-        self.0 += 1;
-        Ok(())
-    }
-}
-/// Een compactie kan lang duren: wat de ronde daarna weggooit, krijgt een
-/// nieuwe controle van de lease in de store, ook als de ronde hem vóór de
-/// compactie al bevestigde (hier: om `current` terug te zetten).
+/// `current` wijst naar de generatie van een schrijver met een lager token:
+/// de controle zet hem terug, en de ronde gaat door met haar werk.
 #[test]
-fn the_lease_is_confirmed_again_after_a_merge() {
+fn a_current_that_an_older_writer_moved_is_put_back() {
     let schedule = schedule();
     let (mut fs, mut bucket) = fixture();
     // An older writer (token 1) moved current to its own generation.
@@ -1366,19 +1366,17 @@ fn the_lease_is_confirmed_again_after_a_merge() {
     bucket
         .data
         .insert(format!("{NS}/current"), zombie.as_bytes().to_vec());
-    let mut fence = Checks(0, 2);
     let (report, _) = Known::new(GEN)
         .unwrap()
         .round(
             &mut fs,
             &mut bucket,
             &task(&schedule, 5, at(600)),
-            &mut fence,
+            &support::writer_with(2),
         )
         .unwrap();
     assert_eq!((report.merged, report.pruned), (3, 6));
     assert_eq!(bucket.data[&format!("{NS}/current")], GEN.as_bytes());
-    assert_eq!(fence.0, 2, "before current, and again after the merges");
 }
 /// Een store die zich bij de generaties vreemd gedraagt.
 enum Mode {
@@ -1477,7 +1475,7 @@ fn a_transport_error_does_not_stop_the_sweep_for_a_day() {
             &mut fs,
             &mut store,
             &task(&schedule, 1, at(600)),
-            &mut Open(0)
+            &support::writer()
         ),
         Err(Error::Object(object::StoreError::Transport))
     );
@@ -1491,7 +1489,7 @@ fn a_transport_error_does_not_stop_the_sweep_for_a_day() {
             &mut fs,
             &mut store,
             &task(&schedule, 1, at(660)),
-            &mut Open(0),
+            &support::writer(),
         )
         .unwrap();
     assert!(!store.0.data.keys().any(|k| k.contains("-old/")));
@@ -1516,7 +1514,7 @@ fn a_generation_listing_that_does_not_advance_is_an_error() {
             &mut fs,
             &mut store,
             &task(&schedule, 1, at(600)),
-            &mut Open(0)
+            &support::writer()
         ),
         Err(Error::Object(object::StoreError::Transport))
     );
@@ -1547,7 +1545,7 @@ fn a_generation_listing_that_does_not_advance_is_an_error() {
             &mut fs,
             &mut store,
             &task(&schedule, 1, at(600 + 60 * minute)),
-            &mut Open(0),
+            &support::writer(),
         );
         if out.is_err() {
             break;
@@ -1590,7 +1588,7 @@ fn the_snapshot_check_moves_on_day_after_day() {
                     &mut fs,
                     &mut bucket,
                     &task(&schedule, 1, at(600 + 86_400 * day + 60 * minute)),
-                    &mut Open(0),
+                    &support::writer(),
                 )
                 .unwrap();
         }
@@ -1629,7 +1627,7 @@ fn an_orphan_larger_than_a_round_goes_entirely() {
                 &mut fs,
                 &mut bucket,
                 &task(&schedule, 1, at(600 + 60 * minute)),
-                &mut Open(0),
+                &support::writer(),
             )
             .unwrap();
     }

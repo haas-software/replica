@@ -9,7 +9,7 @@ use replica_core::{
     object, replication, restore, segment,
     time::Time,
 };
-use support::{Bucket, Fs, Open};
+use support::{Bucket, Fs};
 const NS: &str = "replica/test";
 const GENERATION: &str = "20260930T123456Z-abcdef";
 fn at(n: i64) -> Time {
@@ -256,22 +256,6 @@ fn gap_or_unpublished_replacement_never_removes_raw_history() {
     assert!(store.data.contains_key(&key2) && store.data.contains_key(&key3));
 }
 
-/// De lease in de store, elke keer dat een ronde hem bevestigt: zoveel
-/// DELETEs waren er toen.
-#[derive(Default)]
-struct DeleteSeries(Vec<usize>);
-impl replica_core::maintenance::Fence<Fs, Bucket> for DeleteSeries {
-    fn token(&self) -> u64 {
-        0
-    }
-    fn write(&mut self, _: &mut Fs) -> replica_core::Result {
-        Ok(())
-    }
-    fn deletes(&mut self, _: &mut Fs, store: &mut Bucket) -> replica_core::Result {
-        self.0.push(store.deleted.len());
-        Ok(())
-    }
-}
 /// Het minuutvenster van het schema waar de commits van [`fixture`] in vallen.
 fn minute() -> Window {
     Window {
@@ -367,16 +351,14 @@ fn pruning_accepts_large_old_and_replacement_manifests() {
             replacement_key.clone(),
             replacement.encode(&prefix).unwrap(),
         );
-        let mut series = DeleteSeries::default();
         let mut known = Known::new(GENERATION).unwrap();
         let mut rounds = 0;
         while known.wants(&schedule, at(600)).unwrap() {
-            let (calls, checks) = (store.calls, series.0.len());
+            let calls = store.calls;
             known
-                .round(&mut fs, &mut store, &task(&schedule), &mut series)
+                .round(&mut fs, &mut store, &task(&schedule), &support::writer())
                 .unwrap();
             assert!(store.calls - calls <= ROUND_CALLS, "round {rounds}");
-            assert!(series.0.len() - checks <= 1, "one lease check a round");
             assert_eq!(
                 restored(&mut store),
                 [&[9; 512][..], &[0; 512][..], &[7; 512][..]].concat()
@@ -387,11 +369,6 @@ fn pruning_accepts_large_old_and_replacement_manifests() {
         // Beide raw-commits en hun delen zijn weg, het venster staat er.
         assert_eq!(store.deleted.len(), old.parts.len() + 1 + 2);
         assert_eq!(rounds > 1, large_old);
-        assert!(
-            series.0.windows(2).all(|w| w[1] - w[0] < ROUND_CALLS),
-            "{:?}",
-            series.0
-        );
         assert!(!store.data.contains_key(&key));
         assert!(store.data.contains_key(&replacement_key));
     }
@@ -410,14 +387,14 @@ fn a_replacement_that_reads_back_differently_removes_nothing() {
     let mut early = task(&schedule);
     (early.now, early.sealed_at) = (at(50), at(50));
     let (report, _) = known
-        .round(&mut fs, &mut store, &early, &mut Open(0))
+        .round(&mut fs, &mut store, &early, &support::writer())
         .unwrap();
     assert_eq!((report.merged, report.pruned), (1, 0));
     let prefix = replication::generation_prefix(NS, GENERATION).unwrap();
     let window = compact::window_key(&prefix, 1, at(-16), at(44)).unwrap();
     let bytes = store.data.remove(&window).unwrap();
     assert_eq!(
-        known.round(&mut fs, &mut store, &task(&schedule), &mut Open(0)),
+        known.round(&mut fs, &mut store, &task(&schedule), &support::writer()),
         Err(replica_core::Error::Corrupt)
     );
     assert!(store.deleted.is_empty());
@@ -425,7 +402,7 @@ fn a_replacement_that_reads_back_differently_removes_nothing() {
     // Staat het er weer, dan gaat dezelfde eigenaar verder.
     store.data.insert(window, bytes);
     let (report, _) = known
-        .round(&mut fs, &mut store, &task(&schedule), &mut Open(0))
+        .round(&mut fs, &mut store, &task(&schedule), &support::writer())
         .unwrap();
     assert_eq!(report.pruned, 2);
 }
@@ -442,12 +419,12 @@ fn failed_delete_always_restores_through_confirmed_window() {
         let want = [vec![9; 512], vec![0; 512], vec![7; 512]].concat();
         assert!(
             known
-                .round(&mut fs, &mut store, &task(&schedule), &mut Open(0))
+                .round(&mut fs, &mut store, &task(&schedule), &support::writer())
                 .is_err()
         );
         assert_eq!(restored(&mut store), want);
         known
-            .round(&mut fs, &mut store, &task(&schedule), &mut Open(0))
+            .round(&mut fs, &mut store, &task(&schedule), &support::writer())
             .unwrap();
         assert_eq!(restored(&mut store), want);
         assert!(!store.data.contains_key(&key2) && !store.data.contains_key(&key3));

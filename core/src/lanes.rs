@@ -19,9 +19,8 @@
 //! (de lokale opslag en de store van die stack) met [`Job::run`]. Een toets
 //! gebruikt een `Offload` die de jobs bewaart en ze op commando draait.
 use crate::Result;
-use crate::group::Bucket;
 use crate::object::{Batch, Object, Parallel, Replies, Store, StoreError};
-use crate::writer::{Backend, LeaseState, discovery};
+use crate::writer::Backend;
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::ffi::CStr;
 use replica_sqlite::{FileId, Lock, OpenFlags, Storage};
@@ -64,26 +63,13 @@ pub trait Offload {
     /// `true`: de baan is leeg.
     fn settle(&self, ms: u64) -> bool;
 }
-/// De store van een baan: een [`Store`] die ook de lease kan lezen (het
-/// onderhoud bevestigt de lease vóór het weggooit). Elke [`Bucket`] is er een.
-pub trait LaneStore: Store {
-    /// Leest de lease op `key` in deze store.
-    fn read_lease(&mut self, key: &str, ttl_ms: u64) -> discovery::Result<(LeaseState, String)>;
-}
-impl<S: Bucket> LaneStore for S {
-    fn read_lease(&mut self, key: &str, ttl_ms: u64) -> discovery::Result<(LeaseState, String)> {
-        self.lease(key, ttl_ms)
-            .map_err(|_| discovery::Error::Unreachable)?
-            .read()
-    }
-}
 /// Wat een [`Job`] op zijn baan krijgt: de lokale opslag en de store van die stack.
 pub trait LaneSide {
     /// Roept `f` aan met een opslag op de lokale map van `domain` en de store.
     fn files(
         &mut self,
         domain: &str,
-        f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
+        f: &mut dyn FnMut(&mut dyn Storage, &mut dyn Store),
     ) -> Result;
     /// Roept `f` aan met de schrijverlease op `key` in de store.
     fn lease(
@@ -148,8 +134,8 @@ impl Storage for DynStorage<'_> {
         self.0.monotonic_millis()
     }
 }
-/// Een `dyn LaneStore` als een sized, voor de generieke stappen van deze crate.
-pub(crate) struct DynStore<'a>(pub(crate) &'a mut dyn LaneStore);
+/// Een `dyn Store` als een sized, voor de generieke stappen van deze crate.
+pub(crate) struct DynStore<'a>(pub(crate) &'a mut dyn Store);
 impl Store for DynStore<'_> {
     fn put(&mut self, key: &str, bytes: &[u8]) -> core::result::Result<(), StoreError> {
         self.0.put(key, bytes)

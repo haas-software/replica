@@ -14,24 +14,11 @@ use crate::{
     object::{self, Batch, Object, Parallel, Replies, Store, StoreError},
     replication, reserve, string,
     time::Time,
+    writer::Right,
 };
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 use replica_sqlite::Storage;
-/// De schrijver achter een ronde (compactie, uitdunnen, verlopen
-/// generaties): zijn fencing-token en wat hij vraagt vóór hij schrijft of
-/// weggooit. Een schrijver die halverwege zijn lease verliest, stopt op die
-/// plek ([`Error::LeaseLost`] in de eigenaar).
-pub trait Fence<B, S> {
-    /// Het token voor de manifesten van deze ronde ([`Manifest::lease`]).
-    fn token(&self) -> u64;
-    /// Vóór elke PUT en elke DELETE: mag deze schrijver nog, op de klok van `b`?
-    fn write(&mut self, b: &mut B) -> Result;
-    /// Vóór de eerste DELETE van een ronde: de lease in de store bevestigen,
-    /// een round-trip en geen klok (Neon doet dat met zijn generaties). Een
-    /// gelekt object is veilig, een te vroeg verwijderd niet.
-    fn deletes(&mut self, b: &mut B, store: &mut S) -> Result;
-}
 /// Eén niveau: gehele seconden, vensters oplopend en onderling deelbaar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Level {
@@ -165,10 +152,9 @@ pub struct Budget {
     pub segment_bytes: usize,
 }
 /// Hoogstens zoveel store-calls per onderhoudsronde van één database: elke
-/// LIST-pagina, GET, PUT en DELETE en de leasecontrole. Een kwartiervenster
+/// LIST-pagina, GET, PUT en DELETE. Een kwartiervenster
 /// van 60 raw-commits van elk één deel past erin (een publicatie per 15 s;
-/// bij de standaard van 60 s zijn het er 15); daarmee is het ook de grens
-/// van DELETEs per leasecontrole. Een venster dat alleen al
+/// bij de standaard van 60 s zijn het er 15). Een venster dat alleen al
 /// meer kost, loopt alleen in zijn ronde en de rondes erna betalen het terug
 /// ([`Known`] houdt die schuld bij): over de tijd blijft het dit getal per ronde.
 pub const ROUND_CALLS: usize = 128;
@@ -194,8 +180,8 @@ pub const AUDIT_SOON_SECONDS: i64 = 120;
 /// Tekens van de logregel van een mislukte ronde ([`Known::failed`]).
 const FAILURE_CHARS: usize = 480;
 /// De controle begint alleen met ruimte voor haar drie GETs, en voor de
-/// leasecontrole en de PUT als `current` terug moet.
-const AUDIT_CALLS: usize = 6;
+/// snapshot van een vreemde `current` en de PUT als hij terug moet.
+const AUDIT_CALLS: usize = 5;
 /// Wat de eigenaar een ronde meegeeft.
 pub struct Task<'a> {
     /// `prefix/domain` in de objectopslag.
@@ -219,8 +205,6 @@ struct Round<'a, S> {
     store: &'a mut S,
     used: usize,
     allowed: usize,
-    /// De lease is in de store bevestigd sinds de laatste compactie.
-    leased: bool,
     /// De call die het laatst mislukte, zijn sleutel of prefix, en wat de
     /// store erover zei.
     failed: (&'static str, String, Option<String>),
@@ -239,20 +223,6 @@ impl<S: Store> Round<'_, S> {
             self.failed.1.push_str(key);
         }
         self.failed.2 = self.store.detail();
-    }
-    /// Vóór een DELETE (of het terugzetten van `current`): de lease in de
-    /// store, één keer per ronde en opnieuw na een compactie (die kan lang
-    /// duren), en elke keer het schrijfrecht op de klok.
-    fn confirm<B, F: Fence<B, S>>(&mut self, b: &mut B, fence: &mut F) -> Result {
-        if !self.leased {
-            self.used += 1;
-            if let Err(e) = fence.deletes(b, self.store) {
-                self.fail("lease", "");
-                return Err(e);
-            }
-            self.leased = true;
-        }
-        fence.write(b)
     }
     /// Eén call op de store: telt de verzoeken die hij echt verstuurde
     /// ([`Store::requests`]: elke LIST-pagina, elke herkansing), of `guess`
@@ -735,13 +705,13 @@ impl Known {
     }
     /// Voegt de gesloten vensters samen, oudste eerst. `false`: het budget is
     /// op en de volgende ronde gaat verder.
-    fn merge<B: Storage, S: Store, F: Fence<B, S>>(
+    fn merge<B: Storage, S: Store>(
         &mut self,
         b: &mut B,
         round: &mut Round<'_, S>,
         prefix: &str,
         task: &Task<'_>,
-        fence: &mut F,
+        right: &Right,
         report: &mut Report,
     ) -> Result<bool> {
         if !self.untwin(round, prefix)? {
@@ -825,12 +795,9 @@ impl Known {
                     segment_bytes: task.budget.segment_bytes,
                 },
                 &inputs,
-                fence.token(),
-                &mut |b| fence.write(b),
+                right.token(),
+                &mut |b| right.check(b),
             );
-            // Een compactie kan lang duren: vóór de volgende DELETE de lease
-            // opnieuw in de store.
-            round.leased = false;
             let manifest = match merged {
                 // Er staat al een ander venster op deze sleutel: wat de
                 // eigenaar weet, klopt niet met de store. Niets overschreven;
@@ -909,13 +876,13 @@ impl Known {
     /// het budget pasten, blijft verborgen staan tot de volgende ronde. Wat
     /// geen venster dekt, vergeet de eigenaar: het blijft als afval in de
     /// store en kost geen ronde meer. `false`: het budget is op.
-    fn prune<B: Storage, S: Store, F: Fence<B, S>>(
+    fn prune<B: Storage, S: Store>(
         &mut self,
         b: &mut B,
         round: &mut Round<'_, S>,
         prefix: &str,
         task: &Task<'_>,
-        fence: &mut F,
+        right: &Right,
         report: &mut Report,
     ) -> Result<bool> {
         let newest = self.newest(1);
@@ -932,8 +899,8 @@ impl Known {
                 let raw = e.level == 0;
                 let mut walked = None;
                 loop {
-                    // Het oude manifest, de vervanger, de lease en de DELETE.
-                    if !round.fits(4) {
+                    // Het oude manifest, de vervanger en de DELETE.
+                    if !round.fits(3) {
                         return Ok(false);
                     }
                     self.load(round, prefix, i)?;
@@ -960,7 +927,7 @@ impl Known {
                         }
                     }
                 }
-                round.confirm(b, fence)?;
+                right.check(b)?;
                 let e = self.entries.get_mut(i).ok_or(Error::State)?;
                 round.delete(&e.key)?;
                 e.hidden = true;
@@ -973,9 +940,9 @@ impl Known {
                 let Some(part) = part.and_then(|m| m.parts.pop()) else {
                     break;
                 };
-                let gone = if round.fits(2) {
-                    round
-                        .confirm(b, fence)
+                let gone = if round.fits(1) {
+                    right
+                        .check(b)
                         .and_then(|()| Ok(round.delete(&part.key)?))
                         .map(|()| true)
                 } else {
@@ -1015,18 +982,18 @@ impl Known {
     /// manifest dat op de bevestigde sequence eindigt, staat er. Zo niet,
     /// dan [`Error::Corrupt`] of [`Error::Gap`] en neemt de eigenaar een
     /// verse snapshot. `false`: geen ruimte meer in deze ronde.
-    fn audit<B: Storage, S: Store, F: Fence<B, S>>(
+    fn audit<B: Storage, S: Store>(
         &mut self,
         b: &mut B,
         round: &mut Round<'_, S>,
         prefix: &str,
         task: &Task<'_>,
-        fence: &mut F,
+        right: &Right,
     ) -> Result<bool> {
         if !round.fits(AUDIT_CALLS) {
             return Ok(false);
         }
-        self.current(b, round, task.namespace, fence)?;
+        self.current(b, round, task.namespace, right)?;
         let snapshot = object::read_manifest(round, &object::key(prefix, "snapshot")?, prefix)?;
         if snapshot.level != 0 || snapshot.first != 1 || snapshot.sequence != 1 {
             return Err(Error::Corrupt);
@@ -1068,12 +1035,12 @@ impl Known {
     /// een oude schrijver hem nog, na de overname (zijn generatievernieuwing
     /// was onderweg), en deze ronde zet hem terug. Anders [`Error::State`]:
     /// geen bewijs, niets aangeraakt.
-    fn current<B: Storage, S: Store, F: Fence<B, S>>(
+    fn current<B: Storage, S: Store>(
         &self,
         b: &mut B,
         round: &mut Round<'_, S>,
         namespace: &str,
-        fence: &mut F,
+        right: &Right,
     ) -> Result {
         let keep = self.generation.as_str();
         let pointer = object::key(namespace, "/current")?;
@@ -1088,10 +1055,10 @@ impl Known {
                     object::read_manifest(round, &object::key(&prefix, "snapshot")?, &prefix)
                 })
                 .map_or(0, |m| m.lease);
-            if lease == 0 || lease >= fence.token() {
+            if lease == 0 || lease >= right.token() {
                 return Err(Error::State);
             }
-            round.confirm(b, fence)?;
+            right.check(b)?;
             round.put(&pointer, keep.as_bytes())?;
         }
         Ok(())
@@ -1133,14 +1100,15 @@ impl Known {
     /// staan en de volgende ronde gaat daar verder.
     ///
     /// De eigenaar heeft `sealed_at` duurzaam vastgelegd en publiceert pas
-    /// weer na deze ronde. [`Fence`] toetst vóór elke PUT en DELETE het
-    /// schrijfrecht en bevestigt vóór de eerste DELETE de lease in de store.
-    pub fn round<B: Storage, S: Store, F: Fence<B, S>>(
+    /// weer na deze ronde. Vlak vóór elke PUT en DELETE toetst zij `right`, op
+    /// de klok van `b`: een schrijver die halverwege zijn lease verliest, stopt
+    /// op die plek ([`Error::LeaseLost`]).
+    pub fn round<B: Storage, S: Store>(
         &mut self,
         b: &mut B,
         store: &mut S,
         task: &Task<'_>,
-        fence: &mut F,
+        right: &Right,
     ) -> Result<(Report, usize)> {
         // Elk verstreken venster eindigt op een hele seconde, uiterlijk `now`.
         if task.now.seconds() < 1_577_836_800 || task.sealed_at.seconds() < task.now.seconds() {
@@ -1151,10 +1119,9 @@ impl Known {
             store,
             used: 0,
             allowed: ROUND_CALLS.saturating_sub(self.debt),
-            leased: false,
             failed: ("", String::new(), None),
         };
-        let out = self.work(b, &mut round, &prefix, task, fence);
+        let out = self.work(b, &mut round, &prefix, task, right);
         self.debt = (self.debt + round.used).saturating_sub(ROUND_CALLS);
         self.failure.clear();
         match out {
@@ -1177,13 +1144,13 @@ impl Known {
         }
         out
     }
-    fn work<B: Storage, S: Store, F: Fence<B, S>>(
+    fn work<B: Storage, S: Store>(
         &mut self,
         b: &mut B,
         round: &mut Round<'_, S>,
         prefix: &str,
         task: &Task<'_>,
-        fence: &mut F,
+        right: &Right,
     ) -> Result<(Report, usize)> {
         let mut report = Report::default();
         if round.allowed == 0 {
@@ -1196,7 +1163,7 @@ impl Known {
         let mut unproven = false;
         if self.audit_due(task.now) {
             self.stage = "maintain-audit";
-            match self.audit(b, round, prefix, task, fence) {
+            match self.audit(b, round, prefix, task, right) {
                 Ok(true) => {}
                 Ok(false) => return Ok((report, 0)),
                 // Een `current` die naar een ander wijst zonder bewijs dat
@@ -1214,9 +1181,9 @@ impl Known {
         }
         self.stage = "maintain-merge";
         let mut expired = 0;
-        if self.merge(b, round, prefix, task, fence, &mut report)? {
+        if self.merge(b, round, prefix, task, right, &mut report)? {
             self.stage = "maintain-prune";
-            if !self.prune(b, round, prefix, task, fence, &mut report)? {
+            if !self.prune(b, round, prefix, task, right, &mut report)? {
                 // Het budget is op.
             } else if self.bound.is_some() {
                 // Wat de eigenaar kende, is klaar: de volgende raw-commits.
@@ -1226,7 +1193,7 @@ impl Known {
                 }
             } else if self.sweep_due(task.now) {
                 self.stage = "maintain-generations";
-                let swept = self.sweep(b, round, task, fence);
+                let swept = self.sweep(b, round, task, right);
                 // De store antwoordde even niet: de volgende ronde gaat
                 // verder waar deze was, op de gewone backoff. Elke andere
                 // fout is van vandaag: morgen opnieuw, van voren af aan,
@@ -1256,12 +1223,12 @@ impl Known {
     /// afgebroken poging en gaat ook weg. Die controle kost een call per
     /// generatie: hoogstens [`SWEEP_CHECKS`] per dag, de oudste eerst na de
     /// jongste die al een snapshot bleek te hebben.
-    fn sweep<B: Storage, S: Store, F: Fence<B, S>>(
+    fn sweep<B: Storage, S: Store>(
         &mut self,
         b: &mut B,
         round: &mut Round<'_, S>,
         task: &Task<'_>,
-        fence: &mut F,
+        right: &Right,
     ) -> Result<usize> {
         let (namespace, now, retention) = (task.namespace, task.now, task.retention);
         if now.seconds() < 1_577_836_800 || retention == 0 || retention > i64::MAX as u64 {
@@ -1269,8 +1236,8 @@ impl Known {
         }
         let prefix = object::key(namespace, "/generations/")?;
         let mut removed = 0;
-        // De pagina, een snapshotcontrole, de leasecontrole en één DELETE.
-        while round.fits(4) {
+        // De pagina, een snapshotcontrole en één DELETE.
+        while round.fits(3) {
             let (mut generations, more) =
                 round.directories_after(&prefix, &self.sweep.cursor, PAGE)?;
             // Leeg is pas leeg als de store dat zegt.
@@ -1313,7 +1280,7 @@ impl Known {
                         if self.sweep.checks >= SWEEP_CHECKS {
                             return self.swept(now, removed);
                         }
-                        if !round.fits(3) {
+                        if !round.fits(2) {
                             return Ok(removed);
                         }
                         let snapshot = object::key(&generation, "snapshot")?;
@@ -1343,20 +1310,20 @@ impl Known {
                     // the snapshot by its key, the rest in the order of the
                     // listing (`L…` before `data/`). Failed metadata deletion
                     // must never remove its dependencies.
-                    if !round.fits(3) {
+                    if !round.fits(2) {
                         return Ok(removed);
                     }
                     if complete {
-                        round.confirm(b, fence)?;
+                        right.check(b)?;
                         round.delete(&object::key(&generation, "snapshot")?)?;
                         removed += 1;
                     }
                     loop {
-                        // De listing, de leasecontrole en ten minste één DELETE.
-                        if !round.fits(3) {
+                        // De listing en ten minste één DELETE.
+                        if !round.fits(2) {
                             return Ok(removed);
                         }
-                        let room = (round.left() - 2).min(PAGE);
+                        let room = (round.left() - 1).min(PAGE);
                         let batch = round.list_batch(&generation, room)?;
                         // Leeg is pas leeg als de store dat zegt.
                         if batch.objects.is_empty() && batch.more {
@@ -1369,7 +1336,7 @@ impl Known {
                             if entry.key.len() > 1024 || !entry.key.starts_with(&generation) {
                                 return Err(Error::Corrupt);
                             }
-                            round.confirm(b, fence)?;
+                            right.check(b)?;
                             round.delete(&entry.key)?;
                             removed += 1;
                         }

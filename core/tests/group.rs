@@ -34,7 +34,7 @@ use replica_core::{
     Error,
     group::{self, Bucket, Config, Group, Report},
     host::{Dir, DirLease},
-    lanes::{Job, LaneSide, LaneStore, Offload},
+    lanes::{Job, LaneSide, Offload},
     local::Name,
     object::{Object, Parallel, Replies, Store, StoreError},
     owner::Replica,
@@ -523,7 +523,7 @@ impl LaneSide for Side {
     fn files(
         &mut self,
         domain: &str,
-        f: &mut dyn FnMut(&mut dyn Storage, &mut dyn LaneStore),
+        f: &mut dyn FnMut(&mut dyn Storage, &mut dyn Store),
     ) -> replica_core::Result {
         let mut dir = Local::volatile(self.local.join(domain))?;
         f(&mut dir, &mut self.bucket);

@@ -307,7 +307,7 @@ fn a_late_manifest_before_maintenance(heap: &mut [u64]) {
     assert_eq!(bucket.land(), 1);
     fb.clock.set(45_000);
     let mut job = rb.maintenance_begin(&mut fb, at(45_000)).unwrap().unwrap();
-    let result = job.run(&mut fb, &mut bucket, support::lease_of(&rb));
+    let result = job.run(&mut fb, &mut bucket);
     assert_eq!(
         rb.maintenance_finish(&mut fb, job, result).unwrap_err(),
         Error::Gap

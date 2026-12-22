@@ -255,11 +255,8 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    `Corrupt`: `object::layout` keeps the highest token, then the latest `at`.
    Fixed keys (snapshot, windows) use `Store::put_new` (`If-None-Match: *`);
    if the key already exists with a higher token, that is `LeaseLost`.
-   Maintenance reads the lease in the store before the first DELETE of every
-   round of at most 128 calls
-   (`Maintenance::run(b, store, |s| s.lease(key, ttl).read())`); if it no
-   longer belongs to this writer, the round stops. If an old writer still
-   moved `current` to its generation, the holder's hourly audit moves it back.
+   If an old writer still moved `current` to its generation, the holder's
+   hourly audit moves it back.
 
 2. **Open, never in a request.** `writer::take_over(volume, &lease)` says
    whether this life follows the previous life of the volume: the local token

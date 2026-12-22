@@ -60,8 +60,10 @@ v3 and v4 on one tenant. A v3 writer can delete the lease and reset its token.
   the same token, even after expiry.
 - The VFS checks the right at the first journal write. A transaction already
   in progress may commit or roll back locally. The pump and maintenance
-  check before every PUT and DELETE. Maintenance also reads the lease in the
-  store before the first DELETE of each round.
+  check before every PUT and DELETE. That deadline is the only fence of a
+  DELETE: maintenance does not read the lease in the store as well (22 Dec
+  2026, Derek). A call must therefore fit its budget ("Numbers"), and the
+  monotonic clock must keep running while an instance is paused.
 - On close revoke locally. Only when the data lane has no running or queued
   work may the lease task try one conditional expiry with the same token
   (`Lanes::revoked`, `Lease::expire`). Otherwise, or on failure, let it
@@ -154,8 +156,8 @@ merges and prunes, and fetches a manifest only when a window needs it. The
 job carries this to the data lane and hands it back, also after a failure,
 with the work done so far. A database with nothing due starts no round.
 
-**One budget.** Every store call of a round counts: each LIST page, GET, PUT,
-DELETE and the lease check. A round stops at the budget and the next one
+**One budget.** Every store call of a round counts: each LIST page, GET, PUT
+and DELETE. A round stops at the budget and the next one
 continues. A backlog is read oldest first, a page of keys at a time, and
 drains in bounded rounds. A window whose merge alone exceeds the budget runs
 alone in its round and later rounds repay it. A failed round keeps its
@@ -185,7 +187,6 @@ an hour: merging and pruning go on, generation cleanup waits.
 asked while there is more, so nothing is inferred from a count
 (`Batch::more`). A window never replaces an existing window with other
 sequences: that is `State`, the owner forgets what it knew and lists again.
-The lease is confirmed in the store again after every merge.
 
 Read back the replacement before pruning. Remove visibility before data.
 For expired generations delete the snapshot manifest, other metadata, then
@@ -270,7 +271,7 @@ This loss is accepted. Combining writes from separate histories is forbidden.
 | Publish interval | 60 s per database | target cadence (Derek, 13 Dec 2026: a quarter of the calls), with no bound on lost writes during an outage |
 | Publish backoff | 1 s doubling, at most the publish interval (60 s) and at most TTL/2, per database | a failing store costs no more attempts than a working one, and is retried within one lease term |
 | Flush | 1.5 s (`SETTLE_MS`) | a stop on HopOS has 2.5 s |
-| Maintenance round | at most once a minute per database, only with work due, at most 128 store calls (`maintenance::ROUND_CALLS`) | a quarter of 60 single-part commits fits (a publication every 15 s; 15 at the default), so does the generation listing (5 pages). Bounds a database at 128 calls a minute whatever its backlog, and the DELETEs per lease check. The round pays per request the store really sent (`Store::requests`: every LIST page, every retry) |
+| Maintenance round | at most once a minute per database, only with work due, at most 128 store calls (`maintenance::ROUND_CALLS`) | a quarter of 60 single-part commits fits (a publication every 15 s; 15 at the default), so does the generation listing (5 pages). Bounds a database at 128 calls a minute whatever its backlog. The round pays per request the store really sent (`Store::requests`: every LIST page, every retry) |
 | Maintenance backoff | 1 min doubling, at most 15 min, per database | a step that keeps failing costs four rounds an hour. 15 min is the finest window |
 | Audit | every hour, and 2 min after the first of a life: `current`, the snapshot, the tip (3 GETs) | bounds how long a store that fell back goes unnoticed under a running owner. A late PUT of the previous writer has landed after 2 min |
 | Generation cleanup | starts once a day per database, then every round until done, inside the round budget; a transport error costs one round (backoff), any other failure a day. About 23 calls for an expired generation of 22 objects. At most 64 snapshot checks a day, continuing after the last proven one | generations live 28 d. 17,861 generations (easybase, 13 Dec 2026) are about 410,000 calls, 53 h of rounds: one 5xx must not stop that for a day |

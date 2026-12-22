@@ -54,15 +54,15 @@ use crate::{
     Error, Result,
     capture::{Capture, Plan},
     local::Name,
-    maintenance::{self, Budget, Fence, Known, Report, Schedule, Sweep, Task},
+    maintenance::{self, Budget, Known, Report, Schedule, Sweep, Task},
     marker::{LocalMarker, Marker},
-    object::{Store, StoreError},
+    object::Store,
     prepare::{self, Reason},
     replication::{self, Intent},
     string,
     time::Time,
     tracking::{Tracked, Tracking, sqlite_error},
-    writer::{LeaseState, Right, discovery},
+    writer::Right,
 };
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -260,21 +260,8 @@ impl Maintenance {
     /// Compactie, uitdunnen en verlopen generaties, binnen het budget van
     /// één ronde ([`maintenance::ROUND_CALLS`] store-calls); wat niet past,
     /// doet de volgende. Elke PUT en DELETE alleen met een geldig
-    /// schrijfrecht, gemeten op de klok van `b` vlak ervoor; vóór de eerste
-    /// DELETE leest `lease` de lease in de store (S3:
-    /// `|s| s.lease(key, ttl).read()`), en die moet nog van deze schrijver
-    /// zijn (eigenaar en generatie). Een onbereikbare lease stopt de ronde
-    /// als transportfout: wat blijft staan, is hoogstens afval.
-    pub fn run<B: Storage, S: Store>(
-        &mut self,
-        b: &mut B,
-        store: &mut S,
-        mut lease: impl FnMut(&mut S) -> discovery::Result<(LeaseState, String)>,
-    ) -> Result<Synced> {
-        let mut fence = Leased {
-            right: &self.right,
-            read: &mut lease,
-        };
+    /// schrijfrecht, gemeten op de klok van `b` vlak ervoor.
+    pub fn run<B: Storage, S: Store>(&mut self, b: &mut B, store: &mut S) -> Result<Synced> {
         let schedule = Schedule::new(&self.levels)?;
         let task = Task {
             namespace: &self.namespace,
@@ -288,7 +275,7 @@ impl Maintenance {
             },
             retention: self.retention,
         };
-        let (maintenance, expired_objects) = self.known.round(b, store, &task, &mut fence)?;
+        let (maintenance, expired_objects) = self.known.round(b, store, &task, &self.right)?;
         Ok(Synced {
             published: false,
             capture: 0,
@@ -379,33 +366,6 @@ impl Tracker {
     /// Het canonieke pad van de database in deze opslag.
     pub fn path(&self) -> Name {
         self.path
-    }
-}
-/// De [`Fence`] van het onderhoud: het schrijfrecht van deze eigenaar, en
-/// de lease in de store vóór een reeks DELETEs.
-struct Leased<'a, S> {
-    right: &'a Right,
-    read: &'a mut dyn FnMut(&mut S) -> discovery::Result<(LeaseState, String)>,
-}
-impl<B: Storage, S> Fence<B, S> for Leased<'_, S> {
-    fn token(&self) -> u64 {
-        self.right.token()
-    }
-    fn write(&mut self, b: &mut B) -> Result {
-        self.right.check(b)
-    }
-    fn deletes(&mut self, b: &mut B, store: &mut S) -> Result {
-        self.right.check(b)?;
-        match (self.read)(store) {
-            Ok((state, _))
-                if state.owner == self.right.owner() && state.generation == self.right.token() =>
-            {
-                Ok(())
-            }
-            Err(discovery::Error::Unreachable) => Err(Error::Object(StoreError::Transport)),
-            // Een andere houder, of geen lease meer: niet van ons.
-            Ok(_) | Err(_) => Err(Error::LeaseLost),
-        }
     }
 }
 /// SQLITE_BUSY: de gedeelde staat is geleend (zie het rustprotocol).
