@@ -1451,7 +1451,9 @@ fn grow(v: &mut Vec<u64>, n: usize) -> Result {
 /// Laadt de hele staat uit superblok `sb`.
 fn load<S: Storage>(inner: &mut S, c: &mut Container, id: FileId, sb: Super, active: u8) -> Result {
     let pages = usize::try_from(sb.snapshot_len / 8).map_err(|_| CORRUPT)?;
-    if sb.region_off + sb.snapshot_len > c.physical {
+    // Een lege kaart heeft geen snapshot, en haar gebied kan nog ongeschreven zijn:
+    // een bestand dat niet verder kwam dan zijn eerste superblok, is leeg.
+    if sb.snapshot_len > 0 && sb.region_off + sb.snapshot_len > c.physical {
         return Err(CORRUPT);
     }
     c.page_size = sb.page_size;

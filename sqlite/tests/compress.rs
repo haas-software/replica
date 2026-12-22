@@ -1061,6 +1061,50 @@ fn a_restore_leaves_a_tight_map() {
     assert_eq!(maps.heap(), Heap::default());
 }
 
+/// Een nieuwe database die niet verder kwam dan de zoveelste write van haar
+/// eerste commit (een stroomuitval, of een schijf die weigerde), en alles tot
+/// daar staat er: zij opent leeg, of met de hele commit, en is bruikbaar. Met
+/// alleen superblok A (128 bytes) was elke `open` een fout, voorgoed.
+#[test]
+fn a_new_container_opens_wherever_its_first_commit_stopped() {
+    let page = 4096;
+    let data = pages(20, page, 7);
+    let (mut stopped, mut empty) = (0, 0);
+    for cut in 1.. {
+        let d = disk(59);
+        d.borrow_mut().cut = Some(cut);
+        let mut c = Compressed::new(Vol::new(&d), Policy::compressed());
+        let id = c.open(c"t.db", OpenFlags(6)).unwrap();
+        let wrote = c.write(id, 0, &data).and_then(|()| c.sync(id, 3));
+        let _ = c.close(id);
+        let bytes = d.borrow().bytes("t.db").unwrap();
+        let d = disk(60);
+        d.borrow_mut().put("t.db", bytes);
+        let mut c = Compressed::new(Vol::new(&d), Policy::compressed());
+        let id = c
+            .open(c"t.db", OpenFlags(6))
+            .unwrap_or_else(|e| panic!("after operation {cut}: {e:?}"));
+        let seen = read_all(&mut c, id);
+        assert!(seen.is_empty() || seen == data, "after operation {cut}");
+        empty += usize::from(seen.is_empty());
+        c.write(id, 0, &data).unwrap();
+        c.sync(id, 3).unwrap();
+        c.close(id).unwrap();
+        assert_eq!(
+            logical(
+                &mut Compressed::new(Vol::new(&d), Policy::compressed()),
+                c"t.db"
+            ),
+            data
+        );
+        if wrote.is_ok() {
+            break;
+        }
+        stopped += 1;
+    }
+    assert!(stopped >= 8 && empty >= 6, "{stopped} {empty}");
+}
+
 #[test]
 fn a_writer_gone_mid_transaction_leaves_readers_the_file() {
     let d = disk(57);
