@@ -8,11 +8,13 @@
 //! staan, en een bestand dat er niet was, bestaat tot dan niet. Er is één
 //! weg, geen tweede voor "er stond toch niets".
 //!
-//! Een ronde telt pas als haar commit terugkwam: tot dan blijft het herstel
-//! staan waar het stond, en na een fout past de volgende call dezelfde ronde
-//! nog eens toe. Dat mag altijd, ook als een deel van haar writes (of alles)
-//! toch landde: elke pagina die zij raakt, schrijft zij opnieuw, in dezelfde
-//! volgorde, en van eerdere rondes raakt zij niets kwijt.
+//! Een ronde telt pas als haar commit terugkwam. Een fout van de store komt
+//! vóór de eerste write: dezelfde call doet de ronde opnieuw en wat er stond,
+//! blijft. Na een fout van de lokale opslag is het scratchbestand niets meer
+//! waard: een mislukte `sync` mag bytes als geschreven merken die er na een
+//! stroomuitval niet zijn, terwijl elke read ze nog laat zien. Het herstel
+//! blijft dan bij die fout; een volgend begint op een vers bestand
+//! ([`Restore::begin`]).
 //!
 //! De installatie is een rename onder de intentie (`.replica-restoring`):
 //! [`Storage::rename`] vervangt de bestemming in één stap door het
@@ -69,6 +71,8 @@ pub struct Restore {
     shipped: Pages,
     result: Restored,
     progress: Progress,
+    /// De fout van de opslag waar het bij blijft.
+    failed: Option<Error>,
     /// De paginakaart van `target` tussen twee rondes (het handvat gaat elke
     /// ronde dicht): anders leest elke `open` haar terug, met de laatste ronde.
     _map: Option<Kept>,
@@ -89,7 +93,10 @@ pub struct Progress {
 }
 impl Restore {
     /// Begint het herstel van `destination` uit `layout` (tot `at`), naar het
-    /// scratchbestand ernaast. De bestemming blijft onaangeroerd.
+    /// scratchbestand ernaast. De bestemming blijft onaangeroerd. Wat er onder
+    /// de scratchnaam lag, gaat weg zonder het te openen: een stroomuitval
+    /// midden in de eerste commit laat een bestand achter dat geen enkele
+    /// `open` nog leest.
     pub fn begin<B: Storage>(
         b: &mut B,
         layout: &Layout,
@@ -103,7 +110,10 @@ impl Restore {
             .flat_map(|m| m.parts.iter())
             .try_fold(0_u64, |n, p| n.checked_add(p.size).ok_or(Error::Limit))?;
         let target = destination.suffix(SCRATCH)?;
-        fresh(b, &target)?.close()?;
+        if b.exists(target.cstr()?)? {
+            b.remove(target.cstr()?, true)?;
+        }
+        File::open(b, &target, true)?.close()?;
         Ok(Self {
             destination,
             target,
@@ -122,6 +132,7 @@ impl Restore {
                 total,
                 ..Progress::default()
             },
+            failed: None,
             _map: None,
         })
     }
@@ -132,9 +143,10 @@ impl Restore {
     /// Eén ronde: hoogstens `streams` delen tegelijk ophalen (binnen
     /// [`Store::parallel`]), ze allemaal toetsen, en dan pas hun pagina's op
     /// planvolgorde in het doel schrijven. `false`: elk deel is toegepast; dan
-    /// volgt [`Restore::finish`]. Na een fout, van de store of van de opslag,
-    /// telt geen enkel deel van deze ronde: dezelfde call doet haar opnieuw en
-    /// wat eerdere rondes toepasten, blijft.
+    /// volgt [`Restore::finish`]. Na een fout van de store telt geen enkel deel
+    /// van deze ronde: dezelfde call doet haar opnieuw en wat eerdere rondes
+    /// toepasten, blijft. Na een fout van de opslag geeft elke call die fout,
+    /// en doet verder niets (zie de moduledocs).
     pub fn step<B: Storage, S: Store>(
         &mut self,
         b: &mut B,
@@ -142,6 +154,9 @@ impl Restore {
         layout: &Layout,
         streams: usize,
     ) -> Result<bool> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
         let plan = layout.plan(self.at)?;
         let parallel = store.parallel();
         let width = streams.min(parallel.requests).max(1);
@@ -191,28 +206,20 @@ impl Restore {
             // Twee hashes over het hele deel (4 MiB): de core tussendoor terug.
             segments.push(part.read_with(body, &mut || Ok(b.cooperate()?))?);
         }
-        let before = (self.next, self.result, self.progress);
         if let Err(e) = self.write(b, &plan, &segments) {
-            (self.next, self.result, self.progress) = before;
+            self.failed = Some(e);
             return Err(e);
         }
         Ok(plan.get(self.next.0).is_some())
     }
-    /// Schrijft de delen vanaf `next` in het doel, in één commit. Na een fout
-    /// zet [`Restore::step`] terug wat hier al vooruit ging.
+    /// Schrijft de delen vanaf `next` in het doel, in één commit.
     fn write<B: Storage>(
         &mut self,
         b: &mut B,
         plan: &[&Manifest],
         segments: &[Segment<'_>],
     ) -> Result {
-        // Nog niets toegepast: wat een mislukte eerste ronde achterliet, hoeft
-        // zelfs geen leesbaar bestand te zijn.
-        let mut file = if self.next == (0, 0) {
-            fresh(b, &self.target)?
-        } else {
-            File::open(b, &self.target, false)?
-        };
+        let mut file = File::open(b, &self.target, false)?;
         self._map = file.keep();
         self.enter(&mut file, plan)?;
         let mut page = Vec::new();
@@ -220,12 +227,7 @@ impl Restore {
             self.apply(&mut file, plan, segment, &mut page)?;
             self.enter(&mut file, plan)?;
         }
-        file.close()?;
-        // Pas nu staan ze in het bestand.
-        for (number, _) in segments.iter().flat_map(Segment::pages) {
-            self.shipped.add(number)?;
-        }
-        Ok(())
+        file.close()
     }
     /// Aan het begin van een manifest: krimp/groei mag oude baselinepagina's
     /// niet doen herleven. Voorbij een manifest zonder (verdere) delen: zijn
@@ -276,6 +278,7 @@ impl Restore {
         for (number, stored) in seg.pages() {
             stored.read(page)?;
             file.write(u64::from(number - 1) * u64::from(size), page)?;
+            self.shipped.add(number)?;
         }
         file.truncate(seg.database_size())?;
         self.result.page_size = size;
@@ -292,6 +295,9 @@ impl Restore {
     }
     /// Elk deel is toegepast: elke pagina is er en het doel is duurzaam.
     pub fn finish<B: Storage>(self, b: &mut B) -> Result<Staged> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
         if self
             .shipped
             .shortfall(self.result.size, self.result.page_size)?
@@ -308,15 +314,6 @@ impl Restore {
             result: self.result,
         })
     }
-}
-/// Een nieuw, leeg scratchbestand. Wat er onder die naam lag, gaat weg zonder
-/// het te openen: een stroomuitval midden in de eerste commit laat een bestand
-/// achter dat geen enkele `open` nog leest.
-fn fresh<'a, B: Storage>(b: &'a mut B, target: &Name) -> Result<File<'a, B>> {
-    if b.exists(target.cstr()?)? {
-        b.remove(target.cstr()?, true)?;
-    }
-    File::open(b, target, true)
 }
 /// Wat van een vorige kopie op `destination` niet naast de nieuwe pagina's
 /// mag liggen: de marker (een crash vindt dan een database zonder marker, nooit

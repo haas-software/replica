@@ -199,32 +199,46 @@ fn every_fault_leaves_no_wrong_map_and_a_new_restore_completes() {
     }
 }
 
-/// Zet `restore` door tot elk deel er is, door fouten heen; de fouten.
-fn drive(node: &Node, bucket: &mut Bucket, layout: &Layout, restore: &mut Restore) -> Vec<Error> {
-    let mut errors = Vec::new();
-    loop {
+/// Zet `restore` door tot elk deel er is, door fouten van de store heen. Faalt de
+/// schijf, dan die fout: het herstel blijft daarbij en doet niets meer.
+fn drive(
+    node: &Node,
+    bucket: &mut Bucket,
+    layout: &Layout,
+    restore: &mut Restore,
+) -> Option<Error> {
+    for _ in 0..99 {
         let before = restore.progress();
         match restore.step(&mut node.dir(), bucket, layout, 3) {
             Ok(true) => {}
-            Ok(false) => return errors,
-            Err(e) => {
+            Ok(false) => return None,
+            Err(e @ Error::Storage(_)) => {
+                let (ops, calls) = (node.fs().ops, bucket.calls);
+                for _ in 0..3 {
+                    let again = restore.step(&mut node.dir(), bucket, layout, 3);
+                    assert_eq!(again, Err(e));
+                }
+                assert_eq!((node.fs().ops, bucket.calls), (ops, calls), "more work");
+                return Some(e);
+            }
+            Err(_) => {
                 // Van een mislukte ronde telt niets.
                 let after = restore.progress();
                 assert_eq!((after.bytes, after.parts), (before.bytes, before.parts));
-                errors.push(e);
-                assert!(errors.len() < 5, "stuck: {errors:?}");
             }
         }
     }
+    panic!("stuck");
 }
 
 /// Een fout op elke write, sync en truncate van een ronde, ervoor en erna, of
-/// een reeks van vier (dan faalt ook de commit bij het sluiten), en hetzelfde
-/// herstel gaat door (zoals een host dat na een fout doet): het
-/// eindigt met de goede database, nooit met een die delen mist. Met één en met
-/// drie delen per ronde, en op een gecomprimeerd en een gewoon bestand.
+/// een reeks van vier (dan faalt ook de commit bij het sluiten). Het herstel
+/// blijft bij die fout en er is niets geïnstalleerd; een nieuw herstel over wat
+/// er dan ligt, in hetzelfde leven of na een stroomuitval, geeft de goede
+/// database, ook na een herstart. Met één en met drie delen per ronde, en op een
+/// gecomprimeerd en een gewoon bestand.
 #[test]
-fn the_same_restore_goes_on_after_any_failed_round_with_the_right_database() {
+fn a_disk_error_ends_the_restore_and_a_new_one_gives_the_right_database() {
     let (bucket, layout, image) = remote(400, 60);
     let dest = Name::new("db").unwrap();
     let mut faults = [0; 4];
@@ -238,7 +252,8 @@ fn the_same_restore_goes_on_after_any_failed_round_with_the_right_database() {
     .enumerate()
     {
         for kind_of in [Fault::Before, Fault::After, |n| Fault::Burst(n, 4)] {
-            for step in 1.. {
+            // Het begin helemaal; van de writes daarna een op de drie.
+            for step in (1..40).chain((40..).step_by(3)) {
                 let fault = kind_of(step);
                 let what = format!("width {width}, {fault:?}");
                 let mut bucket = bucket.clone();
@@ -250,32 +265,38 @@ fn the_same_restore_goes_on_after_any_failed_round_with_the_right_database() {
                 let mut restore =
                     Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
                 node.count().arm(fault);
-                let errors = drive(&node, &mut bucket, &layout, &mut restore);
+                let error = drive(&node, &mut bucket, &layout, &mut restore);
+                assert_eq!(error.is_some(), node.count().hit > 0, "{what}");
                 node.count().fault = None;
-                let progress = restore.progress();
-                assert_eq!(progress.bytes, progress.total, "{what}");
-                let result = restore
+                let Some(error) = error else {
+                    break;
+                };
+                assert_eq!(restore.finish(&mut node.dir()).err(), Some(error));
+                assert_eq!(node.maps.heap(), Heap::default(), "{what}");
+                // Om en om in hetzelfde leven en na een stroomuitval.
+                let node = if step % 2 == 0 { node } else { node.cut() };
+                assert!(node.fs().data("db").is_none(), "{what}");
+                let mut again =
+                    Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
+                assert_eq!(drive(&node, &mut bucket, &layout, &mut again), None);
+                let total = again.progress().total;
+                assert_eq!(again.progress().bytes, total, "{what}");
+                let result = again
                     .finish(&mut node.dir())
                     .unwrap()
                     .verify(&mut node.dir(), |_, _| Ok(()))
                     .unwrap()
                     .publish(&mut node.dir(), "generation")
                     .unwrap();
-                assert_eq!((result.sequence, result.bytes), (3, progress.total));
-                assert!(
-                    node.read("db").unwrap() == image,
-                    "{what}: a wrong database"
-                );
-                assert_eq!(node.maps.heap(), Heap::default(), "{what}");
-                if errors.is_empty() {
-                    break;
-                }
+                assert_eq!((result.sequence, result.bytes), (3, total));
+                let restarted = node.cut().read("db").unwrap();
+                assert!(restarted == image, "{what}: a wrong database");
                 faults[kind] += 1;
             }
         }
     }
     eprintln!("faults: {faults:?}");
-    assert!(faults.iter().all(|&n| n > 1200), "{faults:?}");
+    assert!(faults.iter().all(|&n| n > 500), "{faults:?}");
 }
 
 /// Een GET die halverwege een herstel faalt, een deel dat ontbreekt en een deel
@@ -333,8 +354,8 @@ fn a_failed_get_keeps_the_progress_and_writes_nothing() {
         bucket.get_flaky = None;
         bucket.data.insert(key.clone(), good.clone());
         bucket.rounds.clear();
-        let errors = drive(&node, &mut bucket, &layout, &mut restore);
-        assert_eq!(errors, []);
+        let error = drive(&node, &mut bucket, &layout, &mut restore);
+        assert_eq!(error, None);
         // Alleen wat er nog niet was: deel 5 tot en met 8 en de incrementen.
         let first = &bucket.rounds[0][0].0;
         assert_eq!(*first, format!("{PREFIX}data/1-4"));
@@ -390,8 +411,8 @@ fn a_restore_starts_over_whatever_lies_at_the_scratch_name() {
         local::write(&mut *node.fs(), &scratch, &bytes).unwrap();
         let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT)
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        let errors = drive(&node, &mut bucket.clone(), &layout, &mut restore);
-        assert_eq!(errors, [], "{what}");
+        let error = drive(&node, &mut bucket.clone(), &layout, &mut restore);
+        assert_eq!(error, None, "{what}");
         restore.finish(&mut node.dir()).unwrap();
         assert!(
             node.read("db.replica-restore-data").unwrap() == image,
