@@ -1,9 +1,8 @@
 //! Publicatie van één capture: één pad, de intentie duurzaam vóór de eerste PUT.
 //!
 //! 1. [`Batch::intend`] (lokaal, bij de capture): het manifest ligt vast
-//!    (sleutel en bytes: de delen hebben hun sleutel, grootte en hash al), de
-//!    marker staat duurzaam onzeker op zijn sequence, en van een increment
-//!    staat de intentie naast de spool (`Intent::save`).
+//!    (sleutel en bytes: de delen hebben hun sleutel, grootte en hash al), en
+//!    de marker staat duurzaam onzeker op zijn sequence.
 //! 2. [`Intent::send`] (alleen spool en store, op welke stack ook): de delen,
 //!    dan het manifest, bij een snapshot `current`. Mislukt er iets, dan gaat
 //!    precies dezelfde sleutel met precies dezelfde bytes opnieuw: een PUT die
@@ -11,15 +10,17 @@
 //!    object en kan een herstel nooit breken (11-12-2026, review van v3.2.9:
 //!    een tweede manifest op dezelfde sequence gaf `Corrupt`).
 //! 3. [`Intent::land`] (lokaal): de marker op de nieuwe sequence, de tracking
-//!    bevestigd, de intentie weg.
+//!    bevestigd.
 //!
-//! Na een herstart gaat de intentie van een increment opnieuw de deur uit
-//! ([`Intent::load`]); een snapshot begint opnieuw vanaf de lokale database,
-//! en tot hij landt blijft het vorige complete herstelpunt staan.
+//! Een herstart kent geen intentie meer: het volgende leven neemt een nieuw beeld
+//! van dezelfde pagina's (zij zijn nog dirty) op dezelfde sequence, met een
+//! hoger token. Landde het vorige manifest toch, dan wint het nieuwe
+//! ([`crate::manifest::Layout::new`]). Een snapshot begint opnieuw vanaf de
+//! lokale database, en tot hij landt blijft het vorige complete herstelpunt staan.
 use crate::{
     Error, Result,
     capture::Capture,
-    local::{self, Name},
+    local::Name,
     manifest::Manifest,
     marker::{self, LocalMarker, Marker},
     object::{self, Store, StoreError},
@@ -30,14 +31,7 @@ use crate::{
 };
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
-use hop_types::json::{self, Object, Value};
 use replica_sqlite::Storage;
-/// De intentie van een increment onderweg, naast de spool.
-const PENDING_SUFFIX: &str = ".replica-pending";
-/// Het v2-record bevat het gecodeerde manifest als JSON-string. Aanhalingstekens
-/// en backslashes verdubbelen hoogstens. De overige velden (generatie, namespace,
-/// prefix, sleutel en getallen) passen ook met JSON-escapes in 32 KiB.
-const PENDING_BYTES: usize = 2 * crate::manifest::MAX_MANIFEST_BYTES + (32 << 10);
 /// Een capture blijft aan precies één generatie en voorganger gekoppeld.
 pub struct Batch {
     capture: Capture,
@@ -93,14 +87,6 @@ impl Batch {
             generation: string(generation)?,
             previous_sequence,
         })
-    }
-    /// Geen intentie meer onderweg.
-    pub fn clear_pending<B: Storage>(b: &mut B, path: Name) -> Result {
-        let name = path.suffix(PENDING_SUFFIX)?;
-        if b.exists(name.cstr()?)? {
-            local::write(b, &name, b"")?;
-        }
-        Ok(())
     }
     /// De paginagrootte van het beeld, voor een marker die er nog geen heeft.
     pub fn page_size(&self) -> u32 {
@@ -186,12 +172,10 @@ impl Batch {
             encoded,
             sent: core::cell::Cell::new(0),
             tried: core::cell::Cell::new(false),
-            batch: Some(self),
+            batch: self,
         };
-        // Eerst het record: zonder onzekere marker telt het niet. Dan de
-        // marker, met het token: alleen een manifest met dit token is na een
-        // herstart het onze.
-        intent.save(b, local.database())?;
+        // Met het token: alleen een manifest met dit token is na een herstart
+        // het onze.
         local.value.uncertain = seq;
         local.value.uncertain_lease = lease;
         local.value.clean = false;
@@ -226,9 +210,8 @@ pub struct Intent {
     sent: core::cell::Cell<usize>,
     /// Het manifest is (misschien) de deur uit: vanaf nu kan het landen.
     tried: core::cell::Cell<bool>,
-    /// Het beeld zelf, voor de bevestiging van de tracking; `None` voor een
-    /// intentie van vóór een herstart ([`Intent::load`]).
-    batch: Option<Batch>,
+    /// Het beeld zelf, voor de bevestiging van de tracking.
+    batch: Batch,
 }
 /// Een gelande publicatie ([`Intent::land`]): het manifest zoals het in de
 /// store staat.
@@ -255,133 +238,13 @@ impl Intent {
     pub fn is_snapshot(&self) -> bool {
         self.snapshot
     }
-    /// Hoeveel pagina's het beeld meeneemt (0 voor een intentie van vóór een herstart).
+    /// Hoeveel pagina's het beeld meeneemt.
     pub fn page_count(&self) -> u64 {
-        self.batch.as_ref().map_or(0, Batch::page_count)
+        self.batch.page_count()
     }
     /// Waar de tijd van de capture heen ging.
     pub fn stats(&self) -> crate::capture::Stats {
-        self.batch
-            .as_ref()
-            .map_or_else(crate::capture::Stats::default, Batch::stats)
-    }
-    /// De intentie van een increment duurzaam naast de spool, zodat een
-    /// herstart haar opnieuw kan versturen. Een snapshot krijgt een leeg
-    /// record: die begint na een herstart opnieuw vanaf de lokale database.
-    fn save<B: Storage>(&self, b: &mut B, path: Name) -> Result {
-        let name = path.suffix(PENDING_SUFFIX)?;
-        if self.snapshot {
-            return local::write(b, &name, b"");
-        }
-        let push = |o: &mut Object, k, v| o.push(k, v).map_err(crate::manifest::json_error);
-        let text = |s: &str| -> Result<Value> { Ok(Value::String(string(s)?)) };
-        let mut o = Object::new();
-        push(&mut o, "version", Value::uint(2))?;
-        push(&mut o, "generation", text(&self.generation)?)?;
-        push(&mut o, "namespace", text(&self.namespace)?)?;
-        push(&mut o, "prefix", text(&self.prefix)?)?;
-        push(&mut o, "key", text(&self.key)?)?;
-        push(&mut o, "size", Value::uint(self.size))?;
-        push(&mut o, "page_size", Value::uint(u64::from(self.page_size)))?;
-        push(
-            &mut o,
-            "manifest",
-            text(core::str::from_utf8(&self.encoded).map_err(|_| Error::State)?)?,
-        )?;
-        let text = json::to_string(&Value::Object(o)).map_err(crate::manifest::json_error)?;
-        if text.len() > PENDING_BYTES {
-            return Err(Error::Limit);
-        }
-        local::write(b, &name, text.as_bytes())
-    }
-    /// De intentie van vóór een herstart bij precies deze marker (dezelfde
-    /// generatie, de onzekere sequence en het token), met een spool die er
-    /// nog staat. Anders niets: dan is er niets om opnieuw te versturen.
-    pub fn load<B: Storage>(b: &mut B, path: Name, local: &LocalMarker) -> Result<Option<Self>> {
-        let name = path.suffix(PENDING_SUFFIX)?;
-        if local.value.uncertain == 0 || !local.value.complete || !b.exists(name.cstr()?)? {
-            return Ok(None);
-        }
-        let bytes = local::read(b, &name, PENDING_BYTES)?;
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let value = match json::parse_with_limit(&bytes, PENDING_BYTES) {
-            Ok(value) => value,
-            Err(hop_types::Error::OutOfMemory) => return Err(Error::Memory),
-            Err(_) => return Ok(None),
-        };
-        drop(bytes);
-        let Some(o) = value.as_object() else {
-            return Ok(None);
-        };
-        if crate::manifest::uint(o, "version") != Ok(2) {
-            return Ok(None);
-        }
-        let text = |k| -> Result<String> {
-            string(
-                crate::manifest::field(o, k)?
-                    .as_str()
-                    .ok_or(Error::Corrupt)?,
-            )
-        };
-        let (generation, prefix, key) = (text("generation")?, text("prefix")?, text("key")?);
-        let namespace = text("namespace")?;
-        let size = crate::manifest::uint(o, "size")?;
-        let page_size =
-            u32::try_from(crate::manifest::uint(o, "page_size")?).map_err(|_| Error::Corrupt)?;
-        let encoded = text("manifest")?.into_bytes();
-        // Laat het buitenste record los vóór de decoder het manifest uitpakt.
-        drop(value);
-        let manifest = match Manifest::decode(&encoded, &prefix) {
-            Ok(manifest) => manifest,
-            Err(Error::Memory) => return Err(Error::Memory),
-            Err(_) => return Ok(None),
-        };
-        if generation != local.value.generation
-            || manifest.sequence != local.value.uncertain
-            || manifest.lease != local.value.uncertain_lease
-            || manifest.level != 0
-        {
-            return Ok(None);
-        }
-        let spool = path.suffix(".replica-capture")?;
-        let needed = manifest
-            .parts
-            .iter()
-            .try_fold(0_u64, |n, p| n.checked_add(p.size).ok_or(Error::Limit))?;
-        if !b.exists(spool.cstr()?)? {
-            return Ok(None);
-        }
-        let mut file = local::File::open(b, &spool, false)?;
-        let intact = file.size()? >= needed;
-        file.close()?;
-        if !intact {
-            return Ok(None);
-        }
-        let bytes = local
-            .value
-            .bytes
-            .checked_add(needed)
-            .filter(|n| *n <= i64::MAX as u64)
-            .ok_or(Error::Limit)?;
-        Ok(Some(Intent {
-            bytes,
-            spool,
-            snapshot: false,
-            size,
-            page_size,
-            generation,
-            namespace,
-            prefix,
-            key,
-            manifest,
-            encoded,
-            sent: core::cell::Cell::new(0),
-            // Het vorige leven kan het manifest al gestuurd hebben.
-            tried: core::cell::Cell::new(true),
-            batch: None,
-        }))
+        self.batch.stats()
     }
     /// Stap 2: de delen, dan het manifest, bij een snapshot `current`. Raakt
     /// alleen de spool en de store, nooit SQLite, marker of tracking, dus dit
@@ -417,11 +280,9 @@ impl Intent {
         Ok(())
     }
     /// Stap 3, lokaal, na een gelukte [`Intent::send`]: de marker op de
-    /// nieuwe sequence, de tracking bevestigd en het record weg. Writes van
-    /// na de capture blijven dirty, ook die tijdens het versturen. Een
-    /// intentie van vóór een herstart kent haar beeld niet meer: dan blijft
-    /// de hele dirty set staan (een veilige superset). Geeft terug wat er nu
-    /// in de store staat, voor wat de eigenaar van zijn generatie bijhoudt.
+    /// nieuwe sequence en de tracking bevestigd. Writes van na de capture
+    /// blijven dirty, ook die tijdens het versturen. Geeft terug wat er nu in
+    /// de store staat, voor wat de eigenaar van zijn generatie bijhoudt.
     pub fn land<B: Storage>(
         self,
         b: &mut B,
@@ -445,20 +306,15 @@ impl Intent {
         local.value.uncertain_lease = 0;
         local.value.lease = self.manifest.lease;
         local.value.previous.clear();
-        // Zonder beeld is niet te zeggen welke pagina's schoon werden.
         local.value.clean = false;
         local.save(b)?;
-        if let Some(batch) = &self.batch {
-            let capture = &batch.capture;
-            tracking.source_counter = Some(capture.counter);
-            if capture.witness.is_some() {
-                tracking.witness = capture.witness;
-            }
-            let clean = tracking.acknowledge_capture(b, &self.generation, seq, capture)?;
-            local.value.clean = clean;
-            local.save(b)?;
+        let capture = &self.batch.capture;
+        tracking.source_counter = Some(capture.counter);
+        if capture.witness.is_some() {
+            tracking.witness = capture.witness;
         }
-        Batch::clear_pending(b, local.database())?;
+        local.value.clean = tracking.acknowledge_capture(b, &self.generation, seq, capture)?;
+        local.save(b)?;
         Ok(Published {
             snapshot: self.snapshot,
             prefix: self.prefix,
@@ -471,22 +327,17 @@ impl Intent {
     /// blijven dirty voor de volgende capture.
     ///
     /// Dat mag alleen als er daarna nooit een tweede manifest met hetzelfde
-    /// token op deze sequence kan landen: het manifest ging in dit leven nog
-    /// niet de deur uit, of de intentie komt van een vorig leven (het
-    /// volgende manifest draagt dan een hoger token en wint). Anders
-    /// [`Error::State`]; dat pad bestaat niet, want een manifest gaat pas uit
+    /// token op deze sequence kan landen: het manifest ging nog niet de deur
+    /// uit. Anders [`Error::State`]; dat pad bestaat niet, want een manifest gaat pas uit
     /// als alle delen er staan, en daarna leest niets de spool nog.
     pub fn abandon<B: Storage>(self, b: &mut B, local: &mut LocalMarker) -> Result {
-        if (self.tried.get() && self.batch.is_some())
-            || local.value.uncertain != self.manifest.sequence
-        {
+        if self.tried.get() || local.value.uncertain != self.manifest.sequence {
             return Err(Error::State);
         }
         local.value.uncertain = 0;
         local.value.uncertain_lease = 0;
         local.value.clean = false;
-        local.save(b)?;
-        Batch::clear_pending(b, local.database())
+        local.save(b)
     }
 }
 /// Het manifest op zijn sleutel: aanmaken (`put_new`), en staat er al iets,
@@ -528,77 +379,4 @@ pub fn raw_key(prefix: &str, sequence: u64, at: Time) -> Result<String> {
     // Alle velden samen zijn hoogstens 47 bytes; deze fmt-write kan niet groeien.
     write!(&mut suffix, "L0/{sequence:012}-{ns:020}.json").map_err(|_| Error::Memory)?;
     object::key(prefix, &suffix)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::{format, vec};
-    use replica_sqlite::memory::{Memory, Slot};
-
-    #[test]
-    fn large_increment_reloads_the_exact_manifest() {
-        let path = Name::new("db").unwrap();
-        let at = Time::unix(1_790_765_296, 0).unwrap();
-        let generation = "20260930T123456Z-abcdef";
-        let prefix = generation_prefix("test", generation).unwrap();
-        let mut marker = Marker::new(&"1".repeat(64), generation, at).unwrap();
-        marker.complete = true;
-        marker.sequence = 1;
-        marker.at = at;
-        marker.size = 512;
-        marker.page_size = 512;
-        marker.uncertain = 2;
-        marker.uncertain_lease = 7;
-        let local = LocalMarker::new(path, marker).unwrap();
-
-        // Many small parts exercise the local JSON envelope independently of
-        // the size of the database or the HTTP parser's default limit.
-        let manifest = Manifest {
-            min_size: 512,
-            first: 2,
-            sequence: 2,
-            at: at.next().unwrap(),
-            level: 0,
-            start: Time::ZERO,
-            end: Time::ZERO,
-            lease: 7,
-            parts: (0..4096)
-                .map(|i| crate::manifest::Part {
-                    key: format!("{prefix}data/{}/{i}", "x".repeat(200)),
-                    size: 56,
-                    hash: [0; 32],
-                })
-                .collect(),
-        };
-        let encoded = manifest.encode(&prefix).unwrap();
-        assert!(encoded.len() > json::MAX_INPUT);
-        let spool = path.suffix(".replica-capture").unwrap();
-        let intent = Intent {
-            spool,
-            snapshot: false,
-            size: 512,
-            page_size: 512,
-            generation: generation.into(),
-            namespace: "test".into(),
-            key: raw_key(&prefix, 2, manifest.at).unwrap(),
-            prefix,
-            manifest,
-            encoded,
-            bytes: 4096 * 56,
-            sent: 0.into(),
-            tried: false.into(),
-            batch: None,
-        };
-        let mut data = vec![0; intent.bytes as usize];
-        let mut record = vec![0; 2 << 20];
-        let mut fs = Memory::new([Slot::new(&mut data), Slot::new(&mut record)], 0, 1);
-        let mut file = local::File::open(&mut fs, &spool, true).unwrap();
-        file.truncate(intent.bytes).unwrap();
-        file.close().unwrap();
-        intent.save(&mut fs, path).unwrap();
-        let recovered = Intent::load(&mut fs, path, &local).unwrap().unwrap();
-        assert_eq!(recovered.key, intent.key);
-        assert_eq!(recovered.encoded, intent.encoded);
-    }
 }

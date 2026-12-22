@@ -136,7 +136,6 @@ fn a_pending_large_snapshot_or_increment_manifest_that_landed_is_acknowledged_at
             |_, _| panic!("our own manifest is not restored"),
         )
         .unwrap();
-        assert!(prepared.intent.is_none());
         assert_eq!(prepared.marker.value.uncertain, 0);
         if snapshot {
             // A first snapshot has no dirty log yet (it is written when the

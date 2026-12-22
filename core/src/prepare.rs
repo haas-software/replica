@@ -7,8 +7,8 @@
 //! **Aansluitend** (het lokale token is de lease die onze claim aantrof,
 //! `writer::take_over`): niemand anders had de lease, dus elk compleet lokaal
 //! bestand is de waarheid. [`open_local`] vraagt de store niets: de tracking
-//! gaat verder, een intentie die onderweg was gaat opnieuw de deur uit
-//! (dezelfde sleutel, dezelfde bytes), een onderbroken snapshot begint
+//! gaat verder (de pagina's van een increment dat onderweg was, zijn nog
+//! dirty en gaan in het volgende mee), een onderbroken snapshot begint
 //! opnieuw. [`open_local`] maakt nooit een bestand: wat er niet (compleet)
 //! is, is van de store, of bestaat nog nergens ([`create`], als de host weet
 //! dat de store het niet heeft).
@@ -47,8 +47,7 @@ use crate::{
     manifest::{Layout, Manifest},
     marker::{self, LocalMarker, Marker},
     object::{self, Store, StoreError},
-    replication::{self, Batch, Intent},
-    restore, string,
+    replication, restore, string,
     time::Time,
     tracking::Tracking,
 };
@@ -77,9 +76,6 @@ pub struct Prepared {
     pub tracking: Tracking,
     /// Waarom een nieuwe snapshot nodig is, of waarom de bestaande generatie doorgaat.
     pub reason: Reason,
-    /// De intentie van een increment die onderweg was toen het vorige leven
-    /// eindigde: de pomp verstuurt haar opnieuw. Alleen na [`open_local`].
-    pub intent: Option<Intent>,
 }
 /// Reden voor status/logging zonder verborgen netwerkdetails of vrije fouttekst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,12 +172,10 @@ fn fresh<B: Storage>(
     };
     let mut local = LocalMarker::new(options.path, value)?;
     replication::renew(b, &mut local, options.now)?;
-    Batch::clear_pending(b, options.path)?;
     Ok(Prepared {
         marker: local,
         tracking: Tracking::new(options.path, options.page_limit)?,
         reason,
-        intent: None,
     })
 }
 /// De marker van een database die volledig uit `tip` is teruggezet:
@@ -236,13 +230,11 @@ fn look<B: Storage>(b: &mut B, options: &Options<'_>) -> Result<Found> {
         marker,
     })
 }
-/// De lokale kopie gaat door: de tracking uit het dirty log, de intentie die
-/// onderweg was (alleen `resend`), geen store.
+/// De lokale kopie gaat door: de tracking uit het dirty log, geen store.
 fn continued<B: Storage>(
     b: &mut B,
     options: &Options<'_>,
     mut local: LocalMarker,
-    resend: bool,
 ) -> Result<Prepared> {
     let mut tracking = Tracking::new(options.path, options.page_limit)?;
     match tracking.recover(
@@ -270,19 +262,13 @@ fn continued<B: Storage>(
     if !tracking.pending()?.is_empty() {
         local.value.clean = false;
     }
-    let intent = if resend {
-        Intent::load(b, options.path, &local)?
-    } else {
-        None
-    };
-    if intent.is_none() && local.value.uncertain != 0 {
-        // Niets om opnieuw te versturen: de sequence komt vrij. Landde het
-        // manifest toch, dan wint het volgende op dezelfde sequence (dit
-        // leven heeft een hoger token).
+    if local.value.uncertain != 0 {
+        // Van het manifest dat onderweg was, komt de sequence vrij: zijn
+        // pagina's zijn nog dirty. Landde het toch, dan wint het volgende op
+        // dezelfde sequence (dit leven heeft een hoger token).
         local.value.uncertain = 0;
         local.value.uncertain_lease = 0;
         local.value.clean = false;
-        Batch::clear_pending(b, options.path)?;
     }
     local.save(b)?;
     learn_counter(b, options.path, &mut tracking)?;
@@ -290,7 +276,6 @@ fn continued<B: Storage>(
         marker: local,
         tracking,
         reason: Reason::Continued,
-        intent,
     })
 }
 /// Opent `options.path` zonder de store, voor een leven dat aansluit op het
@@ -322,7 +307,7 @@ pub fn open_local<B: Storage>(b: &mut B, options: Options<'_>) -> Result<Option<
         // Een onderbroken snapshot begint opnieuw vanaf de lokale database.
         return fresh(b, &options, Some(&local.value), Reason::NewSnapshot).map(Some);
     }
-    continued(b, &options, local, true).map(Some)
+    continued(b, &options, local).map(Some)
 }
 /// Het lokale bestand gaat verder: wat een eerder herstel naar scratch
 /// achterliet (een leven dat stopte vóór [`install`]) hoort er niet meer bij.
@@ -483,15 +468,12 @@ fn settle_or<B: Storage, S: Store>(
         }
         Verdict::Continue => {
             let local = found.marker.ok_or(Error::State)?;
-            // Een intentie van een vorig leven gaat hier niet opnieuw uit: een
-            // ander had de lease ertussen, en het volgende manifest op die
-            // sequence moet het token van dít leven dragen om te winnen.
-            continued(b, options, local, false)?
+            continued(b, options, local)?
         }
         Verdict::Acknowledge => {
             let (mut local, tip) = (found.marker.ok_or(Error::State)?, tip.ok_or(Error::State)?);
             acknowledge(b, &mut local, &tip)?;
-            continued(b, options, local, false)?
+            continued(b, options, local)?
         }
         Verdict::Restore => {
             let replaces = found.exists && !found.interrupted;
@@ -566,7 +548,6 @@ impl Restoring {
 fn settle_marker<B: Storage>(b: &mut B, options: &Options<'_>, value: Marker) -> Result {
     let mut tracking = Tracking::new(options.path, options.page_limit)?;
     tracking.reset_confirmed(b, &value.generation, value.sequence, value.page_size)?;
-    Batch::clear_pending(b, options.path)?;
     LocalMarker::new(options.path, value)?.save(b)
 }
 fn result_of(m: &Marker) -> restore::Restored {
@@ -644,7 +625,7 @@ pub fn reconcile<B: Storage, S: Store>(
                 return Err(Error::State);
             }
             let local = LocalMarker::load(b, options.path)?;
-            let mut prepared = continued(b, &options, local, false)?;
+            let mut prepared = continued(b, &options, local)?;
             prepared.reason = Reason::Restored;
             Ok(prepared)
         }
@@ -676,8 +657,7 @@ fn acknowledge<B: Storage>(b: &mut B, local: &mut LocalMarker, tip: &Tip) -> Res
     m.uncertain = 0;
     m.uncertain_lease = 0;
     m.clean = false;
-    local.save(b)?;
-    Batch::clear_pending(b, local.database())
+    local.save(b)
 }
 /// Een spiegel (een lezer zonder lease): zet `options.path` volledig terug
 /// uit de `current`-generatie van de store, elke keer dat hij opent. Geen

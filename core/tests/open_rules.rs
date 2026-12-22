@@ -3,8 +3,8 @@
 //! The local file is the primary copy, the store is its backup. A life that
 //! follows the previous life of its volume (`writer::take_over` is true: the
 //! lease generation the claim found is the local token) opens without the
-//! store (`Replica::open_local`): a pending increment is sent again with the
-//! same key and bytes, an interrupted snapshot starts fresh. Any other life
+//! store (`Replica::open_local`): the pages of a pending increment go into the
+//! next capture, an interrupted snapshot starts fresh. Any other life
 //! compares the file with the store (`Replica::prepare`, the five rules of
 //! `replica_core::prepare`):
 //!
@@ -451,10 +451,11 @@ fn continuity(heap: &mut [u64]) {
     assert_eq!(new.status().reason, Reason::Bootstrap);
     assert!(!new.has_outstanding());
 }
-/// Continuity with an increment on its way: the intent of the previous life
-/// goes out again, the same key and the same bytes, so a PUT of the first
-/// attempt that lands late changes nothing.
-fn continuity_resends_the_pending_intent(heap: &mut [u64]) {
+/// Continuity with an increment on its way: the next life captures its pages
+/// again under the same sequence and a higher token, so a PUT of the first
+/// attempt that lands late changes nothing. A `.replica-pending` record of an
+/// older version is not read.
+fn continuity_captures_the_pages_that_were_on_their_way_again(heap: &mut [u64]) {
     let mut store = Rec::default();
     let mut lease = MemBackend::new();
     let (mut ra, mut fa) = start(heap, &mut store, &mut lease);
@@ -475,6 +476,8 @@ fn continuity_resends_the_pending_intent(heap: &mut [u64]) {
     assert_eq!(tip(&mut store).1, 2);
     // The process dies; the volume starts again once its own lease ran out.
     drop(ra);
+    fa.stable
+        .insert("db.replica-pending".into(), b"{\"version\":2}".to_vec());
     let mut fa = fa.cold();
     assert_eq!(
         (marker(&fa).value.sequence, marker(&fa).value.uncertain),
@@ -487,36 +490,30 @@ fn continuity_resends_the_pending_intent(heap: &mut [u64]) {
         .unwrap()
         .expect("opens without the store");
     assert_eq!(ra.status().reason, Reason::Continued);
-    assert!(ra.has_outstanding(), "the intent of the previous life");
+    assert!(!ra.has_outstanding() && ra.has_changes());
     assert_eq!(store.tried.len(), mark);
     assert!(
         sync_at(&mut ra, &mut fa, &mut store, 41_000)
             .unwrap()
             .published
     );
-    let again: Vec<_> = store.tried[mark..]
-        .iter()
-        .filter(|(k, _)| k.contains("/L0/"))
-        .cloned()
-        .collect();
-    assert_eq!(again, first, "the same key and the same bytes");
     assert_eq!(
         (
             ra.try_marker().unwrap().sequence,
-            ra.try_marker().unwrap().uncertain
+            ra.try_marker().unwrap().uncertain,
+            ra.try_marker().unwrap().lease
         ),
-        (3, 0)
+        (3, 0, 2)
     );
-    assert!(!ra.has_outstanding());
     assert_eq!(restored(heap, &mut store), "a1,a2,a3");
-    // The PUT of the first attempt lands after all: the object it writes is
-    // the one that is there.
-    let before = store.inner.data.clone();
-    store
+    // The PUT of the first attempt lands after all, next to ours: the higher
+    // token wins.
+    let late = store
         .inner
         .data
         .insert(first[0].0.clone(), first[0].1.clone());
-    assert_eq!(store.inner.data, before);
+    assert!(late.is_none(), "a key of its own");
+    assert_eq!(restored(heap, &mut store), "a1,a2,a3");
     // The volume goes on, and an empty node gets every row.
     insert(&ra, &mut fa, heap, "a4");
     assert!(
@@ -877,8 +874,8 @@ fn settle_changes_nothing_when_the_store_wins(heap: &mut [u64]) {
     assert_eq!(bucket.data, objects);
 }
 /// A restore over an existing local copy, with power failing at every
-/// possible moment. The dropped copy leaves a hot journal, a pending intent
-/// with its spool and a dirty log behind; none of them may reach the restored
+/// possible moment. The dropped copy leaves a hot journal, a spool
+/// and a dirty log behind; none of them may reach the restored
 /// database, whichever way the next life opens.
 fn a_restore_over_a_local_copy_is_crash_safe(heap: &mut [u64]) {
     let mut bucket = Bucket::default();
@@ -898,7 +895,7 @@ fn a_restore_over_a_local_copy_is_crash_safe(heap: &mut [u64]) {
     ));
     drop(ra);
     let fa = fa.cold();
-    for stale in ["db-journal", "db.replica-pending", "db.replica-capture"] {
+    for stale in ["db-journal", "db.replica-capture"] {
         assert!(
             fa.stable.get(stale).is_some_and(|bytes| !bytes.is_empty()),
             "{stale} of the copy that will be dropped"
@@ -1015,10 +1012,7 @@ fn a_restore_over_a_local_copy_is_crash_safe(heap: &mut [u64]) {
                     assert_eq!(rows(heap, &volume), "a1,a2,a3", "after {changes} changes");
                 }
                 Some(mut r) => {
-                    assert!(
-                        !r.has_outstanding(),
-                        "after {changes} changes: the dropped intent is sent again"
-                    );
+                    assert!(!r.has_outstanding(), "after {changes} changes");
                     assert_eq!(rows(heap, &volume), STORE, "after {changes} changes");
                     insert(&r, &mut volume, heap, "a5");
                     assert!(
@@ -1052,8 +1046,8 @@ fn opening_follows_the_rules() {
     let scenarios: [Scenario; 9] = [
         ("continuity", continuity),
         (
-            "continuity, pending intent",
-            continuity_resends_the_pending_intent,
+            "continuity, an increment on its way",
+            continuity_captures_the_pages_that_were_on_their_way_again,
         ),
         (
             "continuity, interrupted snapshot",

@@ -122,9 +122,11 @@ on HopFS (kernel 3.3.1 or later). Test interruption at every local change.
   the manifest, then `current` for snapshots only. Fixed manifest keys use
   `put_new`. A higher existing token means `LeaseLost`. Transport failures
   retry the same key and bytes, continuing after confirmed parts.
-- When the volume retains ownership, a restart replays an increment from
-  its durable v2 `.replica-pending` and spool. This covers the full manifest
-  limit. A snapshot interrupted by a restart starts fresh.
+- When the volume retains ownership, a restart captures the pages of an
+  interrupted increment again (they are still dirty), under the same sequence
+  and a higher token: if the old manifest did land, the new one wins. There
+  is no resend record (22 Dec 2026, Derek; a `.replica-pending` of an older
+  version is ignored). A snapshot interrupted by a restart starts fresh.
 - A fresh snapshot after an invalidation waits until 15 minutes after the
   start of the generation it replaces, complete or not (the marker keeps
   that start across a restart). The previous generation stays the
@@ -133,8 +135,7 @@ on HopFS (kernel 3.3.1 or later). Test interruption at every local change.
   Proven damage in the store (`Corrupt`, `Gap`) skips the wait once; a
   repeat inside the wait does wait. A held snapshot is not a synced turn.
 - At rest `Replica::acknowledge` advances the marker. Pages rewritten
-  since capture stay dirty. Without the original capture in memory, keep
-  the whole dirty set.
+  since capture stay dirty.
 - For duplicate raw sequences choose the highest lease token, then the
   latest `at`. End the chain before a lower nonzero token with no later
   timestamp. Legacy token resets with advancing time remain readable.
@@ -279,7 +280,7 @@ This loss is accepted. Combining writes from separate histories is forbidden.
 | Lease calls per hour, per domain | 72, also against a dead store (about 8 more per outage) | one renewal per interval on the lease lane |
 | Retention | 15 min for 2 h, 1 h for 24 h, 24 h for 7 d, generations 28 d | the default schedule |
 | Generation | 7 d generation age at capture | the snapshot is read in steps over rest moments (`owner::STEP_MS` = 25 ms before the next 4 MiB segment starts). On 12 Dec 2026 a 3 GiB snapshot on an M4 Pro took 42 ms per step on average and 62 ms at most. A single capture blocked the owner for 19.6 s |
-| Manifest | 16 MiB, at most 32,768 parts | the v2 local record allows twice the encoded length for escaping plus 32 KiB for keys and metadata |
+| Manifest | 16 MiB, at most 32,768 parts | bounds what a restore reads per manifest |
 | Segment | 4 MiB of pages | the part size of the stream measurements |
 | Streams | 16 per store, 4 per app | measured 05-10-2026 (1: 10.6, 8: 53, 16: 69 MB/s) and 21-11-2026 (4, 8 and 16 equal under load, smallest within 20 %) |
 

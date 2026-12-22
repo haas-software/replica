@@ -219,9 +219,9 @@ pub struct Replica {
     /// [`Replica::acknowledge`].
     pending: bool,
     maintaining: bool,
-    /// De intentie waarvan de laatste poging mislukte, of die van vóór een
-    /// herstart: de volgende [`Replica::capture`] geeft haar terug in plaats
-    /// van een nieuw beeld te maken.
+    /// De intentie waarvan de laatste poging mislukte: de volgende
+    /// [`Replica::capture`] geeft haar terug in plaats van een nieuw beeld te
+    /// maken.
     outstanding: Option<Publication>,
     /// Captures die in dit leven begonnen.
     begun: u64,
@@ -326,8 +326,7 @@ pub struct Publication {
 }
 impl Publication {
     /// Het nummer van deze capture in dit leven van de eigenaar
-    /// ([`Replica::begun`] toen hij begon); 0 voor een intentie van vóór een
-    /// herstart: die bevat geen write van dit leven.
+    /// ([`Replica::begun`] toen hij begon).
     pub fn capture(&self) -> u64 {
         self.capture
     }
@@ -641,12 +640,6 @@ impl Replica {
             synced: None,
             error: None,
         };
-        // Een intentie van vóór de herstart: de pomp verstuurt haar opnieuw.
-        let outstanding = prepared.intent.map(|intent| Publication {
-            intent,
-            right: right.clone(),
-            capture: 0,
-        });
         Self {
             config,
             right,
@@ -666,7 +659,7 @@ impl Replica {
             known: None,
             pending: false,
             maintaining: false,
-            outstanding,
+            outstanding: None,
             begun: 0,
             confirmed: 0,
             empty: None,
@@ -752,7 +745,7 @@ impl Replica {
         self.capturing.is_some()
     }
     /// Staat er een intentie te wachten op haar volgende poging (de vorige
-    /// mislukte, of ze komt van vóór een herstart)?
+    /// mislukte)?
     pub fn has_outstanding(&self) -> bool {
         self.outstanding.is_some()
     }
@@ -789,9 +782,9 @@ impl Replica {
     /// haar). Lokaal; daarna mag SQL via de [`Vfs`] doorschrijven. Tot
     /// [`Replica::acknowledge`] is een tweede capture een fout.
     ///
-    /// Staat er nog een intentie (de vorige poging mislukte, of ze komt van
-    /// vóór een herstart), dan komt díe terug, ongewijzigd: er is nooit meer
-    /// dan één manifest per sequence onderweg.
+    /// Staat er nog een intentie (de vorige poging mislukte), dan komt díe
+    /// terug, ongewijzigd: er is in één leven nooit meer dan één manifest per
+    /// sequence onderweg.
     ///
     /// Zonder geldig schrijfrecht: [`Error::LeaseLost`], niets veranderd.
     pub fn capture<B: Storage>(&mut self, b: &mut B, now: Time) -> Result<Option<Publication>> {

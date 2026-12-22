@@ -267,9 +267,9 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    of the lease found at claim.
 
    - It follows: `Replica::open_local` (or `Group::open_local`), without one
-     store call. The local file is the truth; an increment that was on its
-     way is sent again with the same key and bytes, an interrupted snapshot
-     starts fresh. `open_local` is for a file that is complete locally; it
+     store call. The local file is the truth; the pages of an increment that
+     was on its way go into the next one, an interrupted snapshot starts
+     fresh. `open_local` is for a file that is complete locally; it
      never creates a file. A file the bucket does not have either is begun
      with `Replica::create` (`Group::create`).
    - Otherwise: `Replica::prepare` (`prepare::reconcile`) in an open job. The
@@ -312,8 +312,7 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    made durable; the manifest key and bytes are fixed from here. Local only.
 5. **Send** (`Publication::send`, on the pump, not at rest): segments,
    manifest, and `current` for a snapshot. Retries reuse the same keys and
-   bytes. A following restart replays a pending increment from disk. An
-   interrupted snapshot starts fresh.
+   bytes. After a restart the pages are captured again.
 6. **Acknowledge** (`Replica::acknowledge`, at rest): the marker moves to the
    new sequence. Writes after the capture stay dirty for the next one.
    Maintenance (compaction, retention, generations) is a separate job:
@@ -414,10 +413,8 @@ only when a round needs them and as many as the gate allows; at roughly
 10 MB/s per stream that gave 40 to 69 MB/s. `S3::streams` sets another limit
 per store. The extra connections are dropped at the first call that is not a
 round (PUT, GET, LIST, DELETE) or at `S3::rest`, not on a timer; the lease
-bypasses the gate. Uploads of one capture are sequential. A normal acknowledgement
-keeps pages rewritten since capture dirty. Replaying a pending increment
-after restart keeps the entire dirty set because the original capture is
-no longer in memory.
+bypasses the gate. Uploads of one capture are sequential. An acknowledgement
+keeps pages rewritten since capture dirty.
 
 The S3 adapter is tested with, among others, a 5 MiB response, aborted
 bodies, 403/404, incomplete listings and cancellation. The repository's own

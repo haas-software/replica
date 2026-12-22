@@ -149,7 +149,7 @@ Met I/O valt het verschil in de ruis. In de cache kost `Many` 1 tot 7 % en
 | --- | --- |
 | `segment`, `dirty`, `manifest`, `time` | Bytegelijke vaste fixtures (`core/tests/fixtures`), SHA-256, nanoseconden, lengte-/versiecontrole vóór allocatie, aaneengesloten herstelplan |
 | `tracking` | Marker ongeldig vóór write; dirty-logrecords duurzaam vóór DB-sync; twee slots, header als laatste; foutinjectie op iedere rewritefase |
-| `marker`, `replication` | Previous/uncertain, onderdelen vóór manifest, exacte readback na onbekende PUT; een intentie gaat met dezelfde sleutel en bytes opnieuw |
+| `marker`, `replication` | Previous/uncertain, onderdelen vóór manifest, exacte readback na onbekende PUT; een intentie gaat binnen één leven met dezelfde sleutel en bytes opnieuw |
 | `capture` | Consistente lokale spool, per-segment snapshotpaginabereik, gebundelde reads; detectie van externe wijzigingen en ongedekte groei |
 | `prepare` | Openen in vijf regels (zie [group.md](group.md)): ons eigen bevestigde of onderweg zijnde manifest gaat door, een lege, beschadigde of achterlopende store krijgt een nieuwe snapshot vanaf lokaal, anders wint de store (herstel, vervanging gemeld); `open_local` zonder store voor een aansluitend leven; beschadiging onderscheiden van transportproblemen |
 | `restore` | Scratch + verplichte verificatie, duurzame intent, oud journal weg, rename (één stap, duurzaam), intent weg; koude foutinjectie vóór/na publicatiefasen |
@@ -192,9 +192,7 @@ DB, padaliassen en zijn sidecars; het publiceert pas na de integriteitscallback.
 De host waarborgt ook hier exclusiviteit tegenover onderhoud.
 
 De eigenaar leest een snapshot in stappen met ruimte voor SQL ertussen.
-Na een gewone bevestiging blijven alleen latere wijzigingen dirty. Bij
-herhaling van een opgeslagen intentie na herstart blijft de hele dirty set
-staan. Uploads gaan achter elkaar, downloads in begrensde rondes.
+Na een bevestiging blijven alleen latere wijzigingen dirty. Uploads gaan achter elkaar, downloads in begrensde rondes.
 
 Meet doorvoer en SQL-latency op een representatieve database voordat een
 host overgaat. Een HopOS-app draait Replica in productie-achtige tests tegen

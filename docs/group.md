@@ -24,8 +24,8 @@ Herontwerp naar die twee garanties (12-12-2026, na de review van v3.2.9).
   de generatie (het token is monotoon). **v3 en v4 mogen niet samen op één
   tenant draaien** (v3 verwijdert de lease en begint weer bij token 1). Het
   formaat van het leaseobject is ongewijzigd.
-- **Formaten.** Manifest en marker ongewijzigd. Het lokale record
-  `.replica-pending` is nu versie 2; een v1-record wordt genegeerd. Nieuw
+- **Formaten.** Manifest en marker ongewijzigd. Een lokaal
+  `.replica-pending` van een oudere versie wordt genegeerd. Nieuw
   lokaal bestand per volume: `replica-token`. Een archief met twee
   raw-manifesten op één sequence is leesbaar (hoogste token, dan de laatste
   `at`), ook archieven van vóór v4.
@@ -103,9 +103,8 @@ het vorige van het volume. Generatie en achtervoegsel van de eigenaar in
 `replica-token` moeten beide overeenkomen met de aangetroffen lease.
 
 - **Aansluitend:** `Group::open_local(file, sync)`, zonder één store-call. Het
-  lokale bestand is de waarheid; een increment dat onderweg was gaat opnieuw
-  de deur uit (zelfde sleutel en bytes), een onderbroken snapshot begint
-  opnieuw. `open_local` is voor een bestand dat lokaal compleet is; hij maakt
+  lokale bestand is de waarheid; de pagina's van een increment dat onderweg
+  was gaan in het volgende mee, een onderbroken snapshot begint opnieuw. `open_local` is voor een bestand dat lokaal compleet is; hij maakt
   nooit een bestand aan. Een bestand dat de bucket ook niet heeft, begint met
   `Group::create`.
 - **Anders:** `Group::settle(file, sync)` in de open-job of een jaar-job,
