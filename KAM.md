@@ -296,7 +296,7 @@ This loss is accepted. Combining writes from separate histories is forbidden.
 | Generation | 7 d generation age at capture | the snapshot is read in steps over rest moments (`owner::STEP_MS` = 25 ms before the next 4 MiB segment starts). On 12 Dec 2026 a 3 GiB snapshot on an M4 Pro took 42 ms per step on average and 62 ms at most. A single capture blocked the owner for 19.6 s |
 | Manifest | 16 MiB, at most 32,768 parts | bounds what a restore reads per manifest |
 | Segment | 4 MiB of pages | the part size of the stream measurements |
-| Streams | 4 per app, 16 MiB together: the `Gate`, the only limit (no limit per store or per restore since 22 Dec 2026, Derek). A restore takes what is free; one beside it always keeps its own connection, one part at a time | measured 05-10-2026 (1: 10.6, 8: 53, 16: 69 MB/s) and 21-11-2026 (4, 8 and 16 equal under load, smallest within 20 %) |
+| Streams | 4 per app, 16 MiB together: the `Gate`, the only limit (no limit per store or per restore since 22 Dec 2026, Derek). A restore takes what is free; one beside it always keeps its own connection, one part at a time. A store keeps its streams between rounds, so a host whose next restore step may run on another store calls `Store::rest` on the one that is left | measured 05-10-2026 (1: 10.6, 8: 53, 16: 69 MB/s) and 21-11-2026 (4, 8 and 16 equal under load, smallest within 20 %) |
 
 A number changes only with its reason.
 
