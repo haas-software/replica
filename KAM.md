@@ -1,8 +1,8 @@
 # KAM — Replica v4 backup profile
 
-This document defines the scope of Replica 4.0.3 across all four crates,
-apps and tools. The README and other docs summarize it. Where they differ,
-this contract takes precedence.
+This document defines the scope of Replica 4 across all four crates, apps
+and tools. The rules of the lease and of opening stand here and nowhere
+else; the README and the other docs point to them.
 
 ## Two guarantees
 
@@ -24,11 +24,11 @@ feature and its state. Reject input that requires it explicitly.
 
 | Consumer | Where | Uses |
 |---|---|---|
-| EasyFlor / EasySupport server and easybase | `kernel/tenant` (`replicated.rs`), `kernel/service` (HopOS), `kernel/s3host` | `group::Group` (several files, one lease), `writer` (claim, `Lease`, `Right`, `take_over`, `settled`), `lanes`, `publications`, `settle` / `open_local` / `create`, the restore in steps (`prepare::Restoring`, `prepare::install`), `prepare::mirror` (read mode), `host::{Dir, DirLease}`, `replica-s3` with the app `Gate`, `replica-hopos` (`Files`, `Wait`, `s3`, `lanes`), `replica-sqlite` with compression, `initialize_paged`, cached statements, read-only connections |
+| EasyFlor / EasySupport server and easybase | `kernel/tenant` (`replicated.rs`), `kernel/service` (HopOS), `kernel/s3host` | `group::Group` (several files, one lease), `writer` (claim, `Lease`, `Right`, `take_over`, `settled`), `lanes`, `publications`, `settle` / `open_local` / `create`, the restore in steps (`prepare::Restoring`, `prepare::install`), `prepare::mirror` (read mode), `host::{Dir, DirLease}`, `replica-s3` with the app `Gate`, `replica-hopos` (`Wait`, `s3`, `lanes`; its files have an actor of their own, not `Files`), `replica-sqlite` with compression, `initialize_paged`, cached statements, read-only connections |
 | seeder (`tools/seeds3` in the server repo for `seed-s3`, `inspect-s3`, `restore-bench`) | host with `std` | `owner::Replica` on a host directory to write a tenant in replica's format, `object::layout`, `manifest` to inspect, a restore to measure |
 | haasbase | `hb-tenants`, `hb-platform` | one database per tenant on `owner::Replica`, the writer lease, maintenance, `archive::points_at` and `archive::fetch` (the restore-point list and a no-lease reader), `host::{Dir, DirLease}`, `replica-hopos` `Files` and `s3` |
 | haasdrive | `hd-store` | two databases on `owner::Replica` under one lease, `replica-s3` and `object::Store` as its blob store (`get_all`, `list`, `delete`), `hash`, `replica-hopos` `Files` and `s3` |
-| Spin | `crates/hopos`, `crates/host` | one database on `owner::Replica`, the writer lease, maintenance with `Schedule::parse`, `archive::points_at` and `archive::fetch`, the RISC-V build |
+| Spin | `crates/hopos`, `crates/host` | one database on `owner::Replica`, the writer lease, maintenance with `Schedule::parse`, `archive::points_at` and `archive::fetch`, `replica-hopos` `Files`, `Publication::stats` in its log, the RISC-V build |
 | this repository | `apps/sqlite-persist`, `apps/sqlite-smoke`, `apps/sqlite-bench`, `tools/` | the gate, the HopFS persistence proof and the benchmark |
 
 A consumer that wraps the S3 store forwards every `Store` method.
@@ -51,22 +51,30 @@ v3 and v4 on one tenant. A v3 writer can delete the lease and reset its token.
   conditionally on the last handle. On 412 it reads once. The same owner
   and generation recover the handle. Another owner or generation means
   `Lost`, permanently. A renewal the store did not confirm is tried again
-  on the next tick. One call on the lease takes at most
-  10 s (`writer::CALL_MS`), whatever the term. Log one line per outage.
-- Everybody else reads the `Right`. The write deadline uses monotonic time.
-  Wall time determines lease expiry in the store. A missed deadline means
-  `Unconfirmed`. A successful conditional renewal can restore `Valid` with
-  the same token, even after expiry.
+  on the next tick. One call on the lease takes at most 10 s
+  (`writer::CALL_MS`), whatever the term. Log one line per outage.
+- Everybody else reads the `Right`, which carries one `Phase`. The write
+  deadline uses monotonic time; wall time only sets the expiry in the store.
+  - `Valid(until)`: write until 2/3 of the term after the last confirmed
+    renewal.
+  - `Unconfirmed`: past that deadline without an answer of the store. No
+    transaction, PUT or DELETE begins. A conditional renewal that still
+    succeeds restores `Valid` with the same token, even after expiry.
+  - `Lost`: the store names another holder, or the owner closed. Permanent.
 - The VFS checks the right at the first journal write. A transaction already
   in progress may commit or roll back locally. The pump and maintenance
   check before every PUT and DELETE. That deadline is the only fence of a
   DELETE: maintenance does not read the lease in the store as well (22 Dec
   2026, Derek). A call must therefore fit its budget ("Numbers"), and the
   monotonic clock must keep running while an instance is paused.
-- On close revoke locally. Only when the data lane has no running or queued
-  work may the lease task try one conditional expiry with the same token
-  (`Lanes::revoked`, `Lease::expire`). Otherwise, or on failure, let it
-  expire. Never wait for this write or delete the lease.
+- On close revoke locally. Once every job that ran or waited on the data
+  lane at that moment has run, the lease task tries one conditional expiry
+  with the same token (`Lanes::revoked`, `Lease::expire`). A stopping app
+  waits for that within its grace (`Lanes::handing_back`). When it ends
+  first, or the write fails, the lease runs out. Never delete the lease.
+- Raw manifests carry the token. Two on one sequence are never `Corrupt`:
+  the highest token wins, then the latest `at`. A fixed key (snapshot,
+  window) that exists with a higher token is `LeaseLost`.
 
 ### Open and restore
 
@@ -95,10 +103,14 @@ An explicit change of destination starts a fresh snapshot.
 
 Use one restore implementation. `restore::Restore` writes to scratch in
 bounded rounds. `prepare::Restoring` adds a marker seal. `restore::stage`
-runs the same steps in one call for the mirror and catalogue. The host
-verifies the entire scratch database with SQLite `PRAGMA integrity_check`.
-For a writer, install under the lease that began the restore. Discard
-unfinished restores on close and start from the current tip on the next open.
+runs the same steps in one call for the mirror and catalogue. Every part is
+checked against its hash in the manifest before its pages are written, and
+every page must be accounted for. `prepare::install` then hands the scratch
+file to a callback of the host, which may run SQLite's
+`PRAGMA integrity_check`. EasyFlor no longer does (22 Dec 2026, Derek): it
+read a whole database back to prove the same bytes. For a writer, install
+under the lease that began the restore. Discard unfinished restores on close
+and start from the current tip on the next open.
 
 Install under a durable intent. Remove the old marker and rollback journal,
 rename the verified file over the destination, write the new marker if
@@ -246,14 +258,17 @@ This loss is accepted. Combining writes from separate histories is forbidden.
   without the mutexes).
 - S3 requires strong GET/LIST consistency, atomic PUT and enforced
   conditions. Keep complete listings (maintenance reads one page of keys
-  with `list_batch`), bounded GET rounds under the app
-  Gate and one adapter attempt per data call. Drop extra connections on
-  the first non-round call. The lease bypasses the Gate and handles
+  with `list_batch`) and bounded GET rounds under the app Gate. One attempt
+  per call, except on a connection that turns out closed: `leanhttp` sends a
+  GET once more on a new one, the adapter a PUT or DELETE that failed within
+  a second (`once_more`). Drop extra connections on the first non-round
+  call. The lease bypasses the Gate and handles
   quoted ETags and ghost objects.
-- HopOS uses one async storage path with `Files`, `Wait`, OP_SYNC,
-  coalesced writes and read-ahead. The host runs the lease and data lanes,
-  provides reliable UTC and monotonic clocks, supplies real entropy and
-  enforces the call budgets.
+- HopOS uses one async storage path with `Wait`, OP_SYNC, coalesced writes
+  and read-ahead: `Files` for haasbase, haasdrive and Spin; EasyFlor has an
+  actor of its own over the same calls. The host runs the lease and data
+  lanes, provides reliable UTC and monotonic clocks, supplies real entropy
+  and enforces the call budgets.
 - `tools/gate.sh` gates releases. Keep smoke, persistence and benchmark
   tools. RISC-V is build-only. Seed through the owner.
 
@@ -301,6 +316,11 @@ A number changes only with its reason.
   upload, parallel upload, connection timers, conditional `current` updates
   and a second format writer. The host uses the S3 adapter directly.
   The Hop `store_*` path and a separate lease dial stay out.
+- Second lines of defence, removed on 22 Dec 2026 (Derek: one line per
+  danger): the resend record, the GET after a failed manifest or `current`
+  PUT, the witness page, the second hash of a segment, the lease GET before
+  DELETEs, the exception to the 15 minute wait, the quick lease retries, and
+  limits on parallel GETs beside the Gate.
 
 ## Change rule
 

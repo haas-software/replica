@@ -151,13 +151,13 @@ Met I/O valt het verschil in de ruis. In de cache kost `Many` 1 tot 7 % en
 | `tracking` | Marker ongeldig vóór write; dirty-logrecords duurzaam vóór DB-sync; twee slots, header als laatste; foutinjectie op iedere rewritefase |
 | `marker`, `replication` | Previous/uncertain, onderdelen vóór manifest; een intentie gaat binnen één leven met dezelfde sleutel en bytes opnieuw, en vindt na een onbekende PUT haar eigen bytes |
 | `capture` | Consistente lokale spool, per-segment snapshotpaginabereik, gebundelde reads; detectie van externe wijzigingen en ongedekte groei |
-| `prepare` | Openen in vijf regels (zie [group.md](group.md)): ons eigen bevestigde of onderweg zijnde manifest gaat door, een lege, beschadigde of achterlopende store krijgt een nieuwe snapshot vanaf lokaal, anders wint de store (herstel, vervanging gemeld); `open_local` zonder store voor een aansluitend leven; beschadiging onderscheiden van transportproblemen |
+| `prepare` | Openen naar de vijf regels van [KAM.md](../KAM.md); `open_local` zonder store voor een aansluitend leven; beschadiging onderscheiden van transportproblemen |
 | `restore` | Scratch + verplichte verificatie, duurzame intent, oud journal weg, rename (één stap, duurzaam), intent weg; koude foutinjectie vóór/na publicatiefasen |
 | `compact` | Vensters `(start,end]`, contiguous sequences, shrink/grow-uitvoer gelijk aan de vaste fixture en veilige verwijdervolgorde |
 | `maintenance` | Bewaarschema (standaard 15m:2h, 1h:24h, 24h:168h) en jaar-0001-tijdanker, multilevel samenvoegen; alle twaalf afgebroken verwijderstappen blijven herstelbaar |
 | `owner` | Openen, VFS, capture, bevestiging en sluiten, interval ook na fouten, herstelbeslissing duurzaam vóór nieuwe tracking, automatische reparatie met lineage |
 | `archive` | Begrensde catalogus met nanoseconden; offline Fetch weigert levende DB en sidecars, verificatie vóór publicatie |
-| `writer` | Hop-lease met CAS: tweede node is lezer, één leasetaak (`Lease::renew` elke TTL/6) die de `Phase` publiceert, schrijfdeadline op twee derde TTL, verloren PUT-antwoord alleen voor de eigen eigenaar, geen vrijgave, elke claim over een verlopen lease een hogere generatie, het lokale token (`take_over`), read-only opslag |
+| `writer` | Hop-lease met CAS naar de regels van [KAM.md](../KAM.md), het lokale token (`take_over`, `settled`), read-only opslag |
 | `replica-s3` | Lean SigV4, begrensde streaming-GET en complete listings; annulering vergiftigt het transport |
 
 Bij generatieopruiming gaat eerst het snapshotmanifest weg, daarna de overige

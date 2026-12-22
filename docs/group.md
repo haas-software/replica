@@ -18,12 +18,9 @@ De lokale SQLite-database is de primaire kopie. Twee garanties, meer niet:
 
 Herontwerp naar die twee garanties (12-12-2026, na de review van v3.2.9).
 
-- **Lease.** Geen vrijgave en geen delete meer: sluiten trekt het recht
-  lokaal in. Is de databaan dan leeg, dan schrijft de leasetaak de lease
-  nog één keer, verlopen; anders loopt hij af. Elke claim over een verlopen lease verhoogt
-  de generatie (het token is monotoon). **v3 en v4 mogen niet samen op één
-  tenant draaien** (v3 verwijdert de lease en begint weer bij token 1). Het
-  formaat van het leaseobject is ongewijzigd.
+- **Lease.** Geen delete meer: het token is monotoon. **v3 en v4 mogen niet
+  samen op één tenant draaien** (v3 verwijdert de lease en begint weer bij
+  token 1). Het formaat van het leaseobject is ongewijzigd.
 - **Formaten.** Manifest en marker ongewijzigd. Een lokaal
   `.replica-pending` van een oudere versie wordt genegeerd. Nieuw
   lokaal bestand per volume: `replica-token`. Een archief met twee
@@ -50,19 +47,10 @@ atomair over databases heen: elke database publiceert op zijn eigen moment.
 ## De lease: één taak, één waarde
 
 `writer::claim` geeft een `Lease`. Die is van de leasetaak van de host en van
-niemand anders: `Lease::renew` elke `Lease::every_ms()` (TTL/6), met een
-store-call die hoogstens zo lang duurt. De taak publiceert één waarde, de
-`Phase`, in het `Right` dat de VFS, de pomp, het onderhoud en de host lezen.
-
-| Fase | Betekenis |
-| --- | --- |
-| `Valid(tot)` | Schrijven mag tot 2/3 termijn na de laatste bevestigde vernieuwing |
-| `Unconfirmed` | Deadline voorbij, de store antwoordde niet: niets begint (geen transactie, geen PUT); een vernieuwing die alsnog lukt maakt hem weer `Valid`, zelfde token |
-| `Lost` | De store noemt een andere houder, of de eigenaar sloot: blijvend |
-
-De VFS kijkt alleen aan het begin van een transactie; een lopende transactie
-maakt lokaal af. De pomp en het onderhoud kijken vlak vóór elke PUT en DELETE.
-Op HopOS is de leasebaan de leasetaak (`Lanes::keep`, `Lanes::keep_lease`).
+niemand anders; iedereen leest de `Phase` in het `Right`. De regels (fasen,
+deadline, teruggave) staan in [KAM.md](../KAM.md) onder "Writer", de getallen
+onder "Numbers". Op HopOS is de leasebaan de leasetaak (`Lanes::keep`,
+`Lanes::keep_lease`).
 
 ## De pomp: intentie, versturen, bevestigen
 
@@ -99,24 +87,13 @@ de bestanden met ongepubliceerde wijzigingen. Die blijven lokaal duurzaam.
 ## Openen: nooit in een verzoek
 
 Na de claim zegt `writer::take_over(volume, &lease)` of dit leven aansluit op
-het vorige van het volume. Generatie en achtervoegsel van de eigenaar in
-`replica-token` moeten beide overeenkomen met de aangetroffen lease.
+het vorige van het volume.
 
-- **Aansluitend:** `Group::open_local(file, sync)`, zonder één store-call. Het
-  lokale bestand is de waarheid; de pagina's van een increment dat onderweg
-  was gaan in het volgende mee, een onderbroken snapshot begint opnieuw. `open_local` is voor een bestand dat lokaal compleet is; hij maakt
-  nooit een bestand aan. Een bestand dat de bucket ook niet heeft, begint met
-  `Group::create`.
-- **Anders:** `Group::settle(file, sync)` in de open-job of een jaar-job,
-  vijf regels:
-
-| | Toestand | Gevolg |
-| --- | --- | --- |
-| 1 | Geen lokaal bestand of marker | Herstellen als de store iets heeft, anders beginnen |
-| 2 | De tip is ons bevestigde manifest | Doorgaan |
-| 3 | De tip is ons manifest dat onderweg was | Bevestigen, doorgaan |
-| 4 | Store leeg, beschadigd, of achter in onze eigen generatie | Nieuwe snapshot vanaf lokaal |
-| 5 | Anders | De store wint: herstellen; `Report::restored(file)` meldt dat de lokale kopie vervalt |
+- **Aansluitend:** `Group::open_local(file, sync)`, zonder één store-call, voor
+  een bestand dat lokaal compleet is; hij maakt nooit een bestand aan. Een
+  bestand dat de bucket ook niet heeft, begint met `Group::create`.
+- **Anders:** `Group::settle(file, sync)` in de open-job of een jaar-job. De
+  vijf regels staan in [KAM.md](../KAM.md) onder "Open and restore".
 
 `Group::settle` doet de regels zonder het herstel en zonder te openen
 (`false`: de store wint, niets is veranderd): de host herstelt zelf in
@@ -131,11 +108,8 @@ nieuw herstel of een nieuwe snapshot, nooit de oude marker op nieuwe pagina's.
 Sluit het domein vóór `install`, dan begint het volgende leven het herstel
 opnieuw: een host bewaart geen herstel over een sluiting heen.
 
-**Het token:** sluit het leven aan, dan legt `take_over` het nieuwe token
-meteen vast. Anders blijft het token staan tot de host
-`writer::settled(volume, &right)` aanroept, nadat elk lokaal bestand door
-`settle` of een herstel ging. Een leven dat eerder eindigt, laat het volume
-zoals het was: het volgende vergelijkt opnieuw.
+Sluit het leven niet aan, dan roept de host `writer::settled(volume, &right)`
+aan nadat elk lokaal bestand door `settle` of een herstel ging.
 
 Een **spiegel** is een alleen-lezen ontwikkelkopie van productie.
 `prepare::mirror` herstelt bij openen het volledige bestand uit `current`
@@ -154,11 +128,8 @@ De host opent de kopie met `open_read_only` of `open_read_only_with`.
 5. Tussen twee verzoeken `Group::rest` (alleen lokaal werk); alleen
    `Error::LeaseLost` betekent sluiten. `Group::phase` zegt of writes wachten.
 6. Sluiten: SQL dicht, `Group::flush`, `Group::close`, dan
-   `Lanes::revoked`. Geen vrijgave en geen delete: de leasetaak schrijft de
-   lease nog één keer met `expires_at = nu` zodra elke job die bij de
-   intrekking op de databaan stond gelopen heeft (dan is er geen PUT meer
-   onderweg). Een app die stopt, wacht daarop binnen zijn gratie
-   (`Lanes::handing_back`); eindigt hij eerder, dan loopt de lease af.
+   `Lanes::revoked`; een app die stopt, wacht binnen zijn gratie op
+   `Lanes::handing_back`.
 
 `Report`: `retry` (met oorzaak en `next_ms`), `failed`, `published`,
 `restored`.

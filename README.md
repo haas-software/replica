@@ -17,68 +17,8 @@ is primary. A takeover may lose recent writes. Replica guarantees **one
 active writer** and **a complete restore point from a single history**,
 even when a request lands after the writer has lost its lease.
 
-This patch bounds the S3 bill. Maintenance no longer reads the whole
-generation every minute: the owner keeps what it knows in memory, a round
-makes at most 128 store calls and only runs with work due, a failed round
-backs off to 15 minutes, and a backlog drains in bounded rounds. The default
-publish interval goes from 15 s to 60 s and KAM's lease term from 30 s to
-5 minutes (a renewal every 50 s). A database that publishes every minute
-makes about 320 data calls an hour (6,500 in 4.0.2 at 15 s), an idle one 3
-(240), and a domain 72 lease calls (720). KAM "Numbers" has the budgets, and
-the tests count the calls. The bucket format is unchanged.
-
-A host passes the term itself (`ttl_ms`) and sets its own deadline per lease
-call: keep that at `writer::CALL_MS` (10 s), not at a share of the term.
-With a term of 5 minutes, a restart on the same node starts at once only
-after a stop that expired the lease (once the jobs on the data lane at
-close have run, within the app's grace: `Lanes::handing_back`). After a
-crash, or a stop whose data lane did not drain in its grace, it waits out
-the term, like another node.
-
-One call changed for hosts that run maintenance themselves:
-`Maintenance::run` takes `&mut self`, and `Replica::maintenance_finish` takes
-the job back (`maintenance_finish(b, job, result)`). `Group` hosts change
-nothing. `Report` steps of the maintenance now name where the round was
-(`maintain-list`, `-audit`, `-merge`, `-prune`, `-generations`) and, when a
-store call failed, the call, its key and what the store said
-(`step=maintain-generations:directories_after:<prefix>:<reason>`; of a
-refused request the reason is the operation, the key, the status and the S3
-error code, never the body).
-
-**A host that wraps a store implements three more `Store` methods**, which
-have no default, so a wrapper without them does not compile: `list_batch`
-(returns `Batch`, with `more` as the store says it), `directories_after` (a
-page of generations in one request) and `requests` (the maintenance pays per
-request really sent). A wrapper forwards all three, and `detail` too (that
-one has a default; without it a failure line has no reason). A directory on
-a host or a test store uses `object::whole_batch`,
-`object::whole_directories_after` and `None`.
-
-Generation cleanup starts once a day per database and then goes on round
-after round, a page of 1,000 generations at a time from oldest to newest,
-until it has passed them all. A transport error only costs that round; any
-other failure ends that day's sweep. An expired generation of
-22 objects costs about 23 calls, so 17,861 of them (easybase, 13 Dec 2026)
-are some 410,000 calls: 53 hours of rounds, spread over the days on which
-they expire. Complete generations stay for the retention (28 days).
-
-After an invalidation (a write outside the VFS, a gap, damage in the store)
-a fresh snapshot waits until 15 minutes after the start of the generation it
-replaces (`Config::snapshot_wait`). `Group` reports that once as
-`step=snapshot-held`. A flush does not wait (`Replica::capture_closing`),
-and proven damage in the store skips the wait once. A fault that invalidates every publication makes at
-most four generations an hour, not two a minute.
-
-Until lean v3.3.1 is tagged, `Cargo.toml` patches `leans3` to a local
-worktree (`max-keys` on every LIST page, `Client::list_first`). That section
-is temporary and marked so.
-
-4.0.2 prevented compaction from folding a previous writer's late commit
-into a new writer's history, preserved large pending increments across
-restarts and shared one flush deadline between local capture and waiting for
-the pump.
-
-[KAM.md](KAM.md) defines the scope, limits and rules for changes.
+[KAM.md](KAM.md) defines the scope, the rules of the lease and of opening,
+the numbers, and the rules for changes.
 
 The library covers change tracking, snapshots and increments, the open rules,
 restore, compaction, retention, generation cleanup, a restore-point catalogue
@@ -139,7 +79,7 @@ those pages at a checkpoint.
 
 ## Versions and pins
 
-Pin Replica by tag. Versions 4.0.1 and 4.0.2 pin HopOS v3.3.2 and Lean v3.3.0; 4.0.3 pins HopOS v3.3.3 and Lean v3.3.1 (`max-keys`, `start-after`); 4.1.0 pins HopOS v3.3.4 (SMP for apps) and adds SQLite on several cores (`Threads::Many`, shared connections whose locks go to the storage); 4.1.1 hands the writer lease back at a stop once the data lane drained, instead of letting it run its term.
+Pin Replica by tag.
 
 | Dependency | Crates | Pin |
 | --- | --- | --- |
@@ -227,71 +167,24 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
 
 1. **Claim.** `writer::claim(b, &mut s3.lease(key, ttl_ms), node, ttl_ms, now,
    mono)` (the wall clock for `expires_at`, the monotonic clock for the write
-   deadline) returns `Role::Writer(Lease)` or `Role::Reader`; an unreachable store is an
-   error, not a role. A reader opens SQLite with `Engine::open_read_only` on
-   storage of its own that refuses writes. A claim over an expired lease
-   raises the generation, so the fencing token never repeats.
+   deadline) returns `Role::Writer(Lease)` or `Role::Reader`; an unreachable
+   store is an error, not a role. A reader opens SQLite with
+   `Engine::open_read_only` on storage of its own that refuses writes.
 
-   **The lease task.** The `Lease` belongs to one task of the host. It calls
-   `Lease::renew` every `Lease::every_ms()` (a sixth of the TTL) with a store
-   call that may take at most `writer::CALL_MS` (10 s), and does nothing else. Everyone else
-   reads the `Right` (`Lease::right()`), which carries one value, the `Phase`:
-   `Valid(until)`, `Unconfirmed` (past the write deadline and the store did
-   not answer: nothing new begins, the task keeps renewing, and a renewal that
-   lands makes it `Valid` again with the same token) or `Lost` (the store
-   names another holder, or the owner closed; final).
-
-   **Write deadline and call budget.** A writer writes until two thirds of the
-   TTL after its last confirmed renewal; another node takes over only after
-   the full TTL. The VFS checks at the start of a transaction (one in flight
-   finishes locally); the pump and maintenance check right before every PUT
-   and DELETE, so the PUT itself must fit in the remaining third: **the budget
-   of one store call (connect, TLS, upload, response) is less than TTL/3 minus
-   the clock skew between nodes**. A call that takes longer anyway can land
-   after a takeover; that is what fencing is for.
-
-   **Fencing in the store.** Every manifest carries its writer's fencing token
-   (`lease_generation`). Two raw manifests on one sequence are never
-   `Corrupt`: `object::layout` keeps the highest token, then the latest `at`.
-   Fixed keys (snapshot, windows) use `Store::put_new` (`If-None-Match: *`);
-   if the key already exists with a higher token, that is `LeaseLost`.
-   If an old writer still moved `current` to its generation, the holder's
-   hourly audit moves it back.
+   The `Lease` belongs to one task of the host, which calls `Lease::renew`
+   every `Lease::every_ms()` and does nothing else. Everyone else reads the
+   `Right` (`Lease::right()`). The phases, the deadline, the fencing and the
+   budget of a store call are in KAM.md, "Writer" and "Numbers".
 
 2. **Open, never in a request.** `writer::take_over(volume, &lease)` says
-   whether this life follows the previous life of the volume: the local token
-   (the file `replica-token`) matches both the generation and the owner suffix
-   of the lease found at claim.
-
-   - It follows: `Replica::open_local` (or `Group::open_local`), without one
-     store call. The local file is the truth; the pages of an increment that
-     was on its way go into the next one, an interrupted snapshot starts
-     fresh. `open_local` is for a file that is complete locally; it
-     never creates a file. A file the bucket does not have either is begun
-     with `Replica::create` (`Group::create`).
-   - Otherwise: `Replica::prepare` (`prepare::reconcile`) in an open job. The
-     callback verifies a scratch restore with real SQLite
-     `PRAGMA integrity_check`. Five rules:
-     1. no local file or marker: restore if the store has data, else bootstrap;
-     2. the tip of the store is our confirmed manifest: continue;
-     3. the tip is our pending manifest: acknowledge and continue;
-     4. the store is empty, damaged, or behind us in our own generation: a new
-        snapshot from the local database;
-     5. otherwise the store wins: restore. What the local copy had and the
-        store did not is dropped (`Settled::Restore { replaces }`,
-        `Report::restored` in a group); the host logs one line.
-
-   No outcome keeps a database closed. `prepare::settle` (`Group::settle`)
-   applies the rules without the restore and without opening, for a host
-   that restores in steps (`prepare::Restoring`, then `prepare::install`, in
-   the same life). A restore always goes to a scratch file beside the
-   database; the install checks it and renames it over the database
-   (`Storage::rename`: one step, also over a power cut, so a restore is
-   written once locally). After a takeover
-   that does not follow, the local token stays as it was until the host calls
-   `writer::settled(volume, &right)`, once every local file passed `prepare`
-   or `settle`: a life that ends before that leaves the volume to be compared
-   again.
+   whether this life follows the previous life of the volume. If so,
+   `Replica::open_local` opens a complete local file without one store call.
+   Otherwise `Replica::prepare` compares the file with the store in an open
+   job. `Replica::create` begins a file that exists nowhere yet. A host that
+   restores in steps uses `prepare::settle`, `prepare::Restoring` and
+   `prepare::install`. After a takeover that does not follow, call
+   `writer::settled(volume, &right)` once every local file passed `prepare`
+   or `settle`. The five rules are in KAM.md, "Open and restore".
 
 3. **SQL.** Use `Replica::vfs(&mut storage)` (or `Tracker::vfs`). Initialise
    the engine with a borrowed, aligned `u64` heap:
@@ -320,17 +213,10 @@ handles quoted ETags and ghost objects of some providers the way Hop does.
    the confirmed sequence when the owner first lists its generation stops
    compaction with `Gap` and schedules a fresh snapshot.
 7. **Close.** Close SQL, give the pump a moment (`Group::flush` says honestly
-   what is not published), then `Replica::close` / `Group::close`: the right
-   is revoked locally, also for jobs still on a lane. Nothing is released
-   or deleted. Once every job that ran or waited on the data lane at that
-   moment has run (no PUT of this writer can be in flight any more), the
-   lease task writes the lease once more with `expires_at = now`
-   (`Lanes::revoked`, `Lease::expire`) and the next holder claims at once; a
-   stopping app waits for that within its grace (`Lanes::handing_back`).
-   When the app ends first, the lease runs out, and the next holder claims
-   at most one TTL later.
-   What was not published stays durable locally for the next life of this
-   volume; another node gets the previous restore point.
+   what is not published), then `Replica::close` / `Group::close`, then
+   `Lanes::revoked`; a stopping app waits for `Lanes::handing_back` within
+   its grace. What was not published stays durable locally for the next life
+   of this volume; another node gets the previous restore point.
 
 `apps/sqlite-persist/src/pipeline.rs` shows the complete chain on HopOS;
 `core/tests/replication.rs` does the same with native SQLite and fault
