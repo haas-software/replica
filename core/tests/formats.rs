@@ -4,7 +4,7 @@ use replica_core::{
     Error,
     coverage::{Pages, growth_gap},
     dirty,
-    manifest::{Layout, Manifest},
+    manifest::{Layout, Manifest, Part},
     segment::{self, Segment},
     time::Time,
 };
@@ -14,6 +14,14 @@ const DIRTY: &[u8] = include_bytes!("fixtures/dirty.bin");
 const MAN: &[u8] = include_bytes!("fixtures/manifest.json");
 const WIN: &[u8] = include_bytes!("fixtures/window.json");
 const GEN: &str = "20260930-123456-abcdef0123456789";
+/// The segment as a manifest names it: its hash is what tells damage.
+fn named(bytes: &[u8]) -> Part {
+    Part {
+        key: String::new(),
+        size: bytes.len() as u64,
+        hash: replica_core::hash(bytes),
+    }
+}
 #[test]
 fn segment_fixture_exact_and_untrusted_lengths() {
     let seg = Segment::decode(SEG).unwrap();
@@ -27,7 +35,7 @@ fn segment_fixture_exact_and_untrusted_lengths() {
     for index in 0..SEG.len() {
         let mut damaged = SEG.to_vec();
         damaged[index] ^= 0x80;
-        assert!(Segment::decode(&damaged).is_err());
+        assert!(named(SEG).read(&damaged).is_err());
     }
     assert!(segment::encode(512, 1536, &[pages[0], pages[0]]).is_err());
     assert!(segment::encode(512, 1536, &[(4, pages[0].1)]).is_err());
@@ -83,24 +91,23 @@ fn compressed_segments_roundtrip_and_reject_damage() {
             }
         }
         // Elke afgebroken lengte en omgedraaide bit: een fout, geen paniek.
+        assert!(named(&packed).read(&packed).is_ok());
         for end in (0..packed.len()).step_by(7) {
             assert!(Segment::decode(&packed[..end]).is_err());
         }
         for index in (0..packed.len()).step_by(3) {
             let mut damaged = packed.clone();
             damaged[index] ^= 0x10;
-            assert!(Segment::decode(&damaged).is_err());
+            assert!(named(&packed).read(&damaged).is_err());
         }
     }
-    // Een kloppende hash over een kapot LZ-blok: decode slaagt, het lezen
-    // van de pagina geeft een fout of nooit de oorspronkelijke pagina.
+    // Een kapot LZ-blok: decode slaagt, het lezen van de pagina geeft een fout
+    // of nooit de oorspronkelijke pagina.
     let page = vec![b'x'; 4096];
     let packed = segment::encode_with(4096, 4096, &[(1, &page)], true).unwrap();
     for at in 32..packed.len() - 32 {
-        let mut bad = packed[..packed.len() - 32].to_vec();
+        let mut bad = packed.clone();
         bad[at] ^= 0xFF;
-        let digest = replica_core::hash(&bad);
-        bad.extend_from_slice(&digest);
         if let Ok(seg) = Segment::decode(&bad) {
             let mut out = vec![0u8; 4096];
             let (_, p) = seg.pages().next().unwrap();

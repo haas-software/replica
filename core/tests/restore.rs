@@ -289,7 +289,7 @@ fn a_part_is_hashed_in_pieces() {
     assert_eq!(seg.page_size(), 16384);
     let pieces = bytes.len().div_ceil(replica_core::HASH_PIECE);
     assert!(pieces >= 8, "{pieces}");
-    assert!(between >= 2 * pieces - 1, "{between} of {pieces} pieces");
+    assert_eq!(between, pieces);
     let mut n = 0;
     let stopped = part.read_with(&bytes, &mut || {
         n += 1;

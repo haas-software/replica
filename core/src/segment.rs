@@ -10,7 +10,7 @@
 //! Lezen accepteert beide; welke een capture schrijft, kiest de eigenaar
 //! ([`Segments::compress`]); een compactie schrijft `SPINSEG2` zodra één
 //! invoersegment dat is.
-use crate::{Error, Result, hash, hash_in_pieces, reserve};
+use crate::{Error, Result, hash, reserve};
 use alloc::vec::Vec;
 use replica_sqlite::lz;
 /// Eén segment mag maximaal 32 MiB kosten, vóór enige allocatie gecontroleerd.
@@ -81,13 +81,10 @@ fn be32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 impl<'a> Segment<'a> {
-    /// Controleert lengtes, hash, pagina-identiteiten en duplicaten vóór gebruik.
+    /// Controleert lengtes, pagina-identiteiten en duplicaten vóór gebruik. De
+    /// hash van de inhoud staat in het manifest: een segment uit de store komt
+    /// binnen via [`crate::manifest::Part::read`].
     pub fn decode(bytes: &'a [u8]) -> Result<Self> {
-        Self::decode_with(bytes, &mut || Ok(()))
-    }
-    /// [`Segment::decode`] met `between` tussen de stukken van de hash
-    /// ([`crate::hash_in_pieces`]).
-    pub fn decode_with(bytes: &'a [u8], between: &mut dyn FnMut() -> Result) -> Result<Self> {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Limit);
         }
@@ -129,9 +126,7 @@ impl<'a> Segment<'a> {
                 .and_then(|n| n.checked_add(56))
                 .ok_or(Error::Corrupt)?
         };
-        if size != bytes.len()
-            || hash_in_pieces(&bytes[..size - 32], between)? != bytes[size - 32..]
-        {
+        if size != bytes.len() {
             return Err(Error::Corrupt);
         }
         let out = Self {

@@ -23,7 +23,7 @@ impl Part {
     pub fn read<'a>(&self, bytes: &'a [u8]) -> Result<Segment<'a>> {
         self.read_with(bytes, &mut || Ok(()))
     }
-    /// [`Part::read`] met `between` tussen de stukken van beide hashes
+    /// [`Part::read`] met `between` tussen de stukken van de hash
     /// ([`crate::hash_in_pieces`]).
     pub fn read_with<'a>(
         &self,
@@ -33,7 +33,7 @@ impl Part {
         if bytes.len() as u64 != self.size || hash_in_pieces(bytes, between)? != self.hash {
             return Err(Error::Corrupt);
         }
-        Segment::decode_with(bytes, between)
+        Segment::decode(bytes)
     }
 }
 /// Een gepubliceerd manifest maakt alle bijbehorende onderdelen samen zichtbaar.
