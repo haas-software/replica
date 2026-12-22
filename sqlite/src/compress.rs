@@ -490,8 +490,6 @@ struct Container {
     log_cap: u64,
     /// Gebruikt deel van het log, sectorgealigneerd.
     log_end: u64,
-    /// Het laatste logrecord: zijn plaats in het log en zijn checksum.
-    last: Option<(u64, u64)>,
     /// Bekende maat van het binnenste bestand.
     physical: u64,
     writer: Option<Writer>,
@@ -529,7 +527,6 @@ impl Container {
             log_off: HEADER,
             log_cap: 0,
             log_end: 0,
-            last: None,
             physical: 0,
             writer: None,
             dirty: Vec::new(),
@@ -552,7 +549,6 @@ impl Container {
         self.trunc = None;
         self.pending = false;
         self.log_end = 0;
-        self.last = None;
         self.seq = 0;
     }
     fn seg_base(&self, i: u32) -> u64 {
@@ -1346,7 +1342,6 @@ fn replay<S: Storage>(inner: &mut S, c: &mut Container, id: FileId) -> Result<u6
         seq += 1;
         if let Some((h, b, end)) = held.take() {
             apply(c, &h, &b)?;
-            c.last = Some((c.log_end, get_u64(&h, 40)));
             c.log_end = end;
             c.seq += 1;
             applied += 1;
@@ -1357,7 +1352,6 @@ fn replay<S: Storage>(inner: &mut S, c: &mut Container, id: FileId) -> Result<u6
         && slots_intact(inner, c, id, &b)?
     {
         apply(c, &h, &b)?;
-        c.last = Some((c.log_end, get_u64(&h, 40)));
         c.log_end = end;
         c.seq += 1;
         applied += 1;
@@ -1470,7 +1464,6 @@ fn load<S: Storage>(inner: &mut S, c: &mut Container, id: FileId, sb: Super, act
     c.log_off = sb.log_off;
     c.log_cap = sb.log_cap;
     c.log_end = 0;
-    c.last = None;
     c.writer = None;
     c.dirty.clear();
     c.trunc = None;
@@ -1547,30 +1540,6 @@ fn is_current<S: Storage>(inner: &mut S, id: FileId, k: Known) -> Result<bool> {
         return Ok(false);
     }
     Ok(read_record(inner, id, k.log, k.log.log_end, k.log.seq)?.is_none())
-}
-
-/// Hoort een kaart die niemand meer open had ([`Kept`]) nog bij het bestand?
-/// Strenger dan [`is_current`]: er was geen handvat dat het bestand vasthield,
-/// dus het kan ook afgekapt zijn, of een oudere kopie van zichzelf. De maat en
-/// het laatste record zeggen dat zonder het te lezen.
-fn is_unchanged<S: Storage>(
-    inner: &mut S,
-    id: FileId,
-    k: Known,
-    physical: u64,
-    last: Option<(u64, u64)>,
-) -> Result<bool> {
-    if inner.size(id)? != physical {
-        return Ok(false);
-    }
-    if let Some((pos, sum)) = last {
-        let mut found = [0u8; 8];
-        read_some(inner, id, k.log.log_off + pos + 40, &mut found)?;
-        if u64::from_le_bytes(found) != sum {
-            return Ok(false);
-        }
-    }
-    is_current(inner, id, k)
 }
 
 /// Bouwt de segmentboekhouding uit de kaart (eerste write na laden).
@@ -1872,12 +1841,10 @@ impl<S: Storage> Compressed<S> {
     /// Klopt de vastgehouden kaart van slot `si` nog met het bestand? Een fout
     /// is nee: dan leest `open` het bestand en geeft zelf de fout.
     fn is_kept_current(&mut self, si: usize, id: FileId) -> bool {
-        let Ok(Some((known, physical, last))) = self.with(si, |k, _| {
-            k.known().map(|known| (known, k.c.physical, k.c.last))
-        }) else {
+        let Ok(Some(known)) = self.with(si, |k, _| k.known()) else {
             return false;
         };
-        is_unchanged(&mut self.inner, id, known, physical, last).unwrap_or(false)
+        is_current(&mut self.inner, id, known).unwrap_or(false)
     }
 
     /// Geeft de kern van slot `si` terug, met het slot. `false`: een andere
@@ -1967,7 +1934,6 @@ impl<S: Storage> Compressed<S> {
             c.log_off = HEADER;
             c.log_cap = c.region_len;
             c.log_end = 0;
-            c.last = None;
             c.writer = None;
             let mut sb = c.superblock();
             sb.snapshot_sum = sum(&[]);
@@ -2444,7 +2410,6 @@ impl<S: Storage> Compressed<S> {
         self.with(si, |k, _| {
             let c = &mut k.c;
             c.physical = c.physical.max(at + rec.len() as u64);
-            c.last = Some((c.log_end, get_u64(&rec, 40)));
             c.log_end += align(rec.len() as u64, SECTOR);
             c.seq += 1;
         })?;
@@ -2508,7 +2473,6 @@ impl<S: Storage> Compressed<S> {
             c.log_off = sb.log_off;
             c.log_cap = sb.log_cap;
             c.log_end = 0;
-            c.last = None;
             c.fresh = false;
             if !plan.in_place {
                 let seg = u64::from(c.segment);

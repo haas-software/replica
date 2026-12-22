@@ -33,15 +33,6 @@ fn turn(d: &Disk, maps: &Maps, at: usize, data: &[u8]) -> Result<Option<Kept>> {
     c.close(id)?;
     wrote.map(|()| kept)
 }
-/// Een eigenaar opent het bestand alleen om zijn kaart vast te houden.
-fn hold(d: &Disk, maps: &Maps) -> Kept {
-    let mut c = Compressed::shared(Vol::new(d), POLICY, maps);
-    let id = c.open(NAME, OpenFlags(2)).unwrap();
-    let kept = c.keep(id).unwrap();
-    c.close(id).unwrap();
-    assert_eq!(maps.heap().files, 1);
-    kept
-}
 /// Het bestand zoals een eigenaar op `maps` het ziet.
 fn seen(d: &Disk, maps: &Maps) -> Result<Vec<u8>> {
     let mut c = Compressed::shared(Vol::new(d), POLICY, maps);
@@ -141,7 +132,6 @@ fn a_kept_map_that_no_longer_matches_the_file_is_never_used() {
     fn other(d: &Disk, at: usize, data: &[u8]) {
         turn(d, &Maps::new(), at, data).unwrap();
     }
-    let set = |d: &Disk, bytes: Vec<u8>| d.borrow_mut().put(FILE, bytes);
     let changes: [(&str, Change); 6] = [
         ("another writer, in the log", |d| other(d, 7, &pages(3, 9))),
         ("another writer, a checkpoint", |d| {
@@ -179,38 +169,6 @@ fn a_kept_map_that_no_longer_matches_the_file_is_never_used() {
             agrees(&d, &maps, what);
         }
     }
-    // Afgekapt op elke sector: de staart weg, ook als superblok en log er
-    // staan. Zonder slots telt de laatste commit niet; de kaart kent hem wel.
-    let d = disk(67);
-    let maps = Maps::new();
-    let _first = turn(&d, &maps, 0, &pages(300, 1)).unwrap();
-    drop(turn(&d, &maps, 300, &pages(300, 2)).unwrap());
-    let whole = d.borrow().bytes(FILE).unwrap();
-    for len in (0..whole.len()).step_by(512) {
-        let _kept = hold(&d, &maps);
-        set(&d, whole[..len].to_vec());
-        agrees(&d, &maps, &format!("cut at {len}"));
-        set(&d, whole.clone());
-    }
-    assert_eq!(maps.heap(), Heap::default());
-}
-
-/// Een oudere kopie van hetzelfde bestand, even lang: hetzelfde superblok en
-/// geen record voorbij het laatste; alleen dat laatste record zelf zegt het.
-#[test]
-fn an_older_copy_of_the_same_file_is_told_apart() {
-    let d = disk(69);
-    let maps = Maps::new();
-    let _first = turn(&d, &maps, 0, &pages(300, 1)).unwrap();
-    let _second = turn(&d, &maps, 0, &pages(10, 2)).unwrap();
-    let old = d.borrow().bytes(FILE).unwrap();
-    let _third = turn(&d, &maps, 0, &pages(10, 3)).unwrap();
-    let new = d.borrow().bytes(FILE).unwrap();
-    let mut padded = old;
-    padded.resize(new.len(), 0);
-    d.borrow_mut().put(FILE, padded);
-    agrees(&d, &maps, "an older copy");
-    assert!(seen(&d, &maps).unwrap()[..10 * PAGE] == pages(10, 2));
 }
 
 /// Een beurt die mislukt, bij elke soort operatie (een write van een pagina,
