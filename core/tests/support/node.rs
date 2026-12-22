@@ -167,7 +167,8 @@ impl Storage for Disk {
         self.fs.borrow_mut().exists(name)
     }
     fn random(&mut self, dst: &mut [u8]) -> Result {
-        self.fs.borrow_mut().random(dst)
+        ENTROPY.with_borrow_mut(|rng| dst.fill_with(|| (rng.next() >> 32) as u8));
+        Ok(())
     }
     fn unix_millis(&mut self) -> Result<i64> {
         self.fs.borrow_mut().unix_millis()
@@ -189,7 +190,7 @@ impl Node {
         Self::with(fs, POLICY)
     }
     /// Elke node heeft een schijf die na een mislukte `sync` vergeet
-    /// ([`Fs::lossy`]).
+    /// ([`Fs::lossy`]); [`Node::steady`] zet dat uit.
     pub(crate) fn with(mut fs: Fs, policy: Policy) -> Self {
         fs.lossy = true;
         let disk = Disk {
@@ -201,6 +202,11 @@ impl Node {
             maps: Maps::new(),
             policy,
         }
+    }
+    /// Een schijf die na een mislukte `sync` de volgende keer alsnog alles
+    /// schrijft (HopFS probeert het niet eens nog eens: de node valt).
+    pub(crate) fn steady(&self) {
+        self.fs().lossy = false;
     }
     /// Een bestand mag vanaf nu door meer eigenaren tegelijk open zijn.
     pub(crate) fn share(&mut self) {
@@ -289,6 +295,15 @@ impl Store for Remote {
     }
 }
 
+thread_local! {
+    /// De willekeur van alle schijven van een toets samen: twee nodes geven
+    /// nooit dezelfde poging-id, wat [`Fs`] met zijn teller per schijf wel doet.
+    static ENTROPY: RefCell<Rng> = RefCell::new(Rng::new(1));
+}
+/// Begint de willekeur van de schijven opnieuw, zodat een zaad zich herhaalt.
+pub(crate) fn entropy(seed: u64) {
+    ENTROPY.set(Rng::new(seed));
+}
 /// Een vaste reeks getallen bij een zaad.
 #[derive(Clone)]
 pub(crate) struct Rng(u64);
@@ -381,7 +396,7 @@ pub(crate) fn write(r: &Replica, node: &Node, image: &Image, pages: &[usize]) ->
     out.and(v.close(id))
 }
 /// Haalt `db` uit de store zoals een host met een job-rij: het herstel in
-/// stappen, na een fout verder met hetzelfde herstel (hoogstens vijf op rij),
+/// stappen, na een fout verder met hetzelfde herstel (na vijf een nieuw),
 /// dan de installatie, ook opnieuw na een fout. `failed` ziet de node na elke
 /// fout. De laatste fout als het niet lukte; `Ok(n)`: na `n` fouten.
 pub(crate) fn fetch<S: Store>(
@@ -422,11 +437,15 @@ pub(crate) fn fetch<S: Store>(
         match stepped {
             Ok(true) => return Ok(errors),
             Ok(false) => {}
-            Err(e) if errors >= 6 => return Err(e),
+            Err(e) if errors >= 20 => return Err(e),
             Err(_) => errors += 1,
         }
         if errors > seen {
             seen = errors;
+            if errors.is_multiple_of(5) {
+                // De host geeft op; wie het bestand daarna vraagt, begint opnieuw.
+                (under, sealed) = (None, false);
+            }
             failed(node);
         }
     }
@@ -446,17 +465,22 @@ pub(crate) fn elsewhere(bucket: &Bucket, config: &Config) -> Vec<u8> {
     node.read("db").unwrap()
 }
 /// Publiceert tot er niets meer te publiceren is, door fouten heen, met
-/// telkens `step` seconden ertussen; hoeveel beurten mislukten.
+/// telkens `step` seconden ertussen; hoeveel beurten mislukten. Een eigenaar die
+/// zich sloot (hij weet niet wat er staat), opent de host opnieuw.
 pub(crate) fn settle<S: Store>(
     r: &mut Replica,
     node: &Node,
     store: &mut S,
     now: &mut i64,
     step: i64,
+    config: impl Fn() -> Config,
 ) -> usize {
     let mut errors = Vec::new();
     loop {
         *now += step;
+        if r.is_closed() {
+            *r = reopen(node, &r.right().clone(), &config, *now);
+        }
         if let Err(e) = super::sync(r, &mut node.dir(), store, at(*now)) {
             errors.push(e);
         } else if !r.has_changes() {

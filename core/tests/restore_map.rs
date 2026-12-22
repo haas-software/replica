@@ -46,11 +46,26 @@ fn manifest(
     each: usize,
     pages: &[u32],
 ) -> Manifest {
+    let parts: Vec<Vec<u32>> = pages.chunks(each).map(<[u32]>::to_vec).collect();
+    manifest_of(bucket, image, seq, (total, total), &parts)
+}
+/// Een manifest met precies deze delen, dat eerst krimpt naar `min` pagina's
+/// en eindigt op `total`. Elk deel heeft eigen inhoud, ook voor een pagina die
+/// een eerder deel al had.
+fn manifest_of(
+    bucket: &mut Bucket,
+    image: &mut Vec<u8>,
+    seq: u64,
+    (min, total): (u32, u32),
+    pages: &[Vec<u32>],
+) -> Manifest {
     let size = u64::from(total) * PAGE as u64;
+    image.resize(min as usize * PAGE, 0);
     image.resize(size as usize, 0);
     let mut parts = Vec::new();
-    for (i, numbers) in pages.chunks(each).enumerate() {
-        let data: Vec<_> = numbers.iter().map(|&n| (n, page(n, seq as u8))).collect();
+    for (i, numbers) in pages.iter().enumerate() {
+        let mark = (seq as u8) << 4 | i as u8;
+        let data: Vec<_> = numbers.iter().map(|&n| (n, page(n, mark))).collect();
         for (n, bytes) in &data {
             image[(*n as usize - 1) * PAGE..][..PAGE].copy_from_slice(bytes);
         }
@@ -65,7 +80,7 @@ fn manifest(
         bucket.data.insert(key, bytes);
     }
     Manifest {
-        min_size: size,
+        min_size: u64::from(min) * PAGE as u64,
         first: seq,
         sequence: seq,
         at: Time::unix(1_790_765_296 + seq as i64, 0).unwrap(),
@@ -90,9 +105,44 @@ fn remote(total: u32, each: usize) -> (Bucket, Layout, Vec<u8>) {
     (bucket, layout, image)
 }
 
+/// Een plan waarin alles door elkaar ligt: latere delen van de snapshot
+/// overschrijven eerdere (een beeld over meer rustmomenten), increments
+/// overschrijven elkaar over de grens van een ronde heen, één krimpt en groeit
+/// binnen zichzelf, één krimpt naar een derde, en het laatste groeit voorbij wat
+/// er ooit was.
+fn tangled() -> (Bucket, Layout, Vec<u8>) {
+    let range = |from: u32, to: u32| (from..=to).collect::<Vec<u32>>();
+    let (mut bucket, mut image) = (Bucket::default(), Vec::new());
+    let mut add =
+        |seq, sizes, parts: &[Vec<u32>]| manifest_of(&mut bucket, &mut image, seq, sizes, parts);
+    let snapshot = add(
+        1,
+        (150, 150),
+        &[
+            range(1, 60),
+            range(61, 150),
+            range(40, 80),
+            vec![1, 60, 61, 150],
+        ],
+    );
+    let commits = vec![
+        add(2, (150, 150), &[range(20, 50), range(45, 70), vec![1, 50]]),
+        add(3, (90, 140), &[range(80, 140), vec![1, 90, 91]]),
+        add(4, (50, 50), &[vec![1, 49, 50]]),
+        add(
+            5,
+            (50, 170),
+            &[range(51, 120), range(110, 170), vec![1, 50, 51]],
+        ),
+    ];
+    let layout = Layout::new(snapshot, commits, PREFIX).unwrap();
+    (bucket, layout, image)
+}
+
 /// Herstelt `total` pagina's in rondes van één deel van 1000 pagina's: wat een
-/// gewone ronde na de eerste leest (de mediaan) en de hoogste, en alles samen.
-fn measured(total: u32) -> (u64, u64, Count) {
+/// gewone ronde na de eerste leest (de mediaan) en de hoogste, alles samen, en hoe
+/// groot het bestand werd.
+fn measured(total: u32) -> (u64, u64, Count, u64) {
     let (mut bucket, layout, image) = remote(total, 1000);
     let dest = Name::new("db").unwrap();
     let node = Node::new(Fs::default());
@@ -122,13 +172,15 @@ fn measured(total: u32) -> (u64, u64, Count) {
     assert!(node.read("db").unwrap() == image);
     assert_eq!(node.maps.heap(), Heap::default());
     rounds.sort_unstable();
-    (rounds[rounds.len() / 2], *rounds.last().unwrap(), count)
+    let size = node.fs().data("db").unwrap().len() as u64;
+    let (median, most) = (rounds[rounds.len() / 2], *rounds.last().unwrap());
+    (median, most, count, size)
 }
 
 #[test]
 fn a_round_reads_nothing_of_the_file_back_whatever_its_size() {
-    let (small, _, few) = measured(3_000);
-    let (large, most, many) = measured(60_000);
+    let (small, _, few, _) = measured(3_000);
+    let (large, most, many, size) = measured(60_000);
     eprintln!(
         "read back per round: 3,000 pages {small} bytes, 60,000 pages {large} bytes (at most \
          {most}); whole restore: {} of {} and {} of {} bytes written",
@@ -140,6 +192,8 @@ fn a_round_reads_nothing_of_the_file_back_whatever_its_size() {
     // De schoonmaker van de container verplaatst soms een segment (64 KiB).
     assert!(most <= 4 * u64::from(SEGMENT), "{most}");
     assert!(many.read * 20 < many.written, "{}", many.read);
+    // Eén keer het bestand, en de checkpoints van zijn kaart.
+    assert!(many.written * 10 < size * 13, "{} for {size}", many.written);
 }
 
 /// Een fout op elke write, sync, truncate, remove en rename van een heel
@@ -298,6 +352,48 @@ fn a_disk_error_ends_the_restore_and_a_new_one_gives_the_right_database() {
     }
     eprintln!("faults: {faults:?}");
     assert!(faults.iter().all(|&n| n > 500), "{faults:?}");
+}
+
+/// Een fout van de store in de ene ronde en een van de schijf in een volgende, op
+/// het plan waarin delen elkaar overschrijven en de database krimpt en groeit.
+/// Na de eerste gaat het herstel verder waar het was, bij de tweede blijft het;
+/// dan valt de stroom uit, en een nieuw herstel over wat er ligt (dat zelf ook een
+/// fout van de store treft) geeft de goede database, ook na een herstart.
+#[test]
+fn a_store_error_a_disk_error_and_a_power_cut_end_with_the_right_database() {
+    let (bucket, layout, image) = tangled();
+    let dest = Name::new("db").unwrap();
+    let flaky = || Some(("/data/".into(), 4));
+    let mut faults = 0;
+    for (width, policy) in [(1, POLICY), (3, POLICY), (3, Policy::plain())] {
+        for fault in (1..).flat_map(|n| [Fault::Before(n), Fault::After(n), Fault::Burst(n, 3)]) {
+            let what = format!("width {width}, {fault:?}");
+            let mut bucket = bucket.clone();
+            bucket.parallel = Some(Parallel {
+                requests: width,
+                bytes: 1 << 20,
+            });
+            let node = Node::with(Fs::default(), policy);
+            let mut restore = Restore::begin(&mut node.dir(), &layout, None, dest, LIMIT).unwrap();
+            bucket.get_flaky = flaky();
+            node.count().arm(fault);
+            let error = drive(&node, &mut bucket, &layout, &mut restore);
+            assert_eq!(error.is_some(), node.count().hit > 0, "{what}");
+            if error.is_none() {
+                break;
+            }
+            let cold = node.cut();
+            assert!(cold.fs().data("db").is_none());
+            let mut again = Restore::begin(&mut cold.dir(), &layout, None, dest, LIMIT).unwrap();
+            bucket.get_flaky = flaky();
+            assert_eq!(drive(&cold, &mut bucket, &layout, &mut again), None);
+            again.finish(&mut cold.dir()).unwrap();
+            let there = cold.cut().read("db.replica-restore-data").unwrap();
+            assert!(there == image, "{what}: a wrong database");
+            faults += 1;
+        }
+    }
+    assert!(faults > 1500, "{faults}");
 }
 
 /// Een GET die halverwege een herstel faalt, een deel dat ontbreekt en een deel
@@ -470,7 +566,7 @@ fn a_restored_container_has_the_page_size_of_its_database() {
         let mut r = Replica::create(&mut source.dir(), writer, config(), at(0)).unwrap();
         let all: Vec<usize> = (0..image.pages()).collect();
         node::write(&r, &source, &image, &all).unwrap();
-        node::settle(&mut r, &source, &mut store, &mut 0, 10);
+        node::settle(&mut r, &source, &mut store, &mut 0, 10, config);
         let restored = |page_size| {
             let policy = Policy {
                 create: true,

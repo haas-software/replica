@@ -122,7 +122,8 @@ het vorige van het volume. Generatie en achtervoegsel van de eigenaar in
 `Group::settle` doet de regels zonder het herstel en zonder te openen
 (`false`: de store wint, niets is veranderd): de host herstelt zelf in
 stappen (`prepare::Restoring`, daarna `prepare::install`, in hetzelfde
-leven) en opent met `Group::open_local`. Een herstel gaat altijd naar een
+leven) en opent met `Group::open_local`. Per bestand loopt er één herstel
+tegelijk; daar zorgt de aanroeper voor. Een herstel gaat altijd naar een
 scratchbestand; `install` controleert het en zet het met één rename op de
 plaats van het bestand (`Storage::rename`: het bestand is op elk moment het
 oude of het herstelde, en een herstel wordt lokaal één keer geschreven), na

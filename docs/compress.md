@@ -106,6 +106,13 @@ ook zonder "powersafe overwrite" (de VFS meldt dat niet). Een mislukte commit
 maakt de container voor de schrijver onbruikbaar tot hij hem sluit (onbekend wat
 duurzaam is); daarna leest de volgende toegang het bestand opnieuw.
 
+**Bekend gat.** Op een schijf die na een mislukte `sync` de bytes als geschreven
+merkt (Linux sinds 4.13), ziet die volgende toegang de mislukte commit staan en
+bouwt erop verder; na een stroomuitval zijn hij en elke latere commit weg. HopFS
+heeft dit niet: een mislukte schrijf of vastlegging laat daar de node vallen. Een
+herstel blijft bij elke fout van de opslag; het volgende begint op een vers
+bestand.
+
 **Meerdere eigenaren op één map** (de SQL-kant en de sync-kant van replica-core,
 leessessies): wie dezelfde `Maps` krijgt (`Compressed::shared`), deelt per
 bestand één kaart, 8 B per pagina één keer in plaats van per eigenaar (een
@@ -132,7 +139,9 @@ geen record na staat (vijf kleine reads); anders gaat hij weg en leest `open`
 het bestand. Hij gaat ook terug naar de heap bij `remove`, `rename`, een
 mislukte commit, en als het herstel klaar is of valt. Een `Storage`-omhulsel
 van een app moet `keep` doorgeven, en de opslagen van de opeenvolgende rondes
-moeten één `Maps` delen; anders is een herstel alleen trager.
+moeten één `Maps` delen; anders is een herstel alleen trager. Een capture houdt
+de kaart van de database op dezelfde manier vast: heeft niemand haar open, dan
+las elke stap die kaart anders twee keer.
 
 Een lening van het register overleeft nooit een aanroep van de
 binnenste opslag (die kan parkeren); de compiler bewijst dat (`with`).
@@ -202,7 +211,10 @@ piekgeheugen van 44 MB.
 | `plain_files_stay_plain_and_both_formats_mix`, `two_owners_see_each_others_commits`, `vacuum_into_converts_to_compressed_16k`, `damaged_containers_give_errors_not_panics` | gemengde formaten (ATTACH), `Policy::plain`, twee eigenaren (ook met `synchronous=OFF` en `journal_mode=TRUNCATE`: de ander ziet elke afgeronde transactie), omzetten, 300 beschadigde containers |
 | `owners_on_one_maps_share_one_map_and_give_it_back`, `readers_see_the_committed_state_while_one_writes`, `a_writer_gone_mid_transaction_leaves_readers_the_file`, `a_restore_leaves_a_tight_map` | vier eigenaren op één `Maps`: één kaart, commits meteen zichtbaar (ook via SQLite), heap leeg na het laatste handvat; tijdens een transactie (overschrijven, groeien, deelwrite, krimp) ziet een lezer de gecommitte staat, een tweede schrijver `SQLITE_BUSY`, een late opener deelt de kaart; een schrijver weg zonder commit: de lezer leest het bestand opnieuw; een herstel van 40.000 pagina's laat een kaart van precies 8 B per pagina |
 | `sqlite/tests/kept_map.rs` | een vastgehouden kaart: blijft tussen eigenaren en gaat met zijn `Kept`, een `rename` of een `remove`; nooit gebruikt na een andere schrijver (log of checkpoint), een ander, leeg, gewoon, verdwenen of op elke sector afgekapt bestand, een oudere kopie van hetzelfde bestand, of een mislukte beurt |
-| `core/tests/restore_map.rs` | een herstel met per ronde een nieuwe opslag: een ronde leest hoogstens 1 KiB terug bij 3.000 en bij 60.000 pagina's (de schoonmaker soms een segment), samen < 5% van wat er geschreven wordt; een fout op elke write, sync, truncate, remove en rename: geen verkeerde of achtergebleven kaart, en opnieuw beginnen (ook na een stroomuitval) geeft de hele database; hetzelfde herstel dat na zo'n fout doorgaat ook (één en drie delen per ronde, container en gewoon bestand, ook vier fouten op een rij), een mislukte GET houdt de voortgang en schrijft niets, en een herstel begint opnieuw wat er ook onder de scratchnaam ligt |
+| `core/tests/restore_map.rs` | een herstel met per ronde een nieuwe opslag: een ronde leest hoogstens 1 KiB terug bij 3.000 en bij 60.000 pagina's (de schoonmaker soms een segment), samen < 5% van wat er geschreven wordt; een fout op elke write, sync, truncate, remove en rename: geen verkeerde of achtergebleven kaart, en opnieuw beginnen (ook na een stroomuitval) geeft de hele database; na een fout van de schijf blijft het herstel bij die fout, ook op een schijf die na een mislukte `sync` vergeet, na een fout van de store en op een plan met krimp, groei en overlap; een mislukte GET houdt de voortgang en schrijft niets; de container krijgt de paginamaat van de database |
+| `core/tests/faults.rs` | een heel leven van een eigenaar (capture, publicatie, bevestiging, compactie, retentie) en een ophaling van begin tot installatie, met een fout op elke operatie van de schijf en van de store, en verder met hetzelfde object: de goede database of een fout, nooit een stil verschil |
+| `core/tests/budgets.rs` | wat een transactie, een publicatie, een ronde zonder wijzigingen, een compactieronde, een open en een snapshot lezen, schrijven en vragen, op een database en op een vijftien keer zo grote |
+| `core/tests/random.rs` | 2000 willekeurige levens met vaste zaden: schrijven, publiceren, stroomuitval, verhuizen, met fouten; `REPLICA_SEEDS` voor meer |
 | `core/tests/formats.rs` | `SPINSEG2` rondgang (nul, ruis, JSON, half) voor 512 B..64 KiB, afgebroken en omgedraaide bytes, kapot LZ-blok onder een kloppende hash |
 | `core/tests/compact.rs` | een `SPINSEG2`-invoer geeft een `SPINSEG2`-compactie met dezelfde pagina's als de vaste fixture |
 | `core/tests/compressed.rs` | SQL- en sync-kant elk een `Compressed<Dir>`: publiceren (alleen `SPINSEG2`, store < 1/3 van logisch), increment, herstel op een lege map (container of gewoon), een oude replica (`SPINSEG1`, gewoon bestand) door de nieuwe code, en oud en nieuw door elkaar |

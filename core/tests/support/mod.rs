@@ -290,10 +290,18 @@ impl Fs {
             self.pending.entry(name.into()).or_default().push(what());
         }
     }
-    /// A sync of this file failed: what it had to write is lost.
+    /// A sync of this file failed: the pages it had to write are lost. The size
+    /// is metadata, the file system keeps that itself.
     pub(crate) fn lose(&mut self, file: FileId) {
         let name = &self.files[file.0 as usize].name;
-        self.pending.remove(name);
+        let lost = self.pending.remove(name).unwrap_or_default();
+        if let Some(stable) = self.stable.get_mut(name) {
+            for what in lost {
+                if let Pending::Truncate(size) = what {
+                    stable.resize(size, 0);
+                }
+            }
+        }
     }
     pub(crate) fn data(&self, name: &str) -> Option<&[u8]> {
         self.files
