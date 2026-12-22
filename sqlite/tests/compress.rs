@@ -1097,6 +1097,12 @@ fn a_new_container_opens_wherever_its_first_commit_stopped() {
             ),
             data
         );
+        // De eerste commit schreef het tweede superblok: het eerste hoeft
+        // er dan niet te staan.
+        assert_eq!(
+            d.borrow().bytes("t.db").unwrap()[4096..4104],
+            compress::MAGIC
+        );
         if wrote.is_ok() {
             break;
         }

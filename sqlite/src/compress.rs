@@ -1500,8 +1500,10 @@ fn load<S: Storage>(inner: &mut S, c: &mut Container, id: FileId, sb: Super, act
     for &e in &c.map {
         check_entry(c, e)?;
     }
-    replay(inner, c, id)?;
-    c.fresh = false;
+    let records = replay(inner, c, id)?;
+    // Alleen het superblok van een nieuw bestand, zonder één commit: de eerste
+    // schrijft het andere, alsof het bestand nu gemaakt werd.
+    c.fresh = sb.generation == 1 && records == 0;
     Ok(())
 }
 
